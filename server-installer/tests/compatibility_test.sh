@@ -12,6 +12,8 @@ readonly RELEASE_CHECKSUMS="$REPOSITORY_ROOT/server-installer/SHA256SUMS"
 readonly RELEASE_BUNDLE="$REPOSITORY_ROOT/server-installer/release_bundle.sh"
 readonly DEPLOY="$REPOSITORY_ROOT/app/src/main/assets/deploy.sh"
 readonly DEPLOY_TAB="$REPOSITORY_ROOT/app/src/main/java/com/wdtt/plus/ui/DeployTab.kt"
+readonly UNINSTALL="$REPOSITORY_ROOT/app/src/main/assets/server-uninstall.sh"
+readonly UNINSTALL_WRAPPER="$REPOSITORY_ROOT/app/src/main/java/com/wdtt/plus/ui/ServerUninstallSafety.kt"
 readonly ANDROID_BUILD="$REPOSITORY_ROOT/app/build.gradle.kts"
 readonly PACKAGED_INSTALLER="$REPOSITORY_ROOT/app/src/main/assets/server-installer.sh"
 readonly SERVER="$REPOSITORY_ROOT/server.go"
@@ -57,6 +59,16 @@ for key in \
     WDTT_ANDROID_PRESERVED_MARKER; do
     [[ -n "${!key:-}" ]] || fail "в контракте пустое поле $key"
 done
+for consumer in \
+    "$REPOSITORY_ROOT/app/src/main/java/com/wdtt/plus/ui/ServerUpdateSafety.kt" \
+    "$REPOSITORY_ROOT/windows/src/Tarvis.Admin/DeployScripts.cs" \
+    "$INSTALLER"; do
+    require_text "$consumer" "$WDTT_DEPLOY_LOCK_PATH"
+    require_text "$consumer" "$WDTT_DEPLOY_BACKUP_PATH"
+done
+require_text "$INSTALLER" 'acquire_shared_update_lock'
+require_text "$INSTALLER" 'validate_app_update_idle'
+require_text "$REPOSITORY_ROOT/windows/src/Tarvis.Admin/Tarvis.Admin.csproj" 'app/src/main/assets/deploy.sh'
 
 require_exact_line "$INSTALLER" "readonly SUPPORTED_SERVER_VERSION=\"$WDTT_SERVER_VERSION\""
 require_exact_line "$INSTALLER" "readonly DEPLOY_COMPATIBILITY_VERSION=\"$WDTT_DEPLOY_CONTRACT_VERSION\""
@@ -155,7 +167,11 @@ reject_text "$DEPLOY_TAB" '"bash /tmp/wdtt-server-installer.sh install "'
 require_text "$DEPLOY_TAB" 'ownership == DeploymentOwnership.StandaloneInstaller -> throw IllegalStateException('
 require_text "$DEPLOY_TAB" 'Android-приложение не обновляет'
 require_text "$DEPLOY_TAB" 'используйте server-installer/install.sh на VPS'
-require_text "$DEPLOY_TAB" 'assertAndroidDeployMayManageServer(ssh, "удаления")'
+require_text "$DEPLOY_TAB" 'serverUninstallScript(mode, script)'
+require_text "$UNINSTALL_WRAPPER" 'serverManagementGuardScript('
+require_text "$UNINSTALL" 'WDTT_STANDALONE_MANAGED'
+require_text "$UNINSTALL" '"$ROOT/var/lib/wdtt-server-installer/ownership"'
+require_text "$UNINSTALL" 'Не подтверждено право Android на удаление этой установки.'
 require_text "$DEPLOY_TAB" 'enabled = resetAllowed'
 require_text "$DEPLOY_TAB" 'checkSucceeded && ownership in setOf('
 require_text "$DEPLOY_TAB" 'DeploymentOwnership.IncompleteAndroidDeploy'

@@ -49,9 +49,9 @@ internal val vpnDnsPresets = listOf(
     VpnDnsPreset(
         id = "xbox",
         title = "Xbox DNS",
-        servers = listOf("111.88.96.50", "111.88.96.51"),
+        servers = listOf("111.88.96.54", "111.88.96.55"),
         category = VpnDnsCategory.SMART,
-        description = "Сторонний Smart DNS для отдельных сервисов и игр.",
+        description = "Сторонний DNS для Xbox Live. Доступ к другим сервисам ограничен провайдером.",
     ),
     VpnDnsPreset(
         id = "comss",

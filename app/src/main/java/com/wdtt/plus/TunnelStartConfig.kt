@@ -34,7 +34,7 @@ internal fun tunnelModeUsesLocalProxy(value: String?): Boolean =
 
 /**
  * ConnectivityManager returns a UID-aware default network. If it is another
- * VPN while WDTT runs as a local proxy, that VPN did not exclude WDTT Plus and
+ * VPN while WDTT runs as a local proxy, that VPN did not exclude TARVIS and
  * will feed the transport back into the same proxy. Confirm twice so a single
  * capabilities handover cannot stop a healthy proxy session.
  */

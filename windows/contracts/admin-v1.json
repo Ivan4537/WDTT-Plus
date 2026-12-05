@@ -1,0 +1,332 @@
+{
+  "version": 1,
+  "main_password": "synthetic-owner-value",
+  "steps": [
+    {
+      "kind": "import",
+      "value": "",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "create",
+        "--days",
+        "0",
+        "--client-password",
+        "ABCDEFGHJKLMNPQR",
+        "--label",
+        "Начало",
+        "--vk-hash",
+        "",
+        "--ports",
+        "56000,56001,9000",
+        "--expires-at",
+        "0"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "list",
+      "value": "",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "list"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "details",
+      "value": "",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "details",
+        "--password",
+        "ABCDEFGHJKLMNPQR"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "set-label",
+      "value": "Дом",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "set-label",
+        "--password",
+        "ABCDEFGHJKLMNPQR",
+        "--label",
+        "Дом"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "set-hash",
+      "value": "fixture_hash",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "set-hash",
+        "--password",
+        "ABCDEFGHJKLMNPQR",
+        "--vk-hash",
+        "fixture_hash"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "set-ports",
+      "value": "57000,57001,9001",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "set-ports",
+        "--password",
+        "ABCDEFGHJKLMNPQR",
+        "--ports",
+        "57000,57001,9001"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "set-expiry",
+      "value": "30",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "set-expiry",
+        "--password",
+        "ABCDEFGHJKLMNPQR",
+        "--days",
+        "30"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "deactivate",
+      "value": "",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "deactivate",
+        "--password",
+        "ABCDEFGHJKLMNPQR"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "activate",
+      "value": "",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "activate",
+        "--password",
+        "ABCDEFGHJKLMNPQR"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "unbind",
+      "value": "",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "unbind",
+        "--password",
+        "ABCDEFGHJKLMNPQR"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "set-password",
+      "value": "RSTUVWXYZabcdefg",
+      "password": "ABCDEFGHJKLMNPQR",
+      "args": [
+        "set-password",
+        "--password",
+        "ABCDEFGHJKLMNPQR",
+        "--new-password",
+        "RSTUVWXYZabcdefg"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "details",
+      "value": "",
+      "password": "RSTUVWXYZabcdefg",
+      "args": [
+        "details",
+        "--password",
+        "RSTUVWXYZabcdefg"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "backup-status",
+      "value": "",
+      "password": "RSTUVWXYZabcdefg",
+      "args": [
+        "backup-status"
+      ],
+      "count": 1
+    },
+    {
+      "kind": "delete",
+      "value": "",
+      "password": "RSTUVWXYZabcdefg",
+      "args": [
+        "delete",
+        "--password",
+        "RSTUVWXYZabcdefg"
+      ],
+      "count": 0
+    },
+    {
+      "kind": "list",
+      "value": "",
+      "password": "RSTUVWXYZabcdefg",
+      "args": [
+        "list"
+      ],
+      "count": 0
+    }
+  ],
+  "maintenance_steps": [
+    {
+      "args": [
+        "update-settings",
+        "--dns",
+        "1.1.1.1,8.8.8.8",
+        "--limit",
+        "25",
+        "--ports",
+        "57000,57001,9001",
+        "--public-ip",
+        "vpn.example.org"
+      ]
+    },
+    {
+      "args": [
+        "backup-configure",
+        "--enabled",
+        "false",
+        "--interval-hours",
+        "12",
+        "--retention",
+        "3"
+      ]
+    },
+    {
+      "args": [
+        "backup-create",
+        "--reason",
+        "manual"
+      ]
+    },
+    {
+      "args": [
+        "backup-status"
+      ]
+    },
+    {
+      "args": [
+        "backup-verify",
+        "--id",
+        "20261006T120000Z-012345abcdef"
+      ]
+    },
+    {
+      "args": [
+        "backup-export",
+        "--id",
+        "20261006T120000Z-012345abcdef"
+      ]
+    },
+    {
+      "args": [
+        "backup-delete",
+        "--id",
+        "20261006T120000Z-012345abcdef",
+        "--confirm",
+        "УДАЛИТЬ"
+      ]
+    },
+    {
+      "args": [
+        "cleanup-expired"
+      ]
+    },
+    {
+      "args": [
+        "cleanup-orphans"
+      ]
+    },
+    {
+      "args": [
+        "reset-traffic"
+      ]
+    }
+  ],
+  "profile_state": {
+    "version": 1,
+    "password": "ABCDEFGHJKLMNPQR",
+    "down_bytes": 2345,
+    "up_bytes": 678,
+    "traffic": [
+      {
+        "date": "2026-10-06",
+        "down_bytes": 2345,
+        "up_bytes": 678
+      }
+    ],
+    "traffic_imports": {
+      "fixture-origin": {
+        "down_bytes": 12,
+        "up_bytes": 3,
+        "applied_at": 1700000000
+      }
+    },
+    "bind_history": [
+      {
+        "device_id": "synthetic-device",
+        "device_name": "Ноутбук",
+        "device_ip": "10.66.66.2",
+        "remote_ip": "203.0.113.7",
+        "country": "RU",
+        "bound_at": 1700000000,
+        "unbound_at": 1700000100,
+        "event_at": 1700000100,
+        "status": "unbound",
+        "note": "admin"
+      }
+    ]
+  },
+  "owner_patch": {
+    "profile_name": "Владелец",
+    "vk_hashes": "fixture_owner_hash_1234",
+    "secondary_vk_hash": "",
+    "workers_per_hash": 16,
+    "protocol": "tcp",
+    "ports": "57000,57001,9001",
+    "listen_port": 9001,
+    "sni": "example.org",
+    "no_dns": true,
+    "vpn_dns_selection": "custom",
+    "vpn_dns_custom": "1.1.1.1,8.8.8.8"
+  },
+  "owner_args": [
+    "update-admin-profile",
+    "--profile-name",
+    "Владелец",
+    "--vk-hashes",
+    "fixture_owner_hash_1234",
+    "--secondary-vk-hash",
+    "",
+    "--workers",
+    "16",
+    "--protocol",
+    "tcp",
+    "--ports",
+    "57000,57001,9001",
+    "--listen-port",
+    "9001",
+    "--sni",
+    "example.org",
+    "--no-dns=true",
+    "--vpn-dns-selection",
+    "custom",
+    "--vpn-dns-custom",
+    "1.1.1.1,8.8.8.8"
+  ]
+}

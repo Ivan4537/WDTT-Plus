@@ -155,7 +155,16 @@ func createBotClient(
 	vkHash string,
 	ports string,
 	deactivated bool,
+	optionalLimits ...ClientLimits,
 ) (string, *PasswordEntry, error) {
+	limits := ClientLimits{}
+	if len(optionalLimits) > 0 {
+		limits = optionalLimits[0]
+	}
+	if err := limits.validate(); err != nil {
+		return "", nil, err
+	}
+	limits.recordCreation()
 	dbMutex.Lock()
 	defer dbMutex.Unlock()
 	if cleanupExpiredPasswordsLocked(wgDev) > 0 {
@@ -221,6 +230,7 @@ func createBotClient(
 		}
 	}
 	entry := &PasswordEntry{
+		Limits:        limits,
 		ExpiresAt:     expiresAt,
 		Label:         normalizePasswordLabel(label),
 		VkHash:        normalizedHash,
@@ -228,7 +238,11 @@ func createBotClient(
 		IsDeactivated: deactivated,
 	}
 	db.Passwords[password] = entry
-	saveDB()
+	if err := saveDB(); err != nil {
+		delete(db.Passwords, password)
+		serverWrapKeys.RemovePassword(password)
+		return "", nil, err
+	}
 	return password, entry, nil
 }
 
@@ -1645,7 +1659,7 @@ func sendMaintenanceMenu(token string, adminID int64, messageID int) int {
 	dbMutex.Lock()
 	expired := 0
 	for _, entry := range db.Passwords {
-		if entry != nil && isPasswordExpired(entry) {
+		if entry != nil && isPasswordManuallyCleanableAt(entry, time.Now().Unix()) {
 			expired++
 		}
 	}
@@ -1731,7 +1745,7 @@ func sendExpiredPasswordsMenu(token string, adminID int64, messageID int) int {
 	dbMutex.Lock()
 	expired := make([]string, 0)
 	for pass, entry := range db.Passwords {
-		if entry != nil && isPasswordExpired(entry) {
+		if entry != nil && isPasswordManuallyCleanableAt(entry, time.Now().Unix()) {
 			label := entry.Label
 			if label == "" {
 				label = "без имени"
@@ -2226,10 +2240,11 @@ func showPortsMenu(token string, adminID int64, messageID int, mainPassword bool
 	))
 }
 
-func showNewClientPasswordMode(token string, adminID int64, messageID int) int {
+func showNewClientPasswordMode(token string, adminID int64, messageID int, limits ClientLimits) int {
 	return sendOrEditTelegram(token, adminID, messageID,
-		"🔐 *Пароль клиента*\n\nАвтоматический пароль безопаснее. Ручной режим нужен, например, чтобы перенести существующего клиента с другого сервера.",
+		"🔐 *Пароль клиента*\n\nАвтоматический пароль безопаснее. Ручной режим нужен, например, чтобы перенести существующего клиента с другого сервера.\n\n"+clientLimitsSummary(limits),
 		inlineKeyboard(
+			[]map[string]interface{}{inlineButton("⚙️ Трафик и скорость", "limits_new")},
 			[]map[string]interface{}{inlineButton("🎲 Создать автоматически", "new_password_auto")},
 			[]map[string]interface{}{inlineButton("⌨️ Задать вручную", "new_password_manual")},
 			[]map[string]interface{}{inlineButton("Отмена", "mainmenu")},
@@ -2287,7 +2302,7 @@ func showBotClientImportPreview(token string, adminID int64, messageID int, payl
 	}
 	return sendOrEditTelegram(token, adminID, messageID,
 		fmt.Sprintf(
-			"📥 *Проверка импорта клиента*\n\nНазвание: `%s`\nПароль: `%s`\nСрок: `%s`\nСостояние: `%s`\nVK-хеши: `%s`\nПорты нового сервера: `%s`\n\nУстройство, WireGuard-ключи, трафик, история, адрес и старые порты не переносятся. Клиент будет добавлен наживую без перезапуска; старый сервер не изменится.",
+			"📥 *Проверка импорта клиента*\n\nНазвание: `%s`\nПароль: `%s`\nСрок: `%s`\nСостояние: `%s`\nVK-хеши: `%s`\nПорты нового сервера: `%s`\n\nУстройство, WireGuard-ключи, трафик, история, адрес и старые порты не переносятся. Квота, её расход и скорость сохраняются. Клиент будет добавлен наживую без перезапуска; старый сервер не изменится.",
 			mdCode(label), mdCode(maskPassword(payload.Password)), mdCode(expires), mdCode(status),
 			map[bool]string{true: "заданы", false: "не заданы"}[payload.VkHash != ""], mdCode(defaultPortsSpec()),
 		),
@@ -2346,6 +2361,7 @@ func showPasswordEditMenu(token string, adminID int64, messageID int, pass strin
 		[]map[string]interface{}{inlineButton("⏰ Срок действия", "edit_exp_"+pass)},
 		[]map[string]interface{}{inlineButton("🔑 VK-хеш/ссылка", "edit_hash_"+pass)},
 		[]map[string]interface{}{inlineButton("⚙️ Порты ссылки", "edit_ports_"+pass)},
+		[]map[string]interface{}{inlineButton("📊 Трафик и скорость", "limits_"+pass)},
 		[]map[string]interface{}{inlineButton("◀️ Назад", "viewpass_"+pass)},
 	))
 }
@@ -2492,6 +2508,8 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 	var editPassword string
 	var targetPassword string
 
+	var tempLimits ClientLimits
+	var limitEditor botLimitEditor
 	var tempDays int
 	var tempLabel string
 	var tempPorts string // "dtls,wg,tun"
@@ -2549,6 +2567,11 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 				answerCallback(token, u.CallbackQuery.ID)
 
 				menuMessageID := u.CallbackQuery.Message.MessageID
+				if id, handled := limitEditor.callback(data, token, adminID, menuMessageID, &tempLimits); handled {
+					promptMessageID = id
+					continue
+				}
+				limitEditor.custom = ""
 
 				if strings.HasPrefix(data, "viewpass_") {
 					// Просмотр деталей пароля
@@ -2582,6 +2605,10 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 						txt += "🟢 Статус: *АКТИВЕН*\n"
 					}
 
+					txt += "\n" + clientLimitsSummary(entry.Limits) + "\n"
+					if entry.Limits.exhausted() {
+						txt += "⚠️ Квота исчерпана\n"
+					}
 					if entry.ExpiresAt > 0 {
 						expireTime := time.Unix(entry.ExpiresAt, 0)
 						remaining := time.Until(expireTime)
@@ -2670,6 +2697,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					waitingForSetting = ""
 					targetPassword = ""
 					tempDays = 0
+					tempLimits = ClientLimits{}
 					tempLabel = ""
 					tempPorts = ""
 					tempHash = ""
@@ -2723,6 +2751,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					editPassword = ""
 					targetPassword = ""
 					tempDays = 0
+					tempLimits = ClientLimits{}
 					tempLabel = ""
 					tempPorts = ""
 					tempHash = ""
@@ -2755,7 +2784,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					promptMessageID = showLabelMenu(token, adminID, menuMessageID)
 				} else if data == "new_password_auto" {
 					waitingForNewClientPassword = false
-					password, entry, err := createBotClient(wgDev, "", tempDays, -1, tempLabel, tempHash, tempPorts, false)
+					password, entry, err := createBotClient(wgDev, "", tempDays, -1, tempLabel, tempHash, tempPorts, false, tempLimits)
 					if err != nil {
 						promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, "❌ "+mdCode(err.Error()), inlineKeyboard(
 							[]map[string]interface{}{inlineButton("Повторить", "menu_new")},
@@ -2786,7 +2815,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 						continue
 					}
 					payload := *pendingClientImport
-					password, entry, err := createBotClient(wgDev, payload.Password, 0, payload.ExpiresAt, payload.Label, payload.VkHash, defaultPortsSpec(), payload.Deactivated)
+					password, entry, err := createBotClient(wgDev, payload.Password, 0, payload.ExpiresAt, payload.Label, payload.VkHash, defaultPortsSpec(), payload.Deactivated, transferClientLimits(payload))
 					pendingClientImport = nil
 					if err != nil {
 						promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, "❌ Импорт отменён: "+mdCode(err.Error()), inlineKeyboard(
@@ -3225,7 +3254,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 				} else if data == "settings_cleanup_expired" {
 					promptMessageID = sendExpiredPasswordsMenu(token, adminID, menuMessageID)
 				} else if data == "confirm_cleanup_expired" {
-					removed := cleanupExpiredPasswords(wgDev)
+					removed := cleanupExpiredPasswordsManually(wgDev)
 					promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, fmt.Sprintf("🧹 Удалено истёкших ключей: `%d`", removed), inlineKeyboard(
 						[]map[string]interface{}{inlineButton("◀️ Назад", "settings_maintenance")},
 					))
@@ -3499,6 +3528,20 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 			}
 
 			cmd := strings.TrimSpace(msg.Text)
+			if limitEditor.custom != "" && !strings.HasPrefix(cmd, "/") {
+				deleteTelegramMessage(token, adminID, msg.MessageID)
+				note := ""
+				if err := limitEditor.set(limitEditor.custom, cmd); err != nil {
+					note = "\n❌ " + err.Error()
+				} else {
+					limitEditor.custom = ""
+				}
+				promptMessageID = limitEditor.show(token, adminID, promptMessageID, note)
+				continue
+			}
+			if strings.HasPrefix(cmd, "/") {
+				limitEditor.custom = ""
+			}
 
 			if strings.HasPrefix(cmd, "/") {
 				commandName := strings.Fields(cmd)[0]
@@ -3514,6 +3557,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 				editPassword = ""
 				targetPassword = ""
 				tempDays = 0
+				tempLimits = ClientLimits{}
 				tempLabel = ""
 				tempPorts = ""
 				tempHash = ""
@@ -3581,7 +3625,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					))
 					continue
 				}
-				password, entry, err := createBotClient(wgDev, cmd, tempDays, -1, tempLabel, tempHash, tempPorts, false)
+				password, entry, err := createBotClient(wgDev, cmd, tempDays, -1, tempLabel, tempHash, tempPorts, false, tempLimits)
 				if err != nil {
 					promptMessageID = sendOrEditTelegram(token, adminID, promptMessageID, "❌ Клиент не создан: "+mdCode(err.Error()), inlineKeyboard(
 						[]map[string]interface{}{inlineButton("Повторить", "menu_new")},
@@ -3936,7 +3980,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 				}
 
 				tempHash = hash
-				promptMessageID = showNewClientPasswordMode(token, adminID, promptMessageID)
+				promptMessageID = showNewClientPasswordMode(token, adminID, promptMessageID, tempLimits)
 				continue
 			}
 		}

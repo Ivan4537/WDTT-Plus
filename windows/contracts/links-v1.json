@@ -1,0 +1,139 @@
+[
+  {
+    "id": "ordinary",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one",
+    "valid": true,
+    "host": "vpn.example",
+    "hashes": "hash_one",
+    "name": "",
+    "maxWorkers": 0
+  },
+  {
+    "id": "pasted",
+    "input": "Подключение: wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one.",
+    "valid": true,
+    "host": "vpn.example",
+    "hashes": "hash_one",
+    "name": "",
+    "maxWorkers": 0
+  },
+  {
+    "id": "legacy",
+    "input": "wdtt://192.0.2.1:56000:56001:9000:example-password:hash_one",
+    "valid": true,
+    "host": "192.0.2.1",
+    "hashes": "hash_one",
+    "name": "",
+    "maxWorkers": 0
+  },
+  {
+    "id": "last-duplicate-wins",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one&host=other.example",
+    "valid": true,
+    "host": "other.example",
+    "hashes": "hash_one",
+    "name": "",
+    "maxWorkers": 0
+  },
+  {
+    "id": "name-plus-policy",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one&name=VPN+Office&max_workers=27",
+    "valid": true,
+    "host": "vpn.example",
+    "hashes": "hash_one",
+    "name": "VPN Office",
+    "maxWorkers": 27
+  },
+  {
+    "id": "vk-ru",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=https%3A%2F%2Fvk.ru%2Fcall%2Fjoin%2Fhash_one%3Fx%3D1",
+    "valid": true,
+    "host": "vpn.example",
+    "hashes": "hash_one",
+    "name": "",
+    "maxWorkers": 0
+  },
+  {
+    "id": "vk-com",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=https%3A%2F%2Fvk.com%2Fcall%2Fjoin%2Fhash_one",
+    "valid": true,
+    "host": "vpn.example",
+    "hashes": "hash_one",
+    "name": "",
+    "maxWorkers": 0
+  },
+  {
+    "id": "skip-invalid-segment",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one,bad%21",
+    "valid": true,
+    "host": "vpn.example",
+    "hashes": "hash_one",
+    "name": "",
+    "maxWorkers": 0
+  },
+  {
+    "id": "version",
+    "input": "wdtt://connect?v=2&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one",
+    "valid": false
+  },
+  {
+    "id": "missing-port",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&password=example-password&hashes=hash_one",
+    "valid": false
+  },
+  {
+    "id": "zero-port",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=0&wg=56001&local=9000&password=example-password&hashes=hash_one",
+    "valid": false
+  },
+  {
+    "id": "bad-ip",
+    "input": "wdtt://connect?v=1&host=999.2.3.4&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one",
+    "valid": false
+  },
+  {
+    "id": "host-url",
+    "input": "wdtt://connect?v=1&host=https%3A%2F%2Fvpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one",
+    "valid": false
+  },
+  {
+    "id": "ipv6",
+    "input": "wdtt://connect?v=1&host=%3A%3A1&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one",
+    "valid": false
+  },
+  {
+    "id": "bad-percent",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one&name=%ZZ",
+    "valid": false
+  },
+  {
+    "id": "workers-zero",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one&max_workers=0",
+    "valid": false
+  },
+  {
+    "id": "workers-plus-zero",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one&max_workers=%2B0",
+    "valid": false
+  },
+  {
+    "id": "workers-step",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one&max_workers=10",
+    "valid": false
+  },
+  {
+    "id": "workers-over",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=hash_one&max_workers=117",
+    "valid": false
+  },
+  {
+    "id": "invalid-only",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=bad%21",
+    "valid": false
+  },
+  {
+    "id": "missing-hash",
+    "input": "wdtt://connect?v=1&host=vpn.example&dtls=56000&wg=56001&local=9000&password=example-password&hashes=",
+    "valid": false
+  }
+]

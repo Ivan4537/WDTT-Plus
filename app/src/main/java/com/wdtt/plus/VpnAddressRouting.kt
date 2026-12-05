@@ -125,7 +125,7 @@ internal fun decodeVpnRoutingDocument(raw: String): VpnRoutingDocument {
     val root = runCatching { JSONObject(raw) }
         .getOrElse { throw IllegalArgumentException("Файл маршрутизации повреждён.") }
     require(root.optString("format") == "wdtt-plus-routing" && root.optInt("version") == 1) {
-        "Это не поддерживаемый файл маршрутизации WDTT Plus."
+        "Это не поддерживаемый файл маршрутизации TARVIS."
     }
     require(root.opt("isWhitelist") is Boolean) { "В файле повреждён режим ЧС/БС." }
     return VpnRoutingDocument(

@@ -42,6 +42,8 @@ open class NativeVkActivity : ComponentActivity() {
         private val SAFE_FALLBACK_STAGES = setOf(
             "BROKER_LOST",
             "BROKER_BIND",
+            "BROKER_TIMEOUT",
+            "SESSION",
             "PREPARE",
             "IDENTITY",
             "NETWORK",
@@ -52,7 +54,6 @@ open class NativeVkActivity : ComponentActivity() {
             "WEB_RENDER",
             "OAUTH_CALLBACK",
             "VK_ID_CALLBACK",
-            "RESTORE",
         )
     }
     private lateinit var localProfile: com.wdtt.plus.LocalContinuationProfile
@@ -99,6 +100,15 @@ open class NativeVkActivity : ComponentActivity() {
     private var miniAppAuth: VkOAuthProtocol.AuthAttempt? = null
     private var journal = JSONArray()
     private var prepared = false
+    private var ledgerRestored = false
+    private val startupGate = NativeVkStartupGate()
+    private val brokerTimeout = VkCaptchaTimeout {
+        if (startupGate.waitingForBroker) {
+            startupGate.close()
+            busy = false
+            fail("BROKER_TIMEOUT", java.net.SocketTimeoutException(), "Не удалось подключиться к TARVIS. Закройте окно и повторите.")
+        }
+    }
     private var replacementConfirmed by mutableStateOf(false)
     private var operationJob: Job? = null
     private var networkLabel by mutableStateOf("")
@@ -110,20 +120,34 @@ open class NativeVkActivity : ComponentActivity() {
         override fun handleMessage(message: Message) {
             val pending = replies.remove(message.arg1) ?: return
             val answer = runCatching { JSONObject(message.data.getString("body").orEmpty()) }
-            answer.fold(pending::complete) { pending.completeExceptionally(IllegalStateException("Повреждён ответ WDTT Plus.")) }
+            answer.fold(pending::complete) { pending.completeExceptionally(IllegalStateException("Повреждён ответ TARVIS.")) }
         }
     })
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
+            if (!startupGate.active || disposed || isFinishing || isDestroyed) return
+            brokerTimeout.cancel()
             broker = Messenger(service)
+            startupGate.brokerConnected()
             flushLogs()
-            if (!prepared && foreground) work { prepare() }
+            startPreparedFlow()
         }
-            override fun onServiceDisconnected(name: ComponentName) {
+        override fun onServiceDisconnected(name: ComponentName) {
+            if (!startupGate.active || disposed || isFinishing || isDestroyed) return
+            startupGate.close()
+            brokerTimeout.cancel()
             broker = null
+            operationJob?.cancel()
+            busy = false
             replies.values.forEach { it.completeExceptionally(IllegalStateException("Служебный канал прерван. Новые звонки не запускаются.")) }
             replies.clear()
             fail("BROKER_LOST", IllegalStateException(), "Соединение прервано. Попробуйте ещё раз.")
+        }
+        override fun onNullBinding(name: ComponentName) {
+            onServiceDisconnected(name)
+        }
+        override fun onBindingDied(name: ComponentName) {
+            onServiceDisconnected(name)
         }
     }
 
@@ -155,22 +179,28 @@ open class NativeVkActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 localProfile = ProfileWebSessionScope.read(this@NativeVkActivity, intent)
-                vkSession.prepareProfile(localProfile.identity) { VkLocalSession.clearWebData() }
-                if (!isFinishing && !isDestroyed) openPreparedSession()
+                operationStage = "RESTORE"
+                restoreJournal()
+                ledgerRestored = true
+                operationStage = "SESSION"
+                withTimeout(15_000L) {
+                    vkSession.prepareProfile(localProfile.identity) { VkLocalSession.clearWebData() }
+                }
+                restoreToken()
+                if (startupGate.active && !isFinishing && !isDestroyed) openPreparedSession()
             } catch (timeout: TimeoutCancellationException) {
-                hasError = true
-                status = "Не удалось подготовить отдельный сеанс профиля. Закройте окно и повторите."
+                busy = false
+                fail(operationStage, timeout, "Не удалось подготовить отдельный сеанс профиля. Закройте окно и повторите.")
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                hasError = true
-                status = "Не удалось подготовить отдельный сеанс профиля. Получение не запускалось."
+            } catch (error: Exception) {
+                busy = false
+                fail(operationStage, error, "Не удалось подготовить отдельный сеанс профиля. Получение не запускалось.")
             }
         }
     }
 
     private fun openPreparedSession() {
-        restore()
         requireAccountChoice = VkAccountChoicePolicy.required(vkSession.remembered,
             CookieManager.getInstance().hasCookies(), token != null)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -307,6 +337,9 @@ open class NativeVkActivity : ComponentActivity() {
                 confirmButton = { TextButton(onClick = { receiver?.send(0, Bundle()); finish() }) { Text("Закрыть") } },
                 dismissButton = { TextButton(onClick = { confirmClose = false }) { Text("Назад") } })
         } }
+        startupGate.sessionPrepared()
+        brokerTimeout.arm(10_000L)
+        operationStage = "BROKER_BIND"
         bound = bindService(Intent(this, NativeVkBrokerService::class.java), connection, BIND_AUTO_CREATE)
         if (!bound) { busy = false; fail("BROKER_BIND", IllegalStateException(), "Не удалось подключиться. Попробуйте ещё раз.") }
     }
@@ -317,7 +350,10 @@ open class NativeVkActivity : ComponentActivity() {
             sendBroadcast(Intent("com.wdtt.plus.vk.MODERN_VK_HANDOFF").setPackage(packageName))
         }
         foreground = true
-        if (!prepared && broker != null) work { prepare() }
+        startPreparedFlow()
+    }
+    private fun startPreparedFlow() {
+        if (startupGate.takeStart(foreground)) work { prepare() }
     }
     override fun onPause() { foreground = false; captcha?.userInteraction(); super.onPause() }
     private fun closeRequested() {
@@ -326,7 +362,7 @@ open class NativeVkActivity : ComponentActivity() {
     }
     private fun work(block: suspend () -> Unit) {
         // Clicks and a reconnecting bound service must not start overlapping login work.
-        if (disposed || operationJob?.isActive == true) return
+        if (disposed || fallbackDispatched || isFinishing || isDestroyed || operationJob?.isActive == true) return
         busy = true; hasError = false
         operationJob = lifecycleScope.launch {
             try { block() }
@@ -340,7 +376,7 @@ open class NativeVkActivity : ComponentActivity() {
                     else if (operationStage == "CALL")
                     "ВК не вернул ссылку. Подробности — в «Логах»."
                     else if (operationStage in setOf("PREPARE", "IDENTITY", "PERMIT", "UPLOAD", "FINISH"))
-                        "Не удалось связаться с WDTT Plus. Вход ВК сохранён — повторите позже."
+                        "Не удалось связаться с TARVIS. Вход ВК сохранён — повторите позже."
                     else "Не удалось завершить действие. Подробности — в «Логах».")
             } finally { busy = false }
         }
@@ -363,18 +399,25 @@ open class NativeVkActivity : ComponentActivity() {
     }
     private fun fail(stage: String, error: Throwable, message: String) {
         record(stage, error); hasError = true; status = message
-        if (captchaState == VkCaptchaPolicy.State.IDLE && journal.length() == 0 && completed == 0 && stage in SAFE_FALLBACK_STAGES) {
+        if (captchaState == VkCaptchaPolicy.State.IDLE &&
+            NativeVkStartupGate.mayFallback(ledgerRestored, journal.length()) && completed == 0 && stage in SAFE_FALLBACK_STAGES) {
             dispatchSafeFallback(stage)
         }
     }
     private fun dispatchSafeFallback(stage: String) {
         if (fallbackDispatched || disposed || isFinishing || isDestroyed) return
         fallbackDispatched = true
+        startupGate.close()
+        brokerTimeout.cancel()
+        operationJob?.cancel()
+        // Stop this renderer before letting another engine open. Pending callbacks
+        // must not accept a token or dispatch a request after the handoff.
+        closePage()
         receiver?.send(3, Bundle().apply { putString("reason", stage.take(80)) })
         finish()
     }
     private suspend fun rpc(op: String, extra: JSONObject = JSONObject()): JSONObject {
-        check(!disposed && expires > System.currentTimeMillis() / 1000) { "Разрешение устарело. Новые звонки не запускаются." }
+        check(!disposed && !fallbackDispatched && !isFinishing && expires > System.currentTimeMillis() / 1000) { "Разрешение устарело. Новые звонки не запускаются." }
         val service = broker ?: error("Служебный канал ещё не подключён.")
         val raw = NativeVkProtocol.payload(key, device, op, extra)
         val id = ++sequence
@@ -769,7 +812,7 @@ open class NativeVkActivity : ComponentActivity() {
     }
     private fun navigate(view: WebView, raw: String, main: Boolean): Boolean {
         // Destroyed login pages must not restore a token after logout/cancellation.
-        if (disposed || page !== view || vkSession.logoutPending) return true
+        if (disposed || fallbackDispatched || isFinishing || page !== view || vkSession.logoutPending) return true
         if (loginStage == LoginStage.CAPTCHA) return !VkApiProtocol.allowedPage(raw)
         if (VkApiProtocol.isCallback(raw)) {
             if (main) receiveVkIdCallback(view, raw)
@@ -915,7 +958,7 @@ open class NativeVkActivity : ComponentActivity() {
         val result = rpc("finish")
         val document = RemoteDocumentGateway.extractLink(result.optString("document"))
             ?: error("Backend не вернул документ профиля. Повторите передачу сохранённого результата.")
-        status = "Готово. Возвращаемся в профиль WDTT Plus."
+        status = "Готово. Возвращаемся в профиль TARVIS."
         receiver?.send(1, Bundle().apply { putString("document", document.url) })
         prefs.edit().remove("operation").commit()
         finish()
@@ -937,25 +980,27 @@ open class NativeVkActivity : ComponentActivity() {
             "Не удалось сохранить состояние. Запрос ВК не будет повторён."
         }
     }
-    private fun restore() {
-        runCatching {
-            secrets.decrypt(tokenPrefs.getString("token", null).takeUnless { vkSession.logoutPending })?.let {
-                val json = JSONObject(it)
-                if (json.getLong("expires") > System.currentTimeMillis()) {
-                    token = VkApiProtocol.Token(json.getString("value"), json.getLong("expires"))
-                    tokenRoute = json.optString("route")
-                }
-            }
-            // Never import the old shared token. A legacy ledger may be recovered
-            // only for the exact same opaque operation+device, preserving its budget.
-            val operation = prefs.getString("operation", null)
-                ?: getSharedPreferences("native-vk-v1", MODE_PRIVATE).getString("operation", null)
-            secrets.decrypt(operation)?.let {
-                val json = JSONObject(it)
-                if (json.optString("key") == key && json.optString("device") == device) journal = json.getJSONArray("attempts")
-            }
-            completed = (0 until journal.length()).count { journal.getJSONObject(it).optString("phase") == "uploaded" }
-        }.onFailure { fail("RESTORE", it, "Не удалось прочитать сохранённую сессию.") }
+    private fun restoreToken() {
+        // Read only AFTER profile preparation: replacing a profile clears its old token.
+        val savedToken = tokenPrefs.getString("token", null).takeUnless { vkSession.logoutPending } ?: return
+        val clearToken = checkNotNull(secrets.decrypt(savedToken)) { "TOKEN_READ" }
+        val json = JSONObject(clearToken)
+        if (json.getLong("expires") > System.currentTimeMillis()) {
+            token = VkApiProtocol.Token(json.getString("value"), json.getLong("expires"))
+            tokenRoute = json.optString("route")
+        }
+    }
+    private fun restoreJournal() {
+        // Read before any fallible WebView preparation. An unreadable journal is
+        // unknown mutation state, never permission to start a different engine.
+        val operation = prefs.getString("operation", null)
+            ?: getSharedPreferences("native-vk-v1", MODE_PRIVATE).getString("operation", null)
+        if (operation != null) {
+            val clearOperation = checkNotNull(secrets.decrypt(operation)) { "LEDGER_READ" }
+            val json = JSONObject(clearOperation)
+            if (json.optString("key") == key && json.optString("device") == device) journal = json.getJSONArray("attempts")
+        }
+        completed = (0 until journal.length()).count { journal.getJSONObject(it).optString("phase") == "uploaded" }
     }
     private suspend fun logout() {
         operationStage = "LOGOUT"
@@ -992,6 +1037,8 @@ open class NativeVkActivity : ComponentActivity() {
     }
     override fun onDestroy() {
         if (current.get() === this) current.clear()
+        startupGate.close()
+        brokerTimeout.cancel()
         disposed = true; closePage(); http?.dispatcher?.cancelAll(); http?.connectionPool?.evictAll()
         callback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
         // Keep the isolated process pinned. Never unbind it onto the VPN network.

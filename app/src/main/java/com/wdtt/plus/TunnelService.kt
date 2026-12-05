@@ -44,13 +44,15 @@ private const val TUNNEL_NOTIFICATION_CHANNEL_ID = "wdtt_tunnel_v4"
 private const val TUNNEL_ALERT_CHANNEL_ID = "wdtt_tunnel_alert_v1"
 private const val TUNNEL_NOTIFICATION_ID = 1
 private const val TUNNEL_ALERT_NOTIFICATION_ID = 2
+private const val TRAFFIC_ALERT_NOTIFICATION_ID = 3
 private const val NETWORK_CHANGE_SETTLE_MS = 90_000L
 private const val NETWORK_RETURN_SETTLE_MS = 45_000L
 private const val NETWORK_LOSS_GRACE_MS = 2 * 60_000L
 private const val WAKE_RESCUE_CHECK_MS = 15_000L
 private const val TIMER_RESUME_TRANSPORT_CONFIRM_MS = 75_000L
+private const val TIMER_RESUME_START_WAIT_MS = 30_000L
 private const val TIMER_RESUME_TRANSPORT_WAKE_LOCK_TIMEOUT_MS =
-    TIMER_RESUME_TRANSPORT_CONFIRM_MS + 15_000L
+    TIMER_RESUME_START_WAIT_MS + TIMER_RESUME_TRANSPORT_CONFIRM_MS + 15_000L
 private const val ACTIVE_PROFILE_REFRESH_INTERVAL_MS = 2 * 60_000L
 private const val ACTIVE_PROFILE_REFRESH_MAX_FAILURE_DELAY_MS = 16 * 60_000L
 private const val INITIAL_VPN_START_GRACE_MS = 90_000L
@@ -80,6 +82,7 @@ private const val ACTION_SLEEP_AUTO_RESUME = "com.wdtt.plus.action.SLEEP_AUTO_RE
 // foreground-службы. Явное действие даёт ей завершить нативный транспорт
 // сразу, а не ждать следующего опроса статистики.
 internal const val ACTION_VPN_SLOT_REVOKED = "com.wdtt.plus.action.VPN_SLOT_REVOKED"
+internal const val ACTION_VPN_ESTABLISH_REFUSED = "com.wdtt.plus.action.VPN_ESTABLISH_REFUSED"
 private const val EXTRA_SLEEP_RESUME_DEADLINE_MS = "sleep_resume_deadline_ms"
 private const val SLEEP_RESUME_ALARM_REQUEST_CODE = 41
 
@@ -95,15 +98,16 @@ internal fun shouldAttemptVpnInterfaceRecovery(
     captchaActive: Boolean,
     vpnSlotYieldRequested: Boolean,
     missingForMs: Long,
-    validatedNetworkAvailable: Boolean,
+    realNetworkAvailable: Boolean,
     sinceLastAttemptMs: Long,
+    holdConnection: Boolean = false,
 ): Boolean =
-    deviceInteractive &&
+    (deviceInteractive || holdConnection) &&
         !startupWindow &&
         !captchaActive &&
         !vpnSlotYieldRequested &&
         missingForMs >= VPN_INTERFACE_MISSING_CONFIRM_MS &&
-        validatedNetworkAvailable &&
+        realNetworkAvailable &&
         sinceLastAttemptMs >= VPN_INTERFACE_RECOVERY_RETRY_MS
 
 internal fun shouldYieldVpnSlot(
@@ -131,12 +135,14 @@ internal fun shouldPauseVpnForSleep(
     tunnelRunning: Boolean,
     tunnelPaused: Boolean,
     trustedWifiWaiting: Boolean,
+    blockedByAnotherPolicy: Boolean = false,
 ): Boolean =
     pauseEnabled &&
         !deviceInteractive &&
         tunnelRunning &&
         !tunnelPaused &&
-        !trustedWifiWaiting
+        !trustedWifiWaiting &&
+        !blockedByAnotherPolicy
 
 internal fun shouldResumeVpnAfterSleep(
     sleepPausedByPolicy: Boolean,
@@ -209,17 +215,20 @@ internal fun shouldRunUnderlyingNetworkReconnect(
     wakeRecoveryGraceActive: Boolean,
     realNetworkAvailable: Boolean,
     captchaActive: Boolean,
+    holdConnection: Boolean = false,
+    vpnSlotYieldRequested: Boolean = false,
 ): Boolean =
     tunnelRunning &&
         !tunnelPaused &&
         !trustedWifiWaiting &&
         !sleepPausedByPolicy &&
         !stopRequested &&
-        interactiveAtSchedule &&
-        deviceInteractive &&
+        (interactiveAtSchedule || holdConnection) &&
+        (deviceInteractive || holdConnection) &&
         !wakeRecoveryGraceActive &&
         realNetworkAvailable &&
-        !captchaActive
+        !captchaActive &&
+        !vpnSlotYieldRequested
 
 internal fun shouldRunWakeTransportRecovery(
     tunnelRunning: Boolean,
@@ -246,12 +255,27 @@ internal fun shouldRunActiveTransportRecovery(
     vpnInterfaceUp: Boolean,
     deviceInteractive: Boolean,
     realNetworkAvailable: Boolean,
+    holdConnection: Boolean = false,
 ): Boolean =
     !startupWindow &&
         !captchaActive &&
         vpnInterfaceUp &&
-        deviceInteractive &&
+        (deviceInteractive || holdConnection) &&
         realNetworkAvailable
+
+internal class UnderlyingNetworkSuspensionTracker<T : Any> {
+    private val suspended = ConcurrentHashMap.newKeySet<T>()
+
+    fun update(network: T, dataAvailable: Boolean): Boolean =
+        if (dataAvailable) suspended.remove(network) else {
+            suspended.add(network)
+            false
+        }
+
+    fun lost(network: T) { suspended.remove(network) }
+    fun clear() { suspended.clear() }
+    fun hasAvailable(networks: Collection<T>): Boolean = networks.any { it !in suspended }
+}
 
 internal fun shouldHoldConnectionWhileScreenOff(
     mode: ScreenOffMode,
@@ -296,8 +320,18 @@ internal fun wakeRecoveryStatusText(
     readyWorkers: Int,
     targetWorkers: Int,
     heldConnection: Boolean = false,
+    cause: ChannelRecoveryCause = ChannelRecoveryCause.SCREEN_WAKE,
 ): String =
-    if (heldConnection) {
+    if (cause != ChannelRecoveryCause.SCREEN_WAKE) {
+        val context = if (cause == ChannelRecoveryCause.UNKNOWN) "" else " ${channelRecoveryContext(cause)}"
+        if (cause == ChannelRecoveryCause.NETWORK_UNAVAILABLE) {
+            "Ожидание доступной связи…"
+        } else if (readyWorkers <= 0) {
+            if (targetWorkers > 0) "Проверяем $targetWorkers потоков$context…" else "Проверяем потоки$context…"
+        } else {
+            "Проверка соединения$context · доступно $readyWorkers/$targetWorkers"
+        }
+    } else if (heldConnection) {
         if (readyWorkers <= 0) {
             if (targetWorkers > 0) {
                 "Проверяем удержанное соединение · $targetWorkers потоков"
@@ -443,9 +477,63 @@ internal fun sleepDelayDescription(totalMinutes: Int): String {
 }
 
 class TunnelService : Service() {
+    companion object {
+        @Volatile private var activeInstance: TunnelService? = null
+        internal val hasPendingConnection: Boolean
+            get() = activeInstance?.let { it.pendingStartJob?.isActive == true || it.isTunnelPaused } == true
+        internal val isConnectionStopping: Boolean
+            get() = activeInstance?.let { it.stopSequenceJob?.isActive == true || it.requestedStopReason != null } == true
+
+        internal fun deliverPeriodicRestartAlarm(generation: Long, deadline: Long) {
+            activeInstance?.handlePeriodicRestartAlarm(generation, deadline)
+        }
+
+        internal suspend fun stopAuthorizedProfileForLogout(
+            context: Context,
+            profile: LocalContinuationProfile,
+        ): Boolean = withContext(Dispatchers.Main.immediate) {
+            val service = activeInstance
+            val app = context.applicationContext
+            val selectedAccount = com.wdtt.plus.vk.VkAuthorizedGateway.enabled(app, profile)
+            val plannedProfile = TunnelAutomationRuntime.journal(app).snapshot().profile
+            val mustStop = com.wdtt.plus.vk.needsVkLogoutStop(
+                target = profile.index,
+                nativeUsesAccount = TunnelManager.usesAuthorizedVkProfile(profile.index),
+                serviceProfile = service?.connectionProfileIndex,
+                serviceUsesAccount = service?.connectionUsesAuthorizedVk == true,
+                pendingProfile = service?.pendingStartProfileIndex,
+                desiredProfile = plannedProfile,
+                selectedAccount = selectedAccount,
+            )
+            if (!mustStop) return@withContext true
+            // Never stop a different profile if control requests crossed during a switch.
+            if (TunnelManager.nativeProfileForLogout()?.let { it != profile.index } == true) return@withContext false
+            com.wdtt.plus.vk.VkAuthorizedLogout.blockTransport(profile.index)
+            TunnelManager.noteSystemLifecycleEvent("vk_logout_stopping", "Выход из ВК: останавливаем подключение этого профиля и отменяем восстановление.")
+            if (service != null) service.stopTunnel(TunnelStopReason.User)
+            else {
+                TunnelAutomationRuntime.journal(app).stop()
+                TunnelAutomationRuntime.cancelRestart(app)
+            }
+            val stopJob = service?.stopSequenceJob
+            withTimeoutOrNull(TunnelStopCoordinator.DEFAULT_TIMEOUT_MS) {
+                stopJob?.join()
+                TunnelManager.stopAndWait(TunnelStopReason.User, app, forceVpnRelease = true)
+                val helper = WireGuardHelper(app)
+                while (TunnelManager.running.value || TunnelManager.transition.value != TunnelTransition.IDLE || helper.isTunnelUp()) delay(50L)
+                true
+            } == true
+        }
+    }
+
+    @Volatile private var periodicRestartMinutes = 0
+    private var periodicRestartJob: Job? = null
+    private var bootRestoreGeneration: Long? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val startRequestGate = TunnelStartRequestGate()
     private var pendingStartJob: Job? = null
+    @Volatile private var pendingStartProfileIndex: Int? = null
+    private var connectionUsesAuthorizedVk = false
     private var profileRuntimeUpdateJob: Job? = null
     private var activeProfileRefreshJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -465,12 +553,13 @@ class TunnelService : Service() {
     private var lastNotificationTitle: String? = null
     private var lastNotificationText: String? = null
     private var lastNotificationSmallIcon: Int? = null
+    private var foregroundNotificationAttached = false
     private var sleepWakeResultText: String? = null
     private var sleepWakeResultVisibleUntilMs = 0L
-    private var notificationProfileTitle: String = "WDTT Plus"
-    private var connectionProfileIndex: Int? = null
+    private var notificationProfileTitle: String = "TARVIS"
+    @Volatile private var connectionProfileIndex: Int? = null
     private var profileStateJob: Job? = null
-    private var requestedStopReason: TunnelStopReason? = null
+    @Volatile private var requestedStopReason: TunnelStopReason? = null
     private var stopSequenceJob: Job? = null
     private var intentionalStopCompleted = false
     
@@ -480,9 +569,10 @@ class TunnelService : Service() {
     private var proxyDefaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNetworkChangeTime = 0L
     private val activeNetworks = ConcurrentHashMap.newKeySet<Network>()
+    private val networkSuspensions = UnderlyingNetworkSuspensionTracker<Network>()
     private val wifiTransportNetworks = ConcurrentHashMap.newKeySet<Network>()
     private val trustedWifiResumeNetworks = TrustedWifiResumeNetworkTracker<Network>()
-    private var isTunnelPaused = false
+    @Volatile private var isTunnelPaused = false
     private var lastValidatedNetwork: Network? = null
     private var lastStableNetworkReconnectAt = 0L
     private var stableNetworkWasLost = false
@@ -531,7 +621,32 @@ class TunnelService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannel()
+        serviceScope.launch {
+            val store = SettingsStore(applicationContext)
+            combine(store.periodicRestartMinutes, TunnelManager.running,
+                TunnelManager.transition, TrustedWifiManager.state) { minutes, _, _, _ -> minutes }
+                .collect { minutes ->
+                    periodicRestartMinutes = minutes
+                    connectionProfileIndex?.let { profile ->
+                        if (requestedStopReason == null && (TunnelManager.running.value || trustedWifiWaiting)) {
+                            TunnelAutomationRuntime.journal(applicationContext).confirm(profile)
+                            bootRestoreGeneration = null
+                        }
+                    }
+                    TunnelAutomationRuntime.journal(applicationContext)
+                        .observeInterval(minutes, SystemClock.elapsedRealtime())
+                    schedulePeriodicRestart()
+                }
+        }
+        serviceScope.launch {
+            SettingsStore(applicationContext).bootRestoreMode.collect { mode ->
+                if (mode == BootRestoreMode.OFF && bootRestoreGeneration != null &&
+                    !TunnelManager.running.value && !trustedWifiWaiting && requestedStopReason == null
+                ) stopTunnel(TunnelStopReason.User)
+            }
+        }
         serviceScope.launch(Dispatchers.IO) {
             DeviceCompatibility.recentUnexpectedProcessExitLog(applicationContext)?.let { (key, message) ->
                 TunnelManager.noteSystemLifecycleEvent(key, message)
@@ -552,6 +667,10 @@ class TunnelService : Service() {
         serviceScope.launch {
             SettingsStore(applicationContext).screenOffMode.collect { mode ->
                 screenOffMode = mode
+                SupportConnectionHistory.screenOffModeUpdated(mode)
+                if (!lastKnownDeviceInteractive) {
+                    TunnelManager.noteDeviceSleepStarted(heldConnection = mode == ScreenOffMode.HOLD_CONNECTION)
+                }
                 reconcileBackgroundConnectionLocks()
             }
         }
@@ -567,7 +686,8 @@ class TunnelService : Service() {
                 TunnelManager.wakeRecoveryInProgress,
                 TunnelManager.wakeRecoveryReadyWorkers,
                 TunnelManager.wakeRecoveryTargetWorkers,
-            ) { inProgress, ready, target -> Triple(inProgress, ready, target) }
+                TunnelManager.channelRecoveryCause,
+            ) { inProgress, ready, target, cause -> listOf(inProgress, ready, target, cause) }
                 .collect {
                     if (
                         lastKnownDeviceInteractive &&
@@ -585,6 +705,20 @@ class TunnelService : Service() {
             TunnelProfileRuntimeUpdateBus.requests.collect(::applyUpdatedTunnelProfile)
         }
         serviceScope.launch {
+            combine(TunnelManager.running, TunnelManager.trafficStatus) { running, status ->
+                status.takeIf { running }
+            }.collect { status ->
+                if (status?.blocked == true) {
+                    showTunnelAlertNotification(status.title, status.message, TRAFFIC_ALERT_NOTIFICATION_ID)
+                } else {
+                    getSystemService(NotificationManager::class.java).cancel(TRAFFIC_ALERT_NOTIFICATION_ID)
+                }
+                if (TunnelManager.running.value && !isTunnelPaused && !trustedWifiWaiting) {
+                    updateNotification(buildTunnelNotificationText())
+                }
+            }
+        }
+        serviceScope.launch {
             TunnelManager.vpnSlotYieldRequested.collect { yieldRequested ->
                 if (
                     TunnelManager.activeMode.value == TUNNEL_MODE_VPN &&
@@ -597,9 +731,9 @@ class TunnelService : Service() {
                     releaseBackgroundConnectionLocks()
                     Log.w(
                         "TunnelService",
-                        "Android остановил интерфейс WDTT Plus; уступаем VPN-слот без автоматического восстановления."
+                        "Android остановил интерфейс TARVIS; уступаем VPN-слот без автоматического восстановления."
                     )
-                    stopTunnel(TunnelStopReason.VpnStoppedExternally)
+                    stopTunnel(TunnelManager.vpnSlotYieldStopReason)
                 }
             }
         }
@@ -607,11 +741,40 @@ class TunnelService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
+            val state = TunnelAutomationRuntime.journal(applicationContext).snapshot()
+            if (!state.canRestoreService(TunnelAutomationRuntime.bootCount(applicationContext))) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
             restoreTunnelRespectingSleepScenario()
             return START_STICKY
         }
 
         when (intent.action) {
+            "VK_AUTH_LOGOUT" -> {
+                com.wdtt.plus.vk.VkAuthorizedLogout.handle(applicationContext, intent) {
+                    if (connectionProfileIndex == null && pendingStartJob?.isActive != true &&
+                        stopSequenceJob?.isActive != true && !TunnelManager.running.value && !trustedWifiWaiting && !isTunnelPaused
+                    ) stopSelfResult(startId)
+                }
+                return if (TunnelManager.running.value || connectionProfileIndex != null || trustedWifiWaiting || isTunnelPaused)
+                    START_STICKY else START_NOT_STICKY
+            }
+            ACTION_RESTORE_AFTER_BOOT -> {
+                startPersistentForeground(createNotification("Восстановление после перезагрузки..."))
+                if (!TunnelManager.running.value && !trustedWifiWaiting && connectionProfileIndex == null &&
+                    pendingStartJob?.isActive != true && stopSequenceJob?.isActive != true
+                ) {
+                    restoreTunnel(bootGeneration = intent.getLongExtra(EXTRA_AUTOMATION_GENERATION, -1L))
+                }
+            }
+            ACTION_VPN_ESTABLISH_REFUSED -> {
+                if (TunnelManager.activeMode.value != TUNNEL_MODE_VPN ||
+                    TunnelManager.vpnSlotYieldStopReason != TunnelStopReason.VpnSlotUnavailable
+                ) return START_STICKY
+                stopTunnel(TunnelStopReason.VpnSlotUnavailable)
+                return START_NOT_STICKY
+            }
             ACTION_VPN_SLOT_REVOKED -> {
                 if (tunnelModeUsesLocalProxy(TunnelManager.activeMode.value)) {
                     Log.i("TunnelService", "Событие VPN-слота не относится к активному прокси-режиму.")
@@ -619,12 +782,34 @@ class TunnelService : Service() {
                 }
                 Log.w(
                     "TunnelService",
-                    "Android передал VPN-слот другому приложению; немедленно завершаем WDTT Plus."
+                    "Android передал VPN-слот другому приложению; немедленно завершаем TARVIS."
                 )
                 stopTunnel(TunnelStopReason.VpnSlotTransferred)
                 return START_NOT_STICKY
             }
             "START" -> {
+                // A late tap must not attach a new notification/start to a service
+                // whose accepted stop is still completing.
+                if (requestedStopReason != null || intentionalStopCompleted) return START_NOT_STICKY
+                if (com.wdtt.plus.vk.VkAuthorizedLogout.anyPending()) {
+                    android.widget.Toast.makeText(applicationContext, "Дождитесь завершения выхода из ВК.", android.widget.Toast.LENGTH_SHORT).show()
+                    return if (TunnelManager.running.value || connectionProfileIndex != null || trustedWifiWaiting || isTunnelPaused)
+                        START_STICKY else START_NOT_STICKY
+                }
+                if (intent.hasExtra(EXTRA_CONTROL_GENERATION) &&
+                    !TunnelAutomationRuntime.journal(applicationContext).snapshot().canAcceptControlStart(
+                        intent.getLongExtra(EXTRA_CONTROL_GENERATION, -1L))
+                ) {
+                    if (TunnelManager.running.value || trustedWifiWaiting ||
+                        pendingStartJob?.isActive == true || stopSequenceJob?.isActive == true
+                    ) return START_STICKY
+                    stopSelfResult(startId)
+                    return START_NOT_STICKY
+                }
+                if (intent.getBooleanExtra(EXTRA_IDEMPOTENT_CONNECT, false) &&
+                    (TunnelManager.running.value || trustedWifiWaiting || isTunnelPaused ||
+                        pendingStartJob?.isActive == true || stopSequenceJob?.isActive == true)
+                ) return START_STICKY
                 val requestedMode = normalizeTunnelMode(intent.getStringExtra("tunnel_mode"))
                 // Это явный пользовательский старт. В SOCKS5 флаг тоже очищаем:
                 // режим не создаёт VpnService и не может отнять слот у другого приложения.
@@ -684,9 +869,14 @@ class TunnelService : Service() {
                     socksUsername = intent.getStringExtra("socks_username") ?: "",
                     socksPassword = intent.getStringExtra("socks_password") ?: "",
                 )
+                TunnelAutomationRuntime.journal(applicationContext).start(
+                    params.profileIndex, TunnelAutomationRuntime.bootCount(applicationContext),
+                    SystemClock.elapsedRealtime(),
+                )
                 requestTunnelStart(params)
             }
-            "STOP" -> stopTunnel(TunnelStopReason.User)
+            "STOP" -> stopTunnel(if (intent.getBooleanExtra(EXTRA_DISCONNECT_FROM_SHORTCUT, false))
+                TunnelStopReason.Shortcut else TunnelStopReason.User)
             "DEPLOY_START" -> {
                 val notification = createNotification("Установка на сервер...", "DEPLOY_CANCEL", "Отменить")
                 startPersistentForeground(notification)
@@ -697,7 +887,7 @@ class TunnelService : Service() {
                 com.wdtt.plus.DeployManager.stopDeploy("error: Отменена пользователем")
                 if (trustedWifiWaiting) updateTrustedWifiNotification()
                 else if (TunnelManager.running.value) updateNotification("Туннель активен")
-                else stopForeground(STOP_FOREGROUND_REMOVE)
+                else removeTunnelNotification()
                 scheduleTrustedWifiEvaluation(delayMs = 0L)
             }
             "DEPLOY_STOP" -> {
@@ -802,7 +992,7 @@ class TunnelService : Service() {
         return START_STICKY
     }
 
-    private fun restoreTunnel() {
+    private fun restoreTunnel(confirmTimerResume: Boolean = false, bootGeneration: Long? = null) {
         val notification = createNotification("Восстановление соединения...")
         startPersistentForeground(notification)
 
@@ -812,15 +1002,67 @@ class TunnelService : Service() {
         pendingStartJob = serviceScope.launch {
             try {
                 val store = SettingsStore(appContext)
-                val savedTunnelProfile = store.activeTunnelProfile.first()
+                val journal = TunnelAutomationRuntime.journal(appContext)
+                var automationState = journal.snapshot()
+                var automationGeneration: Long? = automationState.generation.takeIf { it > 0L }
+                val savedTunnelProfile = if (bootGeneration != null) {
+                    val mode = store.readBootRestoreMode()
+                    val fallbackProfile = store.tunnelProfileSnapshot().profileIndex
+                    if (!startRequestGate.isCurrent(generation)) return@launch
+                    val accepted = journal.acceptBoot(
+                        bootGeneration, mode, TunnelAutomationRuntime.bootCount(appContext),
+                        SystemClock.elapsedRealtime(), fallbackProfile,
+                    )
+                    if (accepted == null) {
+                        removeTunnelNotification()
+                        releaseWakeLock()
+                        stopSelf()
+                        return@launch
+                    }
+                    automationState = accepted
+                    automationGeneration = accepted.generation
+                    bootRestoreGeneration = accepted.generation
+                    store.saveSleepBatteryRuntimeState(SleepBatteryRuntimePhase.IDLE)
+                    if (!startRequestGate.isCurrent(generation)) return@launch
+                    TunnelManager.noteSystemLifecycleEvent("boot_restore", "Восстановление прежнего профиля после перезагрузки")
+                    accepted.profile
+                } else if (automationState.generation > 0L) automationState.profile
+                else store.activeTunnelProfile.first()
+                fun requestIsCurrent(): Boolean = startRequestGate.isCurrent(generation) &&
+                    (automationGeneration == null ||
+                        TunnelAutomationRuntime.journal(appContext).snapshot().let {
+                            it.profile == savedTunnelProfile && it.generation == automationGeneration
+                        })
+                val bootRestore = automationState.bootRestorePending
+                if (bootRestore) bootRestoreGeneration = automationGeneration
+                if (bootRestore) {
+                    while (!hasAnyRealNetwork()) {
+                        if (!requestIsCurrent()) {
+                            stopSelf()
+                            return@launch
+                        }
+                        if (store.readBootRestoreMode() == BootRestoreMode.OFF) {
+                            stopTunnel(TunnelStopReason.User)
+                            return@launch
+                        }
+                        TunnelManager.noteSystemLifecycleEvent("boot_wait_network", "Автозапуск ожидает доступную сеть")
+                        updateNotification("Ожидание сети после перезагрузки...")
+                        delay(2_000L)
+                    }
+                    if (isAppDefaultNetworkAnotherVpn()) {
+                        stopTunnel(TunnelStopReason.VpnSlotTransferred)
+                        return@launch
+                    }
+                    TunnelManager.noteSystemLifecycleEvent("boot_network_ready", "Сеть доступна; подготовка прежнего профиля")
+                }
                 val params = buildTunnelParamsFromSettings(appContext, savedTunnelProfile)
-                if (!startRequestGate.isCurrent(generation)) return@launch
+                if (!requestIsCurrent()) return@launch
                 if (params != null) {
                     val access = AccessLifecycleCoordinator.prepareStart(
                         appContext,
                         params.profileIndex,
                     )
-                    if (!startRequestGate.isCurrent(generation)) return@launch
+                    if (!requestIsCurrent()) return@launch
                     if (access is AccessStartDecision.Denied) {
                         reportAccessDenied(access.status)
                         stopTunnel(TunnelStopReason.AccessExpired)
@@ -830,15 +1072,45 @@ class TunnelService : Service() {
                         appContext,
                         params.profileIndex,
                     )
+                    if (!requestIsCurrent()) return@launch
                     if (refreshedParams == null) {
                         stopTunnel(TunnelStopReason.RestoreFailed)
                         return@launch
                     }
+                    if (bootRestore && store.readBootRestoreMode() == BootRestoreMode.OFF) {
+                        stopTunnel(TunnelStopReason.User)
+                        return@launch
+                    }
+                    if (!requestIsCurrent()) return@launch
+                    if (bootRestore && isAppDefaultNetworkAnotherVpn()) {
+                        stopTunnel(TunnelStopReason.VpnSlotTransferred)
+                        return@launch
+                    }
+                    if (bootRestore && refreshedParams.mode == TUNNEL_MODE_VPN) {
+                        when (BootVpnPreparation.prepare(appContext)) {
+                            BootVpnPreparation.Result.READY -> TunnelManager.noteSystemLifecycleEvent(
+                                "boot_vpn_prepared", "Android подготовил VPN-слот после перезагрузки",
+                            )
+                            BootVpnPreparation.Result.OTHER_VPN -> {
+                                stopTunnel(TunnelStopReason.VpnSlotTransferred)
+                                return@launch
+                            }
+                            BootVpnPreparation.Result.LOCKED,
+                            BootVpnPreparation.Result.PERMISSION_REQUIRED -> {
+                                TunnelManager.reportConnectionIssue("Требуется разрешение VPN",
+                                    "Разблокируйте телефон и включите подключение из приложения, чтобы подтвердить VPN-разрешение Android.")
+                                stopTunnel(TunnelStopReason.RestoreFailed)
+                                return@launch
+                            }
+                        }
+                    }
+                    if (!requestIsCurrent()) return@launch
                     rememberConnectionProfile(
                         refreshedParams.profileIndex,
                         persist = savedTunnelProfile == null
                     )
                     lastStartParams = refreshedParams
+                    if (bootRestore) TunnelManager.noteSystemLifecycleEvent("boot_profile_ready", "Профиль подготовлен; проверка условий автозапуска")
                     val restoreWaiting = refreshedParams.mode == TUNNEL_MODE_VPN &&
                         store.trustedWifiEnabled.first() &&
                         store.trustedWifiWaiting.first()
@@ -864,12 +1136,22 @@ class TunnelService : Service() {
                             params = refreshedParams,
                             restoreSessionTraffic = true,
                         )
+                        if (confirmTimerResume && startRequestGate.isCurrent(generation) &&
+                            !lastKnownDeviceInteractive && !trustedWifiWaiting
+                        ) {
+                            scheduleTimerResumeTransportConfirmation()
+                        }
                     }
                 } else {
+                    TunnelManager.reportConnectionIssue("Восстановление не выполнено",
+                        "В сохранённом профиле не хватает данных подключения. Проверьте профиль во вкладке «Туннель».")
                     stopTunnel(TunnelStopReason.RestoreFailed)
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (startRequestGate.isCurrent(generation)) {
+                    TunnelManager.noteSystemLifecycleEvent("restore_failed", "Не удалось подготовить восстановление соединения (${e.javaClass.simpleName})")
                     stopTunnel(TunnelStopReason.RestoreFailed)
                 }
             }
@@ -878,18 +1160,32 @@ class TunnelService : Service() {
 
     private fun restoreTunnelRespectingSleepScenario() {
         startPersistentForeground(createNotification("Восстановление состояния сна..."))
-        serviceScope.launch {
+        val generation = startRequestGate.next()
+        pendingStartJob?.cancel()
+        pendingStartJob = serviceScope.launch {
             val settingsStore = SettingsStore(applicationContext)
-            if (tunnelModeUsesLocalProxy(settingsStore.proxyMode.first())) {
+            val automationState = TunnelAutomationRuntime.journal(applicationContext).snapshot()
+            val profile = if (automationState.generation > 0L) automationState.profile
+                else settingsStore.activeTunnelProfile.first()
+            val snapshot = settingsStore.tunnelProfileSnapshot(profile)
+            if (!startRequestGate.isCurrent(generation)) return@launch
+            if (automationState.bootRestorePending) {
+                restoreTunnel()
+                return@launch
+            }
+            if (tunnelModeUsesLocalProxy(snapshot.proxyMode)) {
                 settingsStore.saveSleepBatteryRuntimeState(SleepBatteryRuntimePhase.IDLE)
+                if (!startRequestGate.isCurrent(generation)) return@launch
                 restoreTunnel()
                 return@launch
             }
             val runtime = settingsStore.sleepBatteryRuntimeState.first()
             val enabled = settingsStore.pauseVpnDuringSleep.first()
             val mode = settingsStore.sleepBatteryMode.first()
+            if (!startRequestGate.isCurrent(generation)) return@launch
             if (lastKnownDeviceInteractive || !enabled) {
                 settingsStore.saveSleepBatteryRuntimeState(SleepBatteryRuntimePhase.IDLE)
+                if (!startRequestGate.isCurrent(generation)) return@launch
                 restoreTunnel()
                 return@launch
             }
@@ -916,11 +1212,12 @@ class TunnelService : Service() {
                         settingsStore.saveSleepBatteryRuntimeState(
                             SleepBatteryRuntimePhase.RESUMED_UNTIL_SCREEN_ON,
                         )
+                        if (!startRequestGate.isCurrent(generation)) return@launch
                         TunnelManager.noteSleepBatteryEvent(
                             "restore_deadline_complete",
                             "Сохранённый таймер уже завершён; восстанавливаем VPN без повторного запуска сценария.",
                         )
-                        restoreTunnel()
+                        restoreTunnel(confirmTimerResume = true)
                     }
                 }
                 SleepBatteryRuntimePhase.PAUSED_UNTIL_SCREEN_ON -> {
@@ -936,11 +1233,12 @@ class TunnelService : Service() {
                         "state_restored",
                         "После перезапуска восстановлено состояние: VPN уже был включён таймером.",
                     )
-                    restoreTunnel()
+                    restoreTunnel(confirmTimerResume = true)
                 }
                 SleepBatteryRuntimePhase.WAITING_TO_PAUSE -> {
                     if (mode != SleepBatteryMode.DELAYED_PAUSE) {
                         settingsStore.saveSleepBatteryRuntimeState(SleepBatteryRuntimePhase.IDLE)
+                        if (!startRequestGate.isCurrent(generation)) return@launch
                         TunnelManager.noteSleepBatteryEvent(
                             "restore_state_changed",
                             "Сохранённое ожидание отключения отменено: после перезапуска выбран другой сценарий сна.",
@@ -970,8 +1268,10 @@ class TunnelService : Service() {
     }
 
     private fun requestTunnelStart(params: TunnelParams) {
+        if (com.wdtt.plus.vk.VkAuthorizedLogout.blocks(params.profileIndex)) return
         val generation = startRequestGate.next()
         pendingStartJob?.cancel()
+        pendingStartProfileIndex = params.profileIndex
         pendingStartJob = serviceScope.launch {
             if (
                 tunnelModeUsesLocalProxy(params.mode) &&
@@ -1008,6 +1308,9 @@ class TunnelService : Service() {
                     stopTunnel(TunnelStopReason.AccessExpired)
                 }
             }
+        }
+        pendingStartJob?.invokeOnCompletion {
+            if (startRequestGate.isCurrent(generation)) pendingStartProfileIndex = null
         }
     }
 
@@ -1065,6 +1368,7 @@ class TunnelService : Service() {
         startRequestGate.invalidate()
         pendingStartJob?.cancel()
         pendingStartJob = null
+        pendingStartProfileIndex = null
     }
 
     private fun startTunnel(
@@ -1072,6 +1376,7 @@ class TunnelService : Service() {
         fromTrustedWifiResume: Boolean = false,
         restoreSessionTraffic: Boolean = false,
     ) {
+        if (com.wdtt.plus.vk.VkAuthorizedLogout.blocks(params.profileIndex)) return
         cancelTrustedWifiResumeRetry(resetCount = !fromTrustedWifiResume)
         trustedWifiResumeInProgress = fromTrustedWifiResume
         trustedWifiResumeStartedAt = if (fromTrustedWifiResume) System.currentTimeMillis() else 0L
@@ -1102,19 +1407,31 @@ class TunnelService : Service() {
                 "Рабочая сеть подтверждена — запускаем VPN после доверенной Wi-Fi."
             )
         }
+        if (!lastKnownDeviceInteractive) TunnelManager.noteScreenOffTransportResumeStarted()
+        val requestGeneration = startRequestGate.current()
+        if (bootRestoreGeneration != null) {
+            TunnelManager.noteSystemLifecycleEvent("boot_start", "Условия автозапуска выполнены; запуск подключения")
+        }
         TunnelManager.start(
             context = this,
             params = params,
             preserveLogs = fromTrustedWifiResume || restoreSessionTraffic,
             restoreSessionTraffic = restoreSessionTraffic,
+            continueStart = { activeInstance === this && startRequestGate.isCurrent(requestGeneration) &&
+                requestedStopReason == null && !isTunnelPaused && !trustedWifiWaiting },
         )
         startNotificationProfileWatcher()
         startStatsUpdater()
         startActiveProfileRefresh(params.profileIndex)
         scheduleSleepPauseIfNeeded(startNewScreenOffCycle = false)
+        schedulePeriodicRestart()
     }
 
     private fun stopTunnel(reason: TunnelStopReason = TunnelStopReason.User) {
+        bootRestoreGeneration = null
+        TunnelAutomationRuntime.journal(applicationContext).stop()
+        TunnelAutomationRuntime.cancelRestart(applicationContext)
+        periodicRestartJob?.cancel()
         releaseBackgroundConnectionLocks()
         TunnelManager.noteStopRequested()
         if (stopSequenceJob?.isActive == true) return
@@ -1184,7 +1501,7 @@ class TunnelService : Service() {
                 TunnelManager.stopAndWait(effectiveReason)
             } finally {
                 intentionalStopCompleted = true
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                removeTunnelNotification()
                 stopSelf()
             }
         }
@@ -1199,12 +1516,72 @@ class TunnelService : Service() {
                 ?: settingsStore.activeProfile.first().coerceIn(0, 2)
             settingsStore.profileNames.collect { profileNames ->
                 val profileLabel = vpnProfileDisplayName(profile, profileNames)
-                notificationProfileTitle = "WDTT Plus · $profileLabel"
+                notificationProfileTitle = "TARVIS · $profileLabel"
                 if (trustedWifiWaiting) {
                     updateTrustedWifiNotification()
                 } else if (TunnelManager.running.value && !isTunnelPaused) {
                     updateNotification(buildTunnelNotificationText())
                 }
+            }
+        }
+    }
+
+    private fun schedulePeriodicRestart(retryAfterMs: Long = 0L) {
+        val state = TunnelAutomationRuntime.journal(applicationContext).snapshot()
+        val deadline = state.restartDeadline(periodicRestartMinutes)
+        if (deadline == null || requestedStopReason != null || !TunnelManager.running.value ||
+            isTunnelPaused || trustedWifiWaiting
+        ) {
+            TunnelAutomationRuntime.cancelRestart(applicationContext)
+            return
+        }
+        TunnelAutomationRuntime.scheduleRestart(applicationContext, state, deadline, retryAfterMs)
+    }
+
+    private fun handlePeriodicRestartAlarm(generation: Long, deadline: Long) {
+        if (periodicRestartJob?.isActive == true) return
+        periodicRestartJob = serviceScope.launch {
+            // Read the durable setting again: disabling the timer also invalidates an
+            // alarm that was already delivered before the settings collector ran.
+            val interval = SettingsStore(applicationContext).readPeriodicRestartMinutes()
+            periodicRestartMinutes = interval
+            val journal = TunnelAutomationRuntime.journal(applicationContext)
+            val state = journal.observeInterval(interval, SystemClock.elapsedRealtime())
+            val decision = periodicRestartDecision(
+                state = state, intervalMinutes = interval, generation = generation,
+                deadlineElapsedMs = deadline, nowElapsedMs = SystemClock.elapsedRealtime(),
+                running = TunnelManager.running.value,
+                transitioning = TunnelManager.transition.value != TunnelTransition.IDLE ||
+                    pendingStartJob?.isActive == true || TunnelManager.wakeRecoveryInProgress.value ||
+                    trustedWifiResumeInProgress || profileRuntimeUpdateJob?.isActive == true ||
+                    networkChangeJob?.isActive == true,
+                paused = isTunnelPaused, trustedWifiWaiting = trustedWifiWaiting,
+                captchaActive = TunnelManager.isCaptchaInProgress(),
+                vpnSlotYieldRequested = TunnelManager.activeMode.value == TUNNEL_MODE_VPN &&
+                    TunnelManager.vpnSlotYieldRequested.value,
+                networkAvailable = hasAnyRealNetwork(), stopRequested = requestedStopReason != null,
+            )
+            when (decision) {
+                PeriodicRestartDecision.RESTART -> {
+                    val restarted = TunnelManager.restartTransport(
+                        reason = "[ТАЙМЕР] Плановый перезапуск подключения выбранного профиля...",
+                        minIntervalMs = 20_000L, force = false, resetNetworkRecovery = true,
+                        continueRestart = { restartStarted ->
+                            val current = journal.snapshot()
+                            activeInstance === this@TunnelService && current.canContinueRestart(state, restartStarted) &&
+                                (restartStarted || periodicRestartMinutes == interval) && requestedStopReason == null &&
+                                !isTunnelPaused && !sleepPausedByPolicy && !trustedWifiWaiting &&
+                                !trustedWifiResumeInProgress && !TunnelManager.isCaptchaInProgress() &&
+                                !TunnelManager.vpnSlotYieldRequested.value && hasAnyRealNetwork() &&
+                                TunnelManager.transition.value == TunnelTransition.IDLE &&
+                                !TunnelManager.wakeRecoveryInProgress.value
+                        },
+                    )
+                    if (restarted) journal.restarted(generation, SystemClock.elapsedRealtime())
+                    schedulePeriodicRestart(if (restarted) 0L else 5 * 60_000L)
+                }
+                PeriodicRestartDecision.DEFER -> schedulePeriodicRestart(5 * 60_000L)
+                PeriodicRestartDecision.IGNORE -> schedulePeriodicRestart()
             }
         }
     }
@@ -1239,8 +1616,15 @@ class TunnelService : Service() {
         }
     }
 
-    private fun rememberConnectionProfile(profile: Int, persist: Boolean = true) {
+    private suspend fun rememberConnectionProfile(profile: Int, persist: Boolean = true) {
         val normalized = profile.coerceIn(0, 2)
+        if (com.wdtt.plus.vk.VkAuthorizedLogout.blocks(normalized)) throw kotlinx.coroutines.CancellationException("Account logout")
+        val accountProfile = SettingsStore(applicationContext).localContinuationProfile(normalized)
+        if (com.wdtt.plus.vk.VkAuthorizedLogout.blocks(normalized)) throw kotlinx.coroutines.CancellationException("Account logout")
+        connectionUsesAuthorizedVk = com.wdtt.plus.vk.VkAuthorizedGateway.enabled(applicationContext, accountProfile)
+        TunnelAutomationRuntime.journal(applicationContext).remember(
+            normalized, TunnelAutomationRuntime.bootCount(applicationContext), SystemClock.elapsedRealtime(),
+        )
         connectionProfileIndex = normalized
         TunnelManager.activeTunnelProfile.value = normalized
         if (!persist) return
@@ -1252,6 +1636,7 @@ class TunnelService : Service() {
 
     private fun forgetConnectionProfile() {
         connectionProfileIndex = null
+        connectionUsesAuthorizedVk = false
         TunnelManager.activeTunnelProfile.value = null
         profileStateJob?.cancel()
         profileStateJob = TunnelManager.scope.launch {
@@ -1265,15 +1650,10 @@ class TunnelService : Service() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_ON -> {
-                        observeDeviceInteractiveState(interactive = true)
-                        resumeSleepPausedTunnelIfNeeded(SleepResumeTrigger.SCREEN_ON)
-                        scheduleTrustedWifiEvaluation(delayMs = 0L)
+                        handleObservedScreenState(interactive = true)
                     }
                     Intent.ACTION_SCREEN_OFF -> {
-                        observeDeviceInteractiveState(interactive = false)
-                        wakeRescueJob?.cancel()
-                        wakeRescueJob = null
-                        scheduleSleepPauseIfNeeded(startNewScreenOffCycle = true)
+                        handleObservedScreenState(interactive = false)
                     }
                 }
             }
@@ -1294,17 +1674,20 @@ class TunnelService : Service() {
         if (packageChangeReceiver != null) return
         packageChangeReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                if (
-                    intent?.action != Intent.ACTION_PACKAGE_ADDED &&
-                    intent?.action != Intent.ACTION_PACKAGE_REMOVED &&
-                    intent?.action != Intent.ACTION_PACKAGE_REPLACED
-                ) return
+                val change = when (intent?.action) {
+                    Intent.ACTION_PACKAGE_ADDED -> VpnPackageChange.ADDED
+                    Intent.ACTION_PACKAGE_REMOVED -> VpnPackageChange.REMOVED
+                    Intent.ACTION_PACKAGE_REPLACED -> VpnPackageChange.REPLACED
+                    else -> return
+                }
+                if (!shouldCheckVpnPackageChange(change, intent.getBooleanExtra(Intent.EXTRA_REPLACING, false))) return
+                val packageName = intent.data?.schemeSpecificPart?.takeIf { it.isNotBlank() } ?: return
                 val profile = connectionProfileIndex
                     ?: TunnelManager.activeTunnelProfile.value
                     ?: return
-                // Android проверяет allow/disallow-пакеты в момент создания VpnService.
-                // После установки или удаления приложения пересобираем этот список.
-                TunnelManager.scheduleWireGuardReload(profile, delayMs = 500L)
+                // Update broadcasts include a removal and an addition. Check only
+                // the completed replacement, and only refresh changed routing UIDs.
+                TunnelManager.scheduleVpnPackageRefresh(profile, packageName)
             }
         }
         val filter = IntentFilter().apply {
@@ -1521,6 +1904,7 @@ class TunnelService : Service() {
                         tunnelRunning = TunnelManager.running.value,
                         tunnelPaused = isTunnelPaused,
                         trustedWifiWaiting = trustedWifiWaiting,
+                        blockedByAnotherPolicy = sleepTransitionBlockedByAnotherPolicy(),
                     )
                 ) return@withLock false
 
@@ -1538,6 +1922,10 @@ class TunnelService : Service() {
                     helper.stopTunnel()
                     !helper.isTunnelUp()
                 }
+                // STOP, Trusted Wi-Fi or VPN-slot transfer may have arrived
+                // while stopping the interface. Never resume or persist a new
+                // sleep phase over the policy that now owns the transition.
+                if (sleepTransitionBlockedByAnotherPolicy()) return@withLock false
                 if (!interfaceStopped || lastKnownDeviceInteractive) {
                     // Если экран успел включиться во время остановки, тут же
                     // откатываем паузу: просроченное действие сна не должно
@@ -1548,6 +1936,7 @@ class TunnelService : Service() {
                     acquireWakeLock()
                     acquireWifiLockForTransition()
                     TunnelManager.resume()
+                    schedulePeriodicRestart(5 * 60_000L)
                     if (!interfaceStopped) {
                         TunnelManager.noteSleepVpnPauseFailed()
                     }
@@ -1566,6 +1955,10 @@ class TunnelService : Service() {
         }
     }
 
+    private fun sleepTransitionBlockedByAnotherPolicy(): Boolean =
+        trustedWifiWaiting || requestedStopReason != null ||
+            (!tunnelModeUsesLocalProxy(TunnelManager.activeMode.value) && TunnelManager.vpnSlotYieldRequested.value)
+
     private fun resumeSleepPausedTunnelIfNeeded(trigger: SleepResumeTrigger) {
         cancelSleepExecution()
         serviceScope.launch {
@@ -1576,7 +1969,7 @@ class TunnelService : Service() {
                     trigger == SleepResumeTrigger.SCREEN_ON || isDeviceInteractive()
                 if (deviceInteractive) observeDeviceInteractiveState(interactive = true)
                 val targetPhase = sleepRuntimePhaseAfterResume(deviceInteractive)
-                if (trustedWifiWaiting || requestedStopReason != null) {
+                if (sleepTransitionBlockedByAnotherPolicy()) {
                     sleepPausedByPolicy = false
                     settingsStore.saveSleepBatteryRuntimeState(SleepBatteryRuntimePhase.IDLE)
                     if (trustedWifiWaiting) updateTrustedWifiNotification()
@@ -1600,10 +1993,7 @@ class TunnelService : Service() {
                     noteSleepVpnResume(trigger)
                     // AlarmManager мог поднять процесс заново. Профиль
                     // восстанавливается, но завершённый цикл не взводится.
-                    restoreTunnel()
-                    if (trigger == SleepResumeTrigger.TIMER) {
-                        scheduleTimerResumeTransportConfirmation()
-                    }
+                    restoreTunnel(confirmTimerResume = trigger == SleepResumeTrigger.TIMER)
                     return@withLock
                 }
                 if (action == SleepResumeAction.KEEP_CURRENT_TUNNEL) {
@@ -1644,8 +2034,11 @@ class TunnelService : Service() {
                 )
                 noteSleepVpnResume(trigger)
                 TunnelManager.resume()
+                schedulePeriodicRestart(5 * 60_000L)
                 if (deviceInteractive) {
                     scheduleWakeRescueCheck()
+                } else if (trigger == SleepResumeTrigger.TIMER) {
+                    scheduleTimerResumeTransportConfirmation()
                 }
             }
         }
@@ -1688,7 +2081,7 @@ class TunnelService : Service() {
         if (!TunnelManager.running.value && !isTunnelPaused) {
             // Просроченный PendingIntent не должен воскресить VPN, который
             // пользователь уже остановил.
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            removeTunnelNotification()
             stopSelf()
             return
         }
@@ -1763,6 +2156,7 @@ class TunnelService : Service() {
     }
 
     private fun noteSleepVpnResume(trigger: SleepResumeTrigger) {
+        if (!isDeviceInteractive()) TunnelManager.noteScreenOffTransportResumeStarted()
         when (trigger) {
             SleepResumeTrigger.SCREEN_ON -> TunnelManager.noteSleepVpnResumed()
             SleepResumeTrigger.TIMER -> TunnelManager.noteSleepVpnTimerResumed()
@@ -1964,14 +2358,20 @@ class TunnelService : Service() {
                 WakeRescueAction.PARTIALLY_AVAILABLE ->
                     TunnelManager.noteWakeRescuePartial(ready, total)
                 WakeRescueAction.RECONNECT -> {
-                    TunnelManager.noteWakeRescueReconnect()
-                    updateNotification("Восстановление транспорта после сна...")
-                    TunnelManager.restartTransport(
-                        reason = "[СОН] За 15 секунд ни один канал не подтвердил работу. Мягко переподключаем транспорт без пересоздания VPN.",
+                    val cause = TunnelManager.channelRecoveryCause.value
+                    val heldConnection = TunnelManager.wakeRecoveryHeldConnection.value
+                    val restarted = TunnelManager.restartTransport(
+                        reason = "${channelRecoveryLogPrefix(cause)} За 15 секунд ни один канал не подтвердил работу ${channelRecoveryContext(cause)}. Мягко переподключаем транспорт без пересоздания VPN.",
                         minIntervalMs = WAKE_RESCUE_CHECK_MS,
                         force = true,
                         resetNetworkRecovery = true,
                     )
+                    if (restarted) {
+                        TunnelManager.noteWakeRescueReconnect(cause, heldConnection)
+                        updateNotification("Восстановление транспорта ${channelRecoveryContext(cause)}...")
+                    } else {
+                        TunnelManager.noteWakeRescueDeferred()
+                    }
                 }
             }
             updateNotification(buildTunnelNotificationText())
@@ -1986,7 +2386,9 @@ class TunnelService : Service() {
         cancelTimerResumeTransportConfirmation()
         if (
             !shouldRunWakeTransportRecovery(
-                tunnelRunning = TunnelManager.running.value,
+                // A restored native process may still be starting. The job
+                // below waits for running with a bounded wake-lock deadline.
+                tunnelRunning = true,
                 tunnelPaused = isTunnelPaused,
                 trustedWifiWaiting = trustedWifiWaiting,
                 sleepPausedByPolicy = sleepPausedByPolicy,
@@ -2008,6 +2410,10 @@ class TunnelService : Service() {
         timerResumeTransportWakeLock = lock
         timerResumeTransportJob = serviceScope.launch {
             try {
+                val running = withTimeoutOrNull(TIMER_RESUME_START_WAIT_MS) {
+                    TunnelManager.running.first { it }
+                } == true
+                if (!running) return@launch
                 delay(TIMER_RESUME_TRANSPORT_CONFIRM_MS)
                 if (
                     !shouldRunWakeTransportRecovery(
@@ -2024,19 +2430,26 @@ class TunnelService : Service() {
                 if (TunnelManager.hasFreshTransportPathSince(startedAtMs)) {
                     TunnelManager.noteSleepTimerTransportHealthy()
                 } else {
-                    TunnelManager.noteSleepTimerTransportReconnect()
-                    updateNotification("Восстановление транспорта после таймера...")
-                    TunnelManager.restartTransport(
+                    val restarted = TunnelManager.restartTransport(
                         reason = "[СОН] После включения по таймеру сервер не ответил. Мягко переподключаем транспорт до включения экрана.",
                         minIntervalMs = TIMER_RESUME_TRANSPORT_CONFIRM_MS,
                         force = true,
                         resetNetworkRecovery = true,
                     )
+                    if (restarted) {
+                        TunnelManager.noteScreenOffTransportResumeStarted()
+                        TunnelManager.noteSleepTimerTransportReconnect()
+                        updateNotification("Восстановление транспорта после таймера...")
+                    }
                 }
             } finally {
-                releaseTimerResumeTransportWakeLock()
-                timerResumeTransportJob = null
-                updateNotification(buildTunnelNotificationText())
+                runCatching { if (lock.isHeld) lock.release() }
+                // A cancelled older check must not release the newer check's lock.
+                if (timerResumeTransportWakeLock === lock) {
+                    timerResumeTransportWakeLock = null
+                    timerResumeTransportJob = null
+                    updateNotification(buildTunnelNotificationText())
+                }
             }
         }
     }
@@ -2058,6 +2471,7 @@ class TunnelService : Service() {
         params: TunnelParams,
         restoreSessionTraffic: Boolean = false,
     ) {
+        val generation = startRequestGate.current()
         if (tunnelModeUsesLocalProxy(params.mode)) {
             startTunnel(params, restoreSessionTraffic = restoreSessionTraffic)
             return
@@ -2065,6 +2479,7 @@ class TunnelService : Service() {
         val store = SettingsStore(applicationContext)
         val enabled = store.trustedWifiEnabled.first()
         val trustedSsids = store.trustedWifiSsids.first().toSet()
+        if (!startRequestGate.isCurrent(generation)) return
         val wifi = readConnectedWifiState(applicationContext)
         if (isWdttAlwaysOnVpn(applicationContext) && wifi.ssidAvailable && wifi.ssid in trustedSsids) {
             startTunnel(params, restoreSessionTraffic = restoreSessionTraffic)
@@ -2072,7 +2487,7 @@ class TunnelService : Service() {
                 delay(300L)
                 TunnelManager.reportConnectionIssue(
                     "Доверенная сеть не применена",
-                    "Для WDTT Plus включён системный режим «Всегда включённый VPN». Отключите его в настройках Android, если хотите использовать сети без VPN.",
+                    "Для TARVIS включён системный режим «Всегда включённый VPN». Отключите его в настройках Android, если хотите использовать сети без VPN.",
                     isError = false
                 )
             }
@@ -2349,7 +2764,7 @@ class TunnelService : Service() {
             }
             val params = lastStartParams ?: buildTunnelParamsFromSettings(applicationContext)
             if (params == null) {
-                val status = "Не удалось прочитать профиль VPN. Откройте WDTT Plus."
+                val status = "Не удалось прочитать профиль VPN. Откройте TARVIS."
                 releaseTrustedWifiTransitionWakeLock()
                 TunnelManager.noteTrustedWifiEvent(
                     "resume_profile",
@@ -2378,7 +2793,7 @@ class TunnelService : Service() {
                 params.profileIndex,
             )
             if (refreshedParams == null) {
-                val status = "Не удалось прочитать обновлённый профиль VPN. Откройте WDTT Plus."
+                val status = "Не удалось прочитать обновлённый профиль VPN. Откройте TARVIS."
                 releaseTrustedWifiTransitionWakeLock()
                 TunnelManager.noteTrustedWifiEvent(
                     "resume_profile_refresh",
@@ -2436,6 +2851,7 @@ class TunnelService : Service() {
     private fun setupNetworkCallback() {
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         activeNetworks.clear()
+        networkSuspensions.clear()
         wifiTransportNetworks.clear()
         trustedWifiResumeNetworks.clear()
         
@@ -2447,6 +2863,7 @@ class TunnelService : Service() {
                 }
                 val wasEmpty = activeNetworks.isEmpty()
                 activeNetworks.add(network)
+                TunnelManager.noteUnderlyingNetworkAvailabilityChanged(available = true)
                 reconcileBackgroundConnectionLocks()
                 scheduleProxyBindingRefresh()
                 if (AMNEZIA_STYLE_RECOVERY) {
@@ -2476,6 +2893,10 @@ class TunnelService : Service() {
                 super.onLost(network)
                 val networkLostAt = System.currentTimeMillis()
                 activeNetworks.remove(network)
+                networkSuspensions.lost(network)
+                if (!networkSuspensions.hasAvailable(activeNetworks)) {
+                    TunnelManager.noteUnderlyingNetworkAvailabilityChanged(available = false)
+                }
                 wifiTransportNetworks.remove(network)
                 trustedWifiResumeNetworks.lost(network)
                 reconcileBackgroundConnectionLocks()
@@ -2536,6 +2957,15 @@ class TunnelService : Service() {
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 super.onCapabilitiesChanged(network, networkCapabilities)
+                val dataAvailable = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+                val recovered = networkSuspensions.update(network, dataAvailable)
+                TunnelManager.noteUnderlyingNetworkAvailabilityChanged(
+                    available = networkSuspensions.hasAvailable(activeNetworks),
+                    recovered = recovered,
+                )
+                if (recovered && AMNEZIA_STYLE_RECOVERY) {
+                    scheduleUnderlyingNetworkReconnect("Android возобновил передачу данных в прежней сети")
+                }
                 val usableRealNetwork =
                     networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                         networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
@@ -2647,7 +3077,8 @@ class TunnelService : Service() {
                     graceMs = transportRecoveryPolicy(
                         lastStartParams?.configFirstStart == true
                     ).networkSettleDelayMs,
-                    replaceGrace = false
+                    replaceGrace = false,
+                    event = ChannelRecoveryCause.UNKNOWN,
                 )
             }
             ValidatedNetworkTransition.UNCHANGED -> Unit
@@ -2718,6 +3149,8 @@ class TunnelService : Service() {
                         wakeRecoveryGraceActive = TunnelManager.isWakeRecoveryGraceActive(),
                         realNetworkAvailable = hasAnyRealNetwork(),
                         captchaActive = TunnelManager.isCaptchaInProgress(),
+                        holdConnection = screenOffMode == ScreenOffMode.HOLD_CONNECTION,
+                        vpnSlotYieldRequested = TunnelManager.vpnSlotYieldRequested.value,
                     )
                 ) {
                     Log.d("TunnelService", "Пропускаем reconnect: состояние VPN уже изменилось")
@@ -2729,7 +3162,7 @@ class TunnelService : Service() {
                     Log.d("TunnelService", "Пропускаем reconnect: недавний reconnect уже был")
                     return@launch
                 }
-                if (TunnelManager.hasFreshTunnelActivitySince(stableNetworkEvidenceSinceMs)) {
+                if (TunnelManager.hasFreshTransportPathSince(stableNetworkEvidenceSinceMs)) {
                     stableNetworkWasLost = false
                     Log.d("TunnelService", "Пропускаем reconnect: транспорт уже получает данные на новой сети")
                     return@launch
@@ -2754,12 +3187,15 @@ class TunnelService : Service() {
     
     @Suppress("DEPRECATION")
     private fun hasAnyRealNetwork(): Boolean {
-        val cm = connectivityManager ?: return activeNetworks.isNotEmpty()
-        if (activeNetworks.isNotEmpty()) return true
+        // Keep this check usable independently of callback registration.
+        val cm = connectivityManager ?: getSystemService(ConnectivityManager::class.java)
+            ?: return activeNetworks.isNotEmpty()
+        if (networkSuspensions.hasAvailable(activeNetworks)) return true
         return cm.allNetworks.any { network ->
             val caps = cm.getNetworkCapabilities(network) ?: return@any false
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
         }
     }
 
@@ -2777,8 +3213,20 @@ class TunnelService : Service() {
     private fun isDeviceInteractive(): Boolean =
         (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
 
-    private fun observeDeviceInteractiveState(interactive: Boolean) {
-        if (lastKnownDeviceInteractive == interactive) return
+    private fun handleObservedScreenState(interactive: Boolean) {
+        val changed = observeDeviceInteractiveState(interactive)
+        if (interactive) {
+            resumeSleepPausedTunnelIfNeeded(SleepResumeTrigger.SCREEN_ON)
+            scheduleTrustedWifiEvaluation(delayMs = 0L)
+        } else if (changed) {
+            wakeRescueJob?.cancel()
+            wakeRescueJob = null
+            scheduleSleepPauseIfNeeded(startNewScreenOffCycle = true)
+        }
+    }
+
+    private fun observeDeviceInteractiveState(interactive: Boolean): Boolean {
+        if (lastKnownDeviceInteractive == interactive) return false
         lastKnownDeviceInteractive = interactive
         if (interactive) {
             // В усиленном режиме CPU-lock уже подготовлен до гашения экрана.
@@ -2791,7 +3239,7 @@ class TunnelService : Service() {
                 updateNotification(buildTunnelNotificationText())
             }
         } else {
-            TunnelManager.noteDeviceSleepStarted()
+            TunnelManager.noteDeviceSleepStarted(heldConnection = screenOffMode == ScreenOffMode.HOLD_CONNECTION)
             val policy = when (screenOffMode) {
                 ScreenOffMode.BALANCED -> "Сбалансированно"
                 ScreenOffMode.HOLD_CONNECTION -> "Удерживать соединение"
@@ -2809,6 +3257,7 @@ class TunnelService : Service() {
                 updateNotification(buildTunnelNotificationText())
             }
         }
+        return true
     }
 
     @Suppress("DEPRECATION")
@@ -2875,7 +3324,7 @@ class TunnelService : Service() {
                     }
                     return@launch
                 }
-                // Сетевое событие могло прийти во время рукопожатия WDTT.
+                // Сетевое событие могло прийти во время рукопожатия TARVIS.
                 // Дожидаемся PROXY_READY, чтобы не потерять новый LAN-адрес.
                 delay(1_000L)
             }
@@ -2890,7 +3339,8 @@ class TunnelService : Service() {
         TunnelManager.noteUnderlyingNetworkChanged(
             "сеть временно пропала",
             graceMs = NETWORK_LOSS_GRACE_MS + NETWORK_RETURN_SETTLE_MS,
-            replaceGrace = true
+            replaceGrace = true,
+            event = ChannelRecoveryCause.NETWORK_UNAVAILABLE,
         )
         networkChangeJob?.cancel()
         networkChangeJob = TunnelManager.scope.launch(Dispatchers.Main) {
@@ -2918,7 +3368,8 @@ class TunnelService : Service() {
         ) return
         val now = System.currentTimeMillis()
         lastNetworkChangeTime = now
-        TunnelManager.noteUnderlyingNetworkChanged("сеть вернулась", graceMs = NETWORK_RETURN_SETTLE_MS, replaceGrace = true)
+        TunnelManager.noteUnderlyingNetworkChanged("сеть вернулась", graceMs = NETWORK_RETURN_SETTLE_MS,
+            replaceGrace = true, event = ChannelRecoveryCause.NETWORK_RETURNED)
         networkChangeJob?.cancel()
         networkChangeJob = TunnelManager.scope.launch(Dispatchers.Main) {
             Log.d("TunnelService", "Сеть появилась, ждём стабилизации перед возобновлением")
@@ -2934,6 +3385,7 @@ class TunnelService : Service() {
             networkPausedByLoss = false
             isTunnelPaused = false
             TunnelManager.resume()
+            schedulePeriodicRestart(5 * 60_000L)
             updateNotification(buildTunnelNotificationText())
         }
     }
@@ -3229,9 +3681,9 @@ class TunnelService : Service() {
                 ) {
                     Log.w(
                         "TunnelService",
-                        "Внешняя остановка VPN подтверждена; WDTT Plus не будет повторно занимать VPN-слот."
+                        "Внешняя остановка VPN подтверждена; TARVIS не будет повторно занимать VPN-слот."
                     )
-                    stopTunnel(TunnelStopReason.VpnStoppedExternally)
+                    stopTunnel(TunnelManager.vpnSlotYieldStopReason)
                     break
                 }
                 if (trustedWifiResumeInProgress) {
@@ -3270,36 +3722,33 @@ class TunnelService : Service() {
                 if (
                     !shouldKeepTunnelServiceAlive(
                         tunnelRunning = TunnelManager.running.value,
-                        tunnelStarting =
-                            TunnelManager.transition.value == TunnelTransition.STARTING &&
-                                lastStartParams?.let { params ->
-                                    shouldUseRtMasqueServerBootstrap(
-                                        rtMasque = params.rtMasque,
-                                        serverBootstrap = params.rtMasqueServerBootstrap,
-                                    )
-                                } == true,
+                        tunnelTransition = TunnelManager.transition.value,
+                        pendingStart = pendingStartJob?.isActive == true,
                         tunnelPaused = isTunnelPaused,
                         trustedWifiWaiting = trustedWifiWaiting,
                         trustedWifiResumeInProgress = trustedWifiResumeInProgress
                     )
                 ) {
-                    // Туннель полностью остановлен (не на паузе) — убиваем сервис
+                    TunnelManager.noteSystemLifecycleEvent(
+                        "service_idle_stop", "Подключение не запущено; завершение службы без активной попытки",
+                    )
                     stopSelf()
                     break
                 }
                 val deviceInteractive = isDeviceInteractive()
+                // Also observe while intentionally paused: after a missed
+                // SCREEN_ON broadcast the sleep policy must still resume VPN.
+                if (deviceInteractive != lastKnownDeviceInteractive) handleObservedScreenState(deviceInteractive)
                 if (TunnelManager.running.value && !isTunnelPaused) {
                     releaseTransitionLocksAfterTunnelStart()
                     reconcileBackgroundConnectionLocks()
                     val helper = WireGuardHelper(applicationContext)
                     val startupWindow = System.currentTimeMillis() - TunnelManager.processStartedAtMs < INITIAL_VPN_START_GRACE_MS
                     val captchaActive = TunnelManager.isCaptchaInProgress()
-                    // Не полагаемся только на broadcast: после глубокого сна первая
-                    // итерация службы иногда выполняется раньше ACTION_SCREEN_ON.
-                    observeDeviceInteractiveState(deviceInteractive)
                     val shouldInspectVpnInterface =
                         TunnelManager.activeMode.value == TUNNEL_MODE_VPN &&
-                            deviceInteractive && !startupWindow && !captchaActive
+                            (deviceInteractive || screenOffMode == ScreenOffMode.HOLD_CONNECTION) &&
+                            !startupWindow && !captchaActive && !trustedWifiWaiting && requestedStopReason == null
                     val vpnInterfaceUp = !shouldInspectVpnInterface || helper.isTunnelUp()
                     if (vpnInterfaceUp) {
                         vpnInterfaceMissingSinceMs = 0L
@@ -3326,8 +3775,9 @@ class TunnelService : Service() {
                                 captchaActive = captchaActive,
                                 vpnSlotYieldRequested = TunnelManager.vpnSlotYieldRequested.value,
                                 missingForMs = missingForMs,
-                                validatedNetworkAvailable = hasValidatedRealNetwork(),
+                                realNetworkAvailable = hasAnyRealNetwork(),
                                 sinceLastAttemptMs = sinceLastAttemptMs,
+                                holdConnection = screenOffMode == ScreenOffMode.HOLD_CONNECTION,
                             )
                         ) {
                             lastVpnInterfaceRecoveryAttemptAtMs = now
@@ -3346,6 +3796,7 @@ class TunnelService : Service() {
                             vpnInterfaceUp = vpnInterfaceUp,
                             deviceInteractive = deviceInteractive,
                             realNetworkAvailable = hasAnyRealNetwork(),
+                            holdConnection = screenOffMode == ScreenOffMode.HOLD_CONNECTION,
                         )
                     ) {
                         when (TunnelManager.pollNetworkRecoveryAction()) {
@@ -3362,7 +3813,7 @@ class TunnelService : Service() {
                                 TunnelManager.markStoppedAfterFailedRecovery()
                                 val issue = TunnelManager.connectionIssue.value
                                 showTunnelAlertNotification(
-                                    issue?.title ?: "WDTT Plus остановил соединение",
+                                    issue?.title ?: "TARVIS остановил соединение",
                                     issue?.action
                                         ?: "Связь не восстановилась автоматически. Проверьте сеть и включите соединение снова."
                                 )
@@ -3389,7 +3840,7 @@ class TunnelService : Service() {
     }
 
     private fun isAppDefaultNetworkAnotherVpn(): Boolean {
-        val manager = connectivityManager ?: return false
+        val manager = connectivityManager ?: getSystemService(ConnectivityManager::class.java) ?: return false
         val network = runCatching { manager.activeNetwork }.getOrNull() ?: return false
         val capabilities = runCatching { manager.getNetworkCapabilities(network) }.getOrNull()
             ?: return false
@@ -3434,19 +3885,22 @@ class TunnelService : Service() {
         proxyVpnCaptureObservations = 0
         TunnelManager.noteProxyCapturedByVpn()
         showTunnelAlertNotification(
-            "Прокси WDTT Plus остановлен",
-            "Исключите WDTT Plus из маршрутизации внешнего VPN, чтобы убрать цикл и вернуть интернет.",
+            "Прокси TARVIS остановлен",
+            "Исключите TARVIS из маршрутизации внешнего VPN, чтобы убрать цикл и вернуть интернет.",
         )
         stopTunnel(TunnelStopReason.ProxyCapturedByVpn)
     }
 
     private fun buildTunnelNotificationText(): String {
+        if (TunnelManager.transition.value == TunnelTransition.STOPPING) return "Отключение…"
         val issueTitle = TunnelManager.connectionIssueTitleForNotification()
         if (issueTitle != null) return issueTitle
 
         val nowElapsedMs = SystemClock.elapsedRealtime()
+        val recoveryCause = TunnelManager.channelRecoveryCause.value
         sleepWakeResultText?.let { result ->
-            if (nowElapsedMs < sleepWakeResultVisibleUntilMs) return result
+            if (nowElapsedMs < sleepWakeResultVisibleUntilMs && recoveryCause in
+                setOf(ChannelRecoveryCause.SCREEN_WAKE, ChannelRecoveryCause.UNKNOWN)) return result
             sleepWakeResultText = null
             sleepWakeResultVisibleUntilMs = 0L
         }
@@ -3457,6 +3911,7 @@ class TunnelService : Service() {
                 readyWorkers = ready,
                 targetWorkers = total,
                 heldConnection = TunnelManager.wakeRecoveryHeldConnection.value,
+                cause = recoveryCause,
             )
         }
         val statsText = TunnelManager.stats.value.trim()
@@ -3484,10 +3939,11 @@ class TunnelService : Service() {
         sleepWakeResultVisibleUntilMs = 0L
     }
 
-    private fun showTunnelAlertNotification(title: String, text: String) {
+    private fun showTunnelAlertNotification(title: String, text: String, notificationId: Int = TUNNEL_ALERT_NOTIFICATION_ID) {
         val openIntent = PendingIntent.getActivity(
-            this, 3,
+            this, if (notificationId == TRAFFIC_ALERT_NOTIFICATION_ID) 103 else 3,
             Intent(this, MainActivity::class.java).apply {
+                if (notificationId == TRAFFIC_ALERT_NOTIFICATION_ID) action = ACTION_SHOW_TUNNEL_STATUS
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -3504,13 +3960,13 @@ class TunnelService : Service() {
             .setAutoCancel(true)
             .setSilent(true)
             .build()
-        getSystemService(NotificationManager::class.java).notify(TUNNEL_ALERT_NOTIFICATION_ID, notification)
+        getSystemService(NotificationManager::class.java).notify(notificationId, notification)
     }
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             TUNNEL_NOTIFICATION_CHANNEL_ID,
-            "WDTT Plus Туннель",
+            "TARVIS Туннель",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "Уведомление о работе туннеля"
@@ -3523,7 +3979,7 @@ class TunnelService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         val alertChannel = NotificationChannel(
             TUNNEL_ALERT_CHANNEL_ID,
-            "WDTT Plus проблемы туннеля",
+            "TARVIS проблемы туннеля",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
             description = "Уведомления, когда VPN не смог восстановить соединение"
@@ -3547,6 +4003,7 @@ class TunnelService : Service() {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java).apply {
+                if (TunnelManager.trafficStatus.value?.blocked == true) action = ACTION_SHOW_TUNNEL_STATUS
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -3605,11 +4062,25 @@ class TunnelService : Service() {
     }
 
     private fun startPersistentForeground(notification: Notification) {
+        if (activeInstance !== this || intentionalStopCompleted) return
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(TUNNEL_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(TUNNEL_NOTIFICATION_ID, notification)
         }
+        foregroundNotificationAttached = true
+    }
+
+    private fun removeTunnelNotification() {
+        foregroundNotificationAttached = false
+        if (activeInstance !== this) return
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        // STOP may start a non-foreground service (for example from an old
+        // notification). stopForeground alone cannot remove that posted record.
+        getSystemService(NotificationManager::class.java).cancel(TUNNEL_NOTIFICATION_ID)
+        lastNotificationTitle = null
+        lastNotificationText = null
+        lastNotificationSmallIcon = null
     }
 
     private fun updateNotification(
@@ -3617,6 +4088,7 @@ class TunnelService : Service() {
         title: String = notificationProfileTitle,
         smallIcon: Int = R.drawable.ic_notification_icon,
     ) {
+        if (!foregroundNotificationAttached || intentionalStopCompleted || activeInstance !== this) return
         if (sleepTimerNotificationActive) return
         if (
             lastNotificationTitle == title &&
@@ -3640,6 +4112,7 @@ class TunnelService : Service() {
         deadlineWallMs: Long,
         actions: List<TunnelNotificationAction>,
     ) {
+        if (!foregroundNotificationAttached || intentionalStopCompleted || activeInstance !== this) return
         sleepTimerNotificationActive = true
         lastNotificationTitle = null
         lastNotificationText = null
@@ -3665,11 +4138,15 @@ class TunnelService : Service() {
     }
 
     override fun onDestroy() {
+        removeTunnelNotification()
+        if (activeInstance === this) activeInstance = null
+        TunnelAutomationRuntime.cancelRestart(applicationContext)
         super.onDestroy()
         val stopReasonOnUnexpectedDestroy = requestedStopReason ?: TunnelStopReason.ServiceDestroyed
         val stopWasCompleted = intentionalStopCompleted
         invalidatePendingStart()
         serviceScope.cancel()
+        getSystemService(NotificationManager::class.java).cancel(TRAFFIC_ALERT_NOTIFICATION_ID)
         wakeRescueJob?.cancel()
         cancelTimerResumeTransportConfirmation()
         networkChangeJob?.cancel()
@@ -3710,7 +4187,8 @@ class TunnelService : Service() {
             CaptchaWebViewManager.onTunnelStop()
             releaseWakeLock()
             releaseWifiLock()
-            TunnelManager.stop(stopReasonOnUnexpectedDestroy)
+            TunnelManager.stop(stopReasonOnUnexpectedDestroy,
+                continueStop = { activeInstance == null || activeInstance === this })
         }
     }
 

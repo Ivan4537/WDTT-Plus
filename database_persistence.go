@@ -78,6 +78,9 @@ func decodeDatabase(data []byte) (*Database, error) {
 		if password == "" || entry == nil {
 			return nil, errors.New("база WDTT содержит пустую или повреждённую запись доступа")
 		}
+		if err := entry.Limits.validate(); err != nil {
+			return nil, err
+		}
 	}
 	for deviceID, device := range loaded.Devices {
 		if deviceID == "" || device == nil {

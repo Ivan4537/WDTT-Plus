@@ -13,6 +13,39 @@ class AppUpdateTest {
     private val staleSha = "2".repeat(64)
 
     @Test
+    fun automaticUpdates_remainDisabledWhenPostponementExpires() {
+        val disabled = AutomaticUpdateSettings(intervalMinutes = UPDATE_CHECK_NEVER, postponedUntil = 5_000L)
+
+        assertFalse(disabled.canCheck(4_999L))
+        assertFalse(disabled.canCheck(5_000L))
+        assertFalse(disabled.canCheck(Long.MAX_VALUE))
+    }
+
+    @Test
+    fun later_pausesAllAutomaticChecksForExactlyTwentyFourHours() {
+        val pressedAt = 1_000_000L
+        val policy = AutomaticUpdateSettings(postponedUntil = pressedAt + UPDATE_POSTPONE_DURATION_MS)
+
+        assertEquals(86_400_000L, UPDATE_POSTPONE_DURATION_MS)
+        // The policy has no release key: publishing another version or APK fix cannot bypass Later.
+        assertTrue(policy.enabled)
+        assertFalse(policy.canCheck(pressedAt))
+        assertFalse(policy.canCheck(pressedAt + UPDATE_POSTPONE_DURATION_MS - 1L))
+        assertTrue(policy.canCheck(pressedAt + UPDATE_POSTPONE_DURATION_MS))
+    }
+
+    @Test
+    fun enablingAutomaticUpdates_doesNotBypassAnExistingPause() {
+        val paused = AutomaticUpdateSettings(postponedUntil = 5_000L)
+        val switchedOff = paused.copy(intervalMinutes = UPDATE_CHECK_NEVER)
+        val switchedOn = switchedOff.copy(intervalMinutes = DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES)
+
+        assertTrue(switchedOn.enabled)
+        assertFalse(switchedOn.canCheck(4_999L))
+        assertTrue(switchedOn.canCheck(5_000L))
+    }
+
+    @Test
     fun slowDirectDownloadFallsBackOnlyWhenRelayIsReady() {
         assertFalse(shouldFallbackSlowDirectUpdateDownload(true, 100L, 7_999L))
         assertFalse(shouldFallbackSlowDirectUpdateDownload(false, 1L, 60_000L))
@@ -71,6 +104,19 @@ class AppUpdateTest {
     }
 
     @Test
+    fun androidUpdateRejectsWindowsStableAndBetaMetadata() {
+        for (tag in listOf("windows-v22.0.0", "windows-v22.0.1-beta.1", "v22.0.0", "v22-beta.1")) {
+            assertFalse(isNewerVersion("20", tag))
+            assertFalse(isSameVersion("21", tag))
+            assertEquals(null, parseRelayedUpdateMetadata("""
+                {"version_tag":"$tag","source":"release",
+                 "release_url":"https://github.com/Ivan4537/WDTT-Plus/releases/tag/$tag","assets":[]}
+            """.trimIndent()))
+        }
+        assertTrue(isNewerVersion("20", "v21"))
+    }
+
+    @Test
     fun updateInterval_usesAtLeastThirtyMinutesAndSupportsNever() {
         assertEquals(null, updateIntervalMinutesToMillis(UPDATE_CHECK_NEVER))
         assertEquals(30L * 60L * 1000L, updateIntervalMinutesToMillis(1))
@@ -97,6 +143,27 @@ class AppUpdateTest {
                 now = now
             )
         )
+    }
+
+    @Test
+    fun renamedApkRemainsAnUpdateFromTheSameOfficialRepository() {
+        for (prefix in listOf("WDTT-Plus", "TARVIS")) {
+            val name = "$prefix-v21-universal-release.apk"
+            val asset = AppReleaseAsset(
+                name = name,
+                downloadUrl = "https://github.com/Ivan4537/WDTT-Plus/releases/download/v21/$name",
+                sizeBytes = 42L,
+                digest = "sha256:${"a".repeat(64)}",
+            )
+            val release = AppReleaseInfo(
+                versionTag = "v21",
+                releaseUrl = "https://github.com/Ivan4537/WDTT-Plus/releases/tag/v21",
+                source = RemoteVersionSource.Release,
+                assets = listOf(asset),
+            )
+
+            assertEquals(asset, selectUpdateApkAsset(release))
+        }
     }
 
     @Test

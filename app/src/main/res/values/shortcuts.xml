@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_connect">Подключить</string>
+    <string name="shortcut_connect_long">Подключить TARVIS</string>
+    <string name="shortcut_disconnect">Отключить</string>
+    <string name="shortcut_disconnect_long">Отключить TARVIS</string>
+</resources>

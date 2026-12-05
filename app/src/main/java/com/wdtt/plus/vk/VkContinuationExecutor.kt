@@ -100,7 +100,7 @@ object VkContinuationExecutor : LocalContinuationExtension {
         hasCompleteLocalValues: Boolean,
         onProgress: (String) -> Unit,
     ): Uri {
-        check(target.completion.available) { "WDTT Plus не выдал разрешение на получение." }
+        check(target.completion.available) { "TARVIS не выдал разрешение на получение." }
         var callback = ActiveCallback(CompletableDeferred())
         var closeModernWindow: (() -> Unit)? = null
         synchronized(callbackLock) {
@@ -309,7 +309,7 @@ object VkContinuationExecutor : LocalContinuationExtension {
             val documentUri = RemoteDocumentGateway.extractLink(callbackUri)?.let { callbackUri }
                 ?: RemoteContinuationLauncher.callbackDocumentUri(callbackUri)
                 ?: throw IllegalStateException(
-                    "WDTT Plus получил повреждённый результат автоматической настройки.",
+                    "TARVIS получил повреждённый результат автоматической настройки.",
                 )
             markReadyDocument(activity, documentUri)
             progress(onProgress, "Хеши получены. Обновляю профиль…")

@@ -14,6 +14,7 @@ import (
 
 const (
 	workersPerGroup              = 9
+	maxClientWorkers             = 108
 	defaultCycleSecs             = 36000
 	defaultWorkerRetryMin        = 5 * time.Second
 	defaultWorkerRetryMax        = 15 * time.Second
@@ -91,6 +92,18 @@ func workerHashCandidates(hashes []string, hashIndex, requestedWorkers int, fall
 		result = append(result, hashes[index])
 	}
 	return result
+}
+
+func shouldRotateRelayHash(tp *TurnParams, credentials Credentials, failures int, streamFirst bool) bool {
+	if failures <= 0 || len(credentials.TurnURLs) == 0 {
+		return false
+	}
+	pathCount := len(credentials.TurnURLs)
+	if tp.Auto != nil {
+		paths := connectionPaths(sessionTURNCandidatesForAttempt(credentials.TurnURLs, 1, 0, tp, streamFirst), tp, tp.NoUDP)
+		pathCount = min(len(paths), connectionAttemptBudget)
+	}
+	return pathCount > 0 && failures%pathCount == 0
 }
 
 // startPacer распределяет первичные подключения всех групп по общей шкале
@@ -698,6 +711,11 @@ func WorkerGroup(
 					if ctx.Err() != nil {
 						return
 					}
+					if errors.Is(sessErr, errWorkerWakeReauthentication) {
+						// Wake verification of an old server reuses the same path
+						// and cached credentials; it is not a TURN/network failure.
+						continue
+					}
 					if errors.Is(sessErr, errUplinkPathReplacement) {
 						// Local delivery failure does not invalidate VK credentials.
 						// The dispatcher has already granted a bounded recovery permit.
@@ -773,13 +791,13 @@ func WorkerGroup(
 							return
 						}
 						continue
-					} else if tp.Auto == nil && relayHandshakeFailed &&
+					} else if relayHandshakeFailed &&
 						hashFallback &&
-						len(credsSnapshot.TurnURLs) > 0 &&
-						turnCandidateRetry%len(credsSnapshot.TurnURLs) == 0 {
+						len(hashCandidates) > 1 &&
+						shouldRotateRelayHash(tp, credsSnapshot, turnCandidateRetry, turnStreamFirst) {
 						log.Printf("[ВОРКЕР #%d] Ошибка (попытка %d): %s", wid, attempt, errStr)
 						log.Printf(
-							"[ВОРКЕР #%d] [TURN] Все relay-пути текущего VK-хеша не провели DTLS; пробуем резервный хеш",
+							"[ВОРКЕР #%d] [TURN] Relay-пути текущего VK-хеша не ответили; пробуем резервный хеш",
 							wid,
 						)
 						refreshResult = refreshCreds("TURN relay handshake timeout", credsRevision)
@@ -823,6 +841,9 @@ func isTerminalGroupCredentialError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if authorizedVKNeedsAction(err) {
+		return true
+	}
 	message := strings.ToUpper(err.Error())
 	return strings.Contains(message, "INVALID_JOIN_LINK") ||
 		strings.Contains(message, "ANON_BLOCKED") ||
@@ -841,7 +862,7 @@ func isHashFallbackCredentialError(err error) bool {
 }
 
 func shouldRotateHashAfterRepeatedCredentialError(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || authorizedVKNeedsAction(err) {
 		return false
 	}
 	message := strings.ToUpper(err.Error())

@@ -6,6 +6,8 @@ IFS=$'\n\t'
 readonly TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly INSTALLER="$(cd "$TEST_DIR/.." && pwd)/install.sh"
 readonly REPOSITORY_ROOT="$(cd "$TEST_DIR/../.." && pwd)"
+source "$REPOSITORY_ROOT/server-installer/compatibility-contract.env"
+readonly TEST_INSTALLER_VERSION="$("$INSTALLER" --version)"
 
 declare -a SANDBOXES=()
 TESTS_RUN=0
@@ -38,7 +40,7 @@ new_sandbox() {
 make_fake_binary() {
     local target="$1"
     local build_id="$2"
-    local reported_version="${3:-20}"
+    local reported_version="${3:-$WDTT_SERVER_VERSION}"
     cat >"$target" <<EOF
 #!/usr/bin/env bash
 if [[ "\${1:-}" == "--version" ]]; then
@@ -164,7 +166,7 @@ test_help_and_syntax() {
     output="$(mktemp /tmp/wdtt-installer-menu.XXXXXX)"
     bash -n "$INSTALLER"
     "$INSTALLER" --help >"$output"
-    [[ "$("$INSTALLER" --version)" == "0.20.3" ]] ||
+    [[ "$TEST_INSTALLER_VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]] ||
         fail "команда --version вернула неожиданный результат"
     ! grep -Fq "install.sh start" "$output" ||
         fail "справка показывает alias start как отдельный основной сценарий"
@@ -383,7 +385,7 @@ test_wizard_on_android_deploy_is_guidance_not_failure() {
     tr -d '\r' <"$output" >"$clean"
     grep -Fq "На сервере уже обнаружен совместимый Android-деплой." "$clean" ||
         fail "мастер не объяснил найденный Android-деплой"
-    grep -Fq "✓ Совместимость подтверждена: контракт 1, wdtt-server 20." "$clean" ||
+    grep -Fq "✓ Совместимость подтверждена: контракт 1, wdtt-server $WDTT_SERVER_VERSION." "$clean" ||
         fail "мастер не показал краткую совместимость"
     grep -Fq "Сейчас изменений на сервере не выполнено." "$clean" ||
         fail "мастер не подтвердил отсутствие изменений"
@@ -458,9 +460,9 @@ test_first_install_keeps_secrets_out_of_unit() {
     grep -Fq "ExecStopPost=/var/lib/wdtt-server-installer/network-runtime.sh cleanup" \
         "$root/etc/systemd/system/wdtt.service" ||
         fail "unit не очищает сетевое состояние после остановки"
-    grep -Fq "IFS='=' read -r key value" \
+    grep -Fq -- "-network-cleanup" \
         "$root/var/lib/wdtt-server-installer/network-runtime.sh" ||
-        fail "сетевой скрипт не сохраняет sysctl в формате ключ=значение"
+        fail "сетевой скрипт не использует журнал сети WDTT"
     grep -Fq -- "-dns 1.1.1.1" "$root/etc/systemd/system/wdtt.service" ||
         fail "unit не передаёт DNS серверу"
     [[ "$(stat -c '%a' "$root/etc/wdtt/passwords.json")" == "600" ]] ||
@@ -861,6 +863,22 @@ test_handoff_android_preserves_data_and_allows_roundtrip() {
 
     run_installer "$root" handoff-android --yes >/dev/null
 
+    grep -Fqx '# WDTT runtime interface: wdtt0' "$root/etc/systemd/system/wdtt.service" ||
+        fail "передача не оставила сведения об интерфейсе для старых Android-приложений"
+
+    android_probe=$(python3 - "$REPOSITORY_ROOT/app/src/main/java/com/wdtt/plus/ui/DeployTab.kt" <<'PY'
+import pathlib,sys
+source=pathlib.Path(sys.argv[1]).read_text()
+function=source.split('internal fun standaloneInstallerOwnershipProbeScript',1)[1].split('internal fun deploymentOwnershipFromProbe',1)[0]
+body=function.split('"""',1)[1].split('""".trimIndent()',1)[0]
+helpers=pathlib.Path(sys.argv[1]).with_name('ServerInstallationProbe.kt').read_text().split('"""',2)[1]
+print((helpers+'\n'+body).replace("${'$'}",'$').replace('${shellQuote(normalizedPrefix)}','"$1"'))
+PY
+    )
+    android_result=$(bash -c "$android_probe" bash "$root")
+    grep -Fxq 'WDTT_ANDROID_DEPLOY_MANAGED=1' <<< "$android_result" ||
+        fail "настоящая проверка Android не распознала результат handoff-android"
+
     grep -Fqx '# Managed by WDTT Plus Android deploy' \
         "$root/etc/systemd/system/wdtt.service" ||
         fail "передача не записала Android ownership-маркер"
@@ -1193,7 +1211,7 @@ test_failed_update_restores_previous_binary() {
         fail "неуспешное обновление изменило базу"
     local status_output
     status_output="$(run_installer "$root" status)"
-    grep -Fq "Состояние установки: ручная установка WDTT Plus" <<<"$status_output" ||
+    grep -Fq "Состояние установки: ручная установка TARVIS" <<<"$status_output" ||
         fail "после отката потеряна метка владения: $status_output"
     pass "неуспешное обновление возвращает прежнюю версию"
 }
@@ -1321,7 +1339,7 @@ test_monitor_reports_safe_aggregates() {
     mv "$pending" "$database"
 
     run_installer "$root" monitor >"$output"
-    grep -Fq "Мониторинг WDTT Plus" "$output" ||
+    grep -Fq "Мониторинг TARVIS" "$output" ||
         fail "monitor не показал заголовок"
     grep -Fq "Клиенты: всего 1, активных 1" "$output" ||
         fail "monitor не показал агрегаты клиентов"
@@ -1829,20 +1847,20 @@ test_installer_version_difference_triggers_update() {
 
     run_installer "$root" install --binary "$binary" --yes >"$output"
 
-    grep -Fq "установщик:  0.20.3" "$output" ||
+    grep -Fq "установщик:  $TEST_INSTALLER_VERSION" "$output" ||
         fail "план не показал версию запущенного установщика"
     grep -Fq "установлен:  0.2.0" "$output" ||
         fail "план не показал прежнюю установленную версию"
-    grep -Fxq "installer_version=0.20.3" "$ownership" ||
+    grep -Fxq "installer_version=$TEST_INSTALLER_VERSION" "$ownership" ||
         fail "повтор не обновил версию в метке владения"
     find "$root/var/lib/wdtt-server-installer/backups" -mindepth 1 -maxdepth 1 \
         -type d | grep -q . ||
         fail "различие версий ошибочно обработано как no-op"
 
     run_installer "$root" status >"$output"
-    grep -Fq "Версия этого установщика: 0.20.3" "$output" ||
+    grep -Fq "Версия этого установщика: $TEST_INSTALLER_VERSION" "$output" ||
         fail "status не показывает версию файла"
-    grep -Fq "Установлено версией: 0.20.3" "$output" ||
+    grep -Fq "Установлено версией: $TEST_INSTALLER_VERSION" "$output" ||
         fail "status не показывает установленную версию"
     grep -Fq "Версии установщика: совпадают" "$output" ||
         fail "status не сравнивает версии"
@@ -1862,7 +1880,7 @@ test_rejects_incompatible_server_version() {
     make_config "$config" "SafeOwnerPassword42"
 
     expect_failure "$output" run_installer "$root" check --binary "$binary" --config "$config"
-    grep -Fq "Поддерживается wdtt-server версии 20" "$output" ||
+    grep -Fq "Поддерживается wdtt-server версии $WDTT_SERVER_VERSION" "$output" ||
         fail "несовместимая версия сервера отклонена без понятной ошибки"
     pass "несовместимая версия wdtt-server отклоняется"
 }
@@ -2279,7 +2297,67 @@ test_state_directory_permissions_are_checked() {
     pass "небезопасные права каталога состояния блокируют действия"
 }
 
-printf '1..68\n'
+test_shared_app_lock_blocks_manual_adoption() {
+    local root binary output unit_before
+    new_sandbox; root="$NEW_SANDBOX/root"; binary="$NEW_SANDBOX/server"; output="$NEW_SANDBOX/output"
+    mkdir -p "$root/run/lock"; make_fake_binary "$binary" shared-lock
+    make_android_deploy_install "$root" "$binary" SyntheticOwnerPassword42
+    unit_before="$(sha256sum "$root/etc/systemd/system/wdtt.service")"
+    (
+        exec 8>"$root/run/lock/wdtt-plus-update.lock"; flock -n 8
+        expect_failure "$output" run_installer "$root" adopt-android --binary "$binary" --yes
+    )
+    grep -Fq 'Другая операция Android, Windows' "$output" || fail "общая блокировка не объяснена"
+    [[ "$(sha256sum "$root/etc/systemd/system/wdtt.service")" == "$unit_before" ]] || fail "занятая блокировка не защитила unit"
+    [[ ! -e "$root/var/lib/wdtt-server-installer/ownership" ]] || fail "занятая блокировка позволила сменить владельца"
+    run_installer "$root" adopt-android --binary "$binary" --yes >/dev/null
+    pass "общая блокировка приложения запрещает передачу, а после освобождения не мешает ей"
+}
+
+test_pending_app_transaction_blocks_manual_adoption() {
+    local root binary output state
+    new_sandbox; root="$NEW_SANDBOX/root"; binary="$NEW_SANDBOX/server"; output="$NEW_SANDBOX/output"
+    mkdir -p "$root/var/tmp/wdtt-plus-update-backup"; make_fake_binary "$binary" pending-app
+    make_android_deploy_install "$root" "$binary" SyntheticOwnerPassword42
+    for state in preparing prepared applying rolling_back committed corrupt; do
+        printf '%s\n' "$state" >"$root/var/tmp/wdtt-plus-update-backup/state"
+        expect_failure "$output" run_installer "$root" adopt-android --binary "$binary" --yes
+        grep -Fq 'незавершённая транзакция Android/Windows' "$output" || fail "состояние приложения $state не блокирует передачу"
+        [[ "$(cat "$root/var/tmp/wdtt-plus-update-backup/state")" == "$state" ]] || fail "изменена чужая страховочная копия"
+        [[ ! -e "$root/var/lib/wdtt-server-installer/ownership" ]] || fail "изменён владелец при чужой транзакции"
+    done
+    pass "все незавершённые состояния приложения требуют восстановления перед ручной передачей"
+}
+
+test_newer_installed_server_cannot_be_downgraded() {
+    local root binary initial output
+    new_sandbox; root="$NEW_SANDBOX/root"; binary="$NEW_SANDBOX/server"; initial="$NEW_SANDBOX/initial.json"; output="$NEW_SANDBOX/output"
+    mkdir -p "$root"; make_fake_binary "$binary" normal; make_config "$initial" SyntheticOwnerPassword42
+    run_installer "$root" install --binary "$binary" --config "$initial" --yes >/dev/null
+    make_fake_binary "$root/usr/local/bin/wdtt-server" newer "$((WDTT_SERVER_VERSION + 1))"
+    expect_failure "$output" run_installer "$root" install --binary "$binary" --yes
+    grep -Fq 'понижение версии запрещено' "$output" || fail "новый сервер не защищён от понижения"
+    [[ "$("$root/usr/local/bin/wdtt-server" --version)" == "$((WDTT_SERVER_VERSION + 1))" ]] || fail "новый сервер заменён"
+    pass "ручной установщик не понижает версию установленного сервера"
+}
+
+test_legacy_unmarked_data_only_is_adopted_without_loss() {
+    local root binary database_before keys_before
+    new_sandbox; root="$NEW_SANDBOX/root"; binary="$NEW_SANDBOX/server"
+    mkdir -p "$root"; make_fake_binary "$binary" legacy-data
+    make_preserved_android_data "$root" SyntheticOwnerPassword42
+    rm -f "$root/etc/wdtt/.android-deploy-preserved" "$root/etc/wdtt/operator-state"
+    database_before="$(sha256sum "$root/etc/wdtt/passwords.json")"; keys_before="$(sha256sum "$root/etc/wdtt/wg-keys.dat")"
+    run_installer "$root" adopt-android --binary "$binary" --yes >/dev/null
+    [[ "$(sha256sum "$root/etc/wdtt/passwords.json")" == "$database_before" && "$(sha256sum "$root/etc/wdtt/wg-keys.dat")" == "$keys_before" ]] || fail "старые сохранённые данные изменены"
+    pass "строго распознанные старые данные без маркера восстанавливаются без потерь"
+}
+
+printf '1..72\n'
+test_legacy_unmarked_data_only_is_adopted_without_loss
+test_shared_app_lock_blocks_manual_adoption
+test_pending_app_transaction_blocks_manual_adoption
+test_newer_installed_server_cannot_be_downgraded
 test_help_and_syntax
 test_large_disk_value_is_checked_without_awk_overflow
 test_menu_stays_open_after_failed_doctor

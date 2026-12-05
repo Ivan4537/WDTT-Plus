@@ -109,7 +109,8 @@ class TrustedWifiTest {
         assertTrue(
             shouldKeepTunnelServiceAlive(
                 tunnelRunning = false,
-                tunnelStarting = false,
+                tunnelTransition = TunnelTransition.IDLE,
+                pendingStart = false,
                 tunnelPaused = false,
                 trustedWifiWaiting = false,
                 trustedWifiResumeInProgress = true
@@ -118,7 +119,8 @@ class TrustedWifiTest {
         assertFalse(
             shouldKeepTunnelServiceAlive(
                 tunnelRunning = false,
-                tunnelStarting = false,
+                tunnelTransition = TunnelTransition.IDLE,
+                pendingStart = false,
                 tunnelPaused = false,
                 trustedWifiWaiting = false,
                 trustedWifiResumeInProgress = false
@@ -131,12 +133,34 @@ class TrustedWifiTest {
         assertTrue(
             shouldKeepTunnelServiceAlive(
                 tunnelRunning = false,
-                tunnelStarting = true,
+                tunnelTransition = TunnelTransition.STARTING,
+                pendingStart = false,
                 tunnelPaused = false,
                 trustedWifiWaiting = false,
                 trustedWifiResumeInProgress = false
             )
         )
+    }
+
+    @Test
+    fun `slow cold start survives preparation and process launch but not completion or stop`() {
+        fun alive(transition: TunnelTransition, pending: Boolean, running: Boolean = false) =
+            shouldKeepTunnelServiceAlive(
+                tunnelRunning = running,
+                tunnelTransition = transition,
+                pendingStart = pending,
+                tunnelPaused = false,
+                trustedWifiWaiting = false,
+                trustedWifiResumeInProgress = false,
+            )
+
+        // Boot profile preparation has not handed the request to the manager yet.
+        assertTrue(alive(TunnelTransition.IDLE, pending = true))
+        // The service job is complete, but cold native startup still awaits local data.
+        assertTrue(alive(TunnelTransition.STARTING, pending = false))
+        assertTrue(alive(TunnelTransition.IDLE, pending = false, running = true))
+        assertFalse(alive(TunnelTransition.IDLE, pending = false))
+        assertFalse(alive(TunnelTransition.STOPPING, pending = false))
     }
 
     @Test

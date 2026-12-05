@@ -16,6 +16,9 @@ internal class ModernVkFlowGuard {
     val allowPageStatus: Boolean get() = !bridgeStarted && acceptsPageCallbacks
     val acceptsPageCallbacks: Boolean get() = !containerHandoffPending && !terminal && !closed
 
+    // Silent auth redirects after Bridge startup must not cancel its watchdog.
+    fun waitsForLogin(authenticationPage: Boolean): Boolean = allowPageStatus && authenticationPage
+
     /** Reserve the mobile-to-container transition before returning to WebView. */
     fun beginContainerHandoff(): Boolean {
         if (!allowPageStatus || containerHandoffClaimed) return false

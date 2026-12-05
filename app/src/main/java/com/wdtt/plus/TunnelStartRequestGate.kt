@@ -17,4 +17,7 @@ internal class TunnelStartRequestGate {
 
     @Synchronized
     fun isCurrent(value: Long): Boolean = value == generation
+
+    @Synchronized
+    fun current(): Long = generation
 }

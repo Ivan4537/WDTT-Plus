@@ -17,6 +17,7 @@ readonly READY_DIR="$OUTPUTS_ROOT/release-ready"
 readonly LOCK_PATH="$OUTPUTS_ROOT/.server-installer-release.lock"
 
 TEMP_ROOT=""
+RELEASE_STAGE=""
 
 die() {
     printf 'Ошибка подготовки серверного комплекта: %s\n' "$*" >&2
@@ -24,6 +25,11 @@ die() {
 }
 
 cleanup() {
+    if [[ -n "$RELEASE_STAGE" && "$RELEASE_STAGE" == "$OUTPUTS_ROOT/.release-ready.stage.$$" &&
+        -d "$RELEASE_STAGE" && ! -L "$RELEASE_STAGE" ]]; then
+        find "$RELEASE_STAGE" -mindepth 1 -delete 2>/dev/null || true
+        rmdir "$RELEASE_STAGE" 2>/dev/null || true
+    fi
     if [[ -n "$TEMP_ROOT" && "$TEMP_ROOT" == /tmp/wdtt-server-release.* &&
         -d "$TEMP_ROOT" && ! -L "$TEMP_ROOT" ]]; then
         find "$TEMP_ROOT" -mindepth 1 -delete 2>/dev/null || true
@@ -34,7 +40,7 @@ trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
-Подготовка релизного комплекта WDTT Plus
+Подготовка релизного комплекта TARVIS
 
 Использование:
   release_bundle.sh sync-local
@@ -102,7 +108,7 @@ validate_versions() {
         die "версия Android-приложения должна быть целым числом"
     [[ "$APP_VERSION" == "$WDTT_SERVER_VERSION" ]] ||
         die "версии приложения ($APP_VERSION) и сервера ($WDTT_SERVER_VERSION) расходятся"
-    BUNDLE_NAME="WDTT-Plus-server-v${WDTT_SERVER_VERSION}-installer-${INSTALLER_VERSION}-linux-amd64"
+    BUNDLE_NAME="TARVIS-server-v${WDTT_SERVER_VERSION}-installer-${INSTALLER_VERSION}-linux-amd64"
     ARCHIVE_NAME="$BUNDLE_NAME.tar.gz"
     ARCHIVE_SUM_NAME="$ARCHIVE_NAME.sha256"
 }
@@ -150,10 +156,10 @@ verify_source_and_local_files() {
 
 expected_release_files() {
     printf '%s\n' \
-        "WDTT-Plus-v${APP_VERSION}-arm64-v8a-release.apk" \
-        "WDTT-Plus-v${APP_VERSION}-armeabi-v7a-release.apk" \
-        "WDTT-Plus-v${APP_VERSION}-universal-release.apk" \
-        "WDTT-Plus-v${APP_VERSION}-x86_64-release.apk" \
+        "TARVIS-v${APP_VERSION}-arm64-v8a-release.apk" \
+        "TARVIS-v${APP_VERSION}-armeabi-v7a-release.apk" \
+        "TARVIS-v${APP_VERSION}-universal-release.apk" \
+        "TARVIS-v${APP_VERSION}-x86_64-release.apk" \
         "$ARCHIVE_NAME" \
         "$ARCHIVE_SUM_NAME" |
         LC_ALL=C sort
@@ -227,7 +233,7 @@ verify_apks() {
     local release_dir="$1" abi apk extracted_server
     for abi in arm64-v8a armeabi-v7a x86_64 universal; do
         extracted_server="$TEMP_ROOT/apk-server-$abi"
-        apk="$release_dir/WDTT-Plus-v${APP_VERSION}-${abi}-release.apk"
+        apk="$release_dir/TARVIS-v${APP_VERSION}-${abi}-release.apk"
         require_regular_file "$apk"
         unzip -p "$apk" assets/server >"$extracted_server" ||
             die "в APK $abi отсутствует assets/server"
@@ -301,7 +307,7 @@ create_archive() {
 copy_release_apks() {
     local release_stage="$1" abi source target
     for abi in arm64-v8a armeabi-v7a x86_64 universal; do
-        source="$APK_DIR/WDTT-Plus-v${APP_VERSION}-${abi}-release.apk"
+        source="$APK_DIR/TARVIS-v${APP_VERSION}-${abi}-release.apk"
         target="$release_stage/$(basename "$source")"
         require_regular_file "$source"
         install -m 0644 "$source" "$target"
@@ -348,6 +354,7 @@ prepare_release() {
     verify_source_and_local_files
 
     local release_stage="$OUTPUTS_ROOT/.release-ready.stage.$$"
+    RELEASE_STAGE="$release_stage"
     [[ ! -e "$release_stage" && ! -L "$release_stage" ]] ||
         die "временный каталог уже существует"
     install -d -m 0755 "$release_stage"

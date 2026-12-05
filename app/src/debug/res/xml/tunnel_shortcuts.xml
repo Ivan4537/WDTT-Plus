@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="tunnel_connect"
+        android:icon="@drawable/ic_shortcut_connect"
+        android:shortcutShortLabel="@string/shortcut_connect"
+        android:shortcutLongLabel="@string/shortcut_connect_long">
+        <intent android:action="com.wdtt.plus.action.CONNECT"
+            android:targetPackage="com.wdtt.plus.preview"
+            android:targetClass="com.wdtt.plus.TunnelControlActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="tunnel_disconnect"
+        android:icon="@drawable/ic_shortcut_disconnect"
+        android:shortcutShortLabel="@string/shortcut_disconnect"
+        android:shortcutLongLabel="@string/shortcut_disconnect_long">
+        <intent android:action="com.wdtt.plus.action.DISCONNECT"
+            android:targetPackage="com.wdtt.plus.preview"
+            android:targetClass="com.wdtt.plus.TunnelControlActivity" />
+    </shortcut>
+</shortcuts>

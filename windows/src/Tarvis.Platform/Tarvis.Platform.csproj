@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0-windows10.0.17763.0</TargetFramework><SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion></PropertyGroup>
+  <PropertyGroup Condition="'$(IcsComDiagnostics)' == 'true'">
+    <DefineConstants>$(DefineConstants);TARVIS_ICS_COM_DIAGNOSTICS</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup><AssemblyMetadata Include="IcsComDiagnostics" Value="$(IcsComDiagnostics)" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Tarvis.Core/Tarvis.Core.csproj" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.12" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.12" />
+  </ItemGroup>
+</Project>

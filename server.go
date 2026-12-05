@@ -50,7 +50,7 @@ import (
 )
 
 const (
-	wdttServerVersion     = "20"
+	wdttServerVersion     = "21"
 	wgIfaceName           = "wdtt0"
 	wgServerAddr          = "10.66.66.1"
 	wgServerCIDR          = wgServerAddr + "/24"
@@ -232,95 +232,106 @@ func deviceLogRef(deviceID string) string {
 // ==================== База данных ====================
 
 type ClientDevice struct {
-	DeviceID       string `json:"device_id"`
-	IP             string `json:"ip"`
-	PrivKey        string `json:"priv_key"`
-	PubKey         string `json:"pub_key"`
-	Name           string `json:"name,omitempty"`
-	Manufacturer   string `json:"manufacturer,omitempty"`
-	Brand          string `json:"brand,omitempty"`
-	Model          string `json:"model,omitempty"`
-	AndroidVersion string `json:"android_version,omitempty"`
-	SDK            int    `json:"sdk,omitempty"`
-	ABI            string `json:"abi,omitempty"`
-	AppVersion     string `json:"app_version,omitempty"`
-	Locale         string `json:"locale,omitempty"`
-	Country        string `json:"country,omitempty"`
-	TimeZone       string `json:"time_zone,omitempty"`
-	RemoteIP       string `json:"remote_ip,omitempty"`
-	LastSeenAt     int64  `json:"last_seen_at,omitempty"`
+	ExtraFields    map[string]json.RawMessage `json:"-"` // Preserve compatible fields written by another server/client version.
+	DeviceID       string                     `json:"device_id"`
+	IP             string                     `json:"ip"`
+	PrivKey        string                     `json:"priv_key"`
+	PubKey         string                     `json:"pub_key"`
+	Name           string                     `json:"name,omitempty"`
+	Manufacturer   string                     `json:"manufacturer,omitempty"`
+	Brand          string                     `json:"brand,omitempty"`
+	Model          string                     `json:"model,omitempty"`
+	AndroidVersion string                     `json:"android_version,omitempty"`
+	SDK            int                        `json:"sdk,omitempty"`
+	ABI            string                     `json:"abi,omitempty"`
+	AppVersion     string                     `json:"app_version,omitempty"`
+	Locale         string                     `json:"locale,omitempty"`
+	Country        string                     `json:"country,omitempty"`
+	TimeZone       string                     `json:"time_zone,omitempty"`
+	RemoteIP       string                     `json:"remote_ip,omitempty"`
+	LastSeenAt     int64                      `json:"last_seen_at,omitempty"`
 }
 
 type PasswordEntry struct {
-	DeviceID       string                   `json:"device_id"`  // пусто = ещё не привязан
-	ExpiresAt      int64                    `json:"expires_at"` // unix timestamp
-	PurgeAfter     int64                    `json:"purge_after,omitempty"`
-	DownBytes      int64                    `json:"down_bytes"` // скачано клиентом
-	UpBytes        int64                    `json:"up_bytes"`   // отдано клиентом
-	Traffic        []TrafficBucket          `json:"traffic,omitempty"`
-	TrafficImports map[string]TrafficImport `json:"traffic_imports,omitempty"`
-	Label          string                   `json:"label,omitempty"`
-	VkHash         string                   `json:"vk_hash,omitempty"`
-	Ports          string                   `json:"ports,omitempty"` // "dtls,wg,tun"
-	IsDeactivated  bool                     `json:"is_deactivated,omitempty"`
-	BindHistory    []BindHistoryEntry       `json:"bind_history,omitempty"`
+	Limits         ClientLimits               `json:"limits"`
+	ExtraFields    map[string]json.RawMessage `json:"-"`                     // Preserve compatible fields written by another server/client version.
+	DeviceID       string                     `json:"device_id"`             // пусто = ещё не привязан
+	ExpiresAt      int64                      `json:"expires_at"`            // unix timestamp
+	PurgeAfter     int64                      `json:"purge_after,omitempty"` // 0 = retain until explicit deletion
+	DownBytes      int64                      `json:"down_bytes"`            // скачано клиентом
+	UpBytes        int64                      `json:"up_bytes"`              // отдано клиентом
+	Traffic        []TrafficBucket            `json:"traffic,omitempty"`
+	TrafficImports map[string]TrafficImport   `json:"traffic_imports,omitempty"`
+	Label          string                     `json:"label,omitempty"`
+	VkHash         string                     `json:"vk_hash,omitempty"`
+	Ports          string                     `json:"ports,omitempty"` // "dtls,wg,tun"
+	IsDeactivated  bool                       `json:"is_deactivated,omitempty"`
+	BindHistory    []BindHistoryEntry         `json:"bind_history,omitempty"`
 }
 
 type TrafficImport struct {
-	DownBytes int64 `json:"down_bytes"`
-	UpBytes   int64 `json:"up_bytes"`
-	AppliedAt int64 `json:"applied_at"`
+	DownloadQuotaBytes int64                      `json:"download_quota_bytes,omitempty"`
+	UploadQuotaBytes   int64                      `json:"upload_quota_bytes,omitempty"`
+	QuotaBytes         int64                      `json:"quota_bytes,omitempty"`
+	ExtraFields        map[string]json.RawMessage `json:"-"` // Preserve compatible fields written by another server/client version.
+	DownBytes          int64                      `json:"down_bytes"`
+	UpBytes            int64                      `json:"up_bytes"`
+	AppliedAt          int64                      `json:"applied_at"`
 }
 
 type AdminProfileEntry struct {
-	VkHashes        string   `json:"vk_hashes,omitempty"`
-	SecondaryVkHash string   `json:"secondary_vk_hash,omitempty"`
-	ProfileName     string   `json:"profile_name,omitempty"`
-	WorkersPerHash  int      `json:"workers_per_hash,omitempty"`
-	Protocol        string   `json:"protocol,omitempty"`
-	ListenPort      int      `json:"listen_port,omitempty"`
-	SNI             string   `json:"sni,omitempty"`
-	NoDNS           bool     `json:"no_dns,omitempty"`
-	VpnDNSSelection string   `json:"vpn_dns_selection,omitempty"`
-	VpnDNSCustom    string   `json:"vpn_dns_custom,omitempty"`
-	Ports           string   `json:"ports,omitempty"`      // "dtls,wg,tun"
-	DeviceIDs       []string `json:"device_ids,omitempty"` // устройства, подключавшиеся по main_password
-	UpdatedAt       int64    `json:"updated_at,omitempty"`
+	ExtraFields     map[string]json.RawMessage `json:"-"` // Preserve compatible fields written by another server/client version.
+	VkHashes        string                     `json:"vk_hashes,omitempty"`
+	SecondaryVkHash string                     `json:"secondary_vk_hash,omitempty"`
+	ProfileName     string                     `json:"profile_name,omitempty"`
+	WorkersPerHash  int                        `json:"workers_per_hash,omitempty"`
+	Protocol        string                     `json:"protocol,omitempty"`
+	ListenPort      int                        `json:"listen_port,omitempty"`
+	SNI             string                     `json:"sni,omitempty"`
+	NoDNS           bool                       `json:"no_dns,omitempty"`
+	VpnDNSSelection string                     `json:"vpn_dns_selection,omitempty"`
+	VpnDNSCustom    string                     `json:"vpn_dns_custom,omitempty"`
+	Ports           string                     `json:"ports,omitempty"`      // "dtls,wg,tun"
+	DeviceIDs       []string                   `json:"device_ids,omitempty"` // устройства, подключавшиеся по main_password
+	UpdatedAt       int64                      `json:"updated_at,omitempty"`
 }
 
 type TrafficBucket struct {
-	Date      string `json:"date"`
-	DownBytes int64  `json:"down_bytes"`
-	UpBytes   int64  `json:"up_bytes"`
+	ExtraFields map[string]json.RawMessage `json:"-"` // Preserve compatible fields written by another server/client version.
+	Date        string                     `json:"date"`
+	DownBytes   int64                      `json:"down_bytes"`
+	UpBytes     int64                      `json:"up_bytes"`
 }
 
 type BindHistoryEntry struct {
-	DeviceID   string `json:"device_id"`
-	DeviceName string `json:"device_name,omitempty"`
-	DeviceIP   string `json:"device_ip,omitempty"`
-	RemoteIP   string `json:"remote_ip,omitempty"`
-	Country    string `json:"country,omitempty"`
-	BoundAt    int64  `json:"bound_at,omitempty"`
-	UnboundAt  int64  `json:"unbound_at,omitempty"`
-	EventAt    int64  `json:"event_at,omitempty"`
-	Status     string `json:"status"`
-	Note       string `json:"note,omitempty"`
+	ExtraFields map[string]json.RawMessage `json:"-"` // Preserve compatible fields written by another server/client version.
+	DeviceID    string                     `json:"device_id"`
+	DeviceName  string                     `json:"device_name,omitempty"`
+	DeviceIP    string                     `json:"device_ip,omitempty"`
+	RemoteIP    string                     `json:"remote_ip,omitempty"`
+	Country     string                     `json:"country,omitempty"`
+	BoundAt     int64                      `json:"bound_at,omitempty"`
+	UnboundAt   int64                      `json:"unbound_at,omitempty"`
+	EventAt     int64                      `json:"event_at,omitempty"`
+	Status      string                     `json:"status"`
+	Note        string                     `json:"note,omitempty"`
 }
 
 type Database struct {
-	MainPassword   string                    `json:"main_password"`
-	AdminID        string                    `json:"admin_id"`
-	BotToken       string                    `json:"bot_token"`
-	DNS            string                    `json:"dns,omitempty"`
-	MaxPasswords   int                       `json:"max_passwords,omitempty"`
-	DefaultPorts   string                    `json:"default_ports,omitempty"`
-	PublicIP       string                    `json:"public_ip,omitempty"`
-	AdminProfile   AdminProfileEntry         `json:"admin_profile,omitempty"`
-	AdminDownBytes int64                     `json:"admin_down_bytes,omitempty"`
-	AdminUpBytes   int64                     `json:"admin_up_bytes,omitempty"`
-	AdminTraffic   []TrafficBucket           `json:"admin_traffic,omitempty"`
-	Passwords      map[string]*PasswordEntry `json:"passwords"`
-	Devices        map[string]*ClientDevice  `json:"devices"`
+	ExtraFields    map[string]json.RawMessage `json:"-"` // Preserve compatible fields written by another server/client version.
+	MainPassword   string                     `json:"main_password"`
+	AdminID        string                     `json:"admin_id"`
+	BotToken       string                     `json:"bot_token"`
+	DNS            string                     `json:"dns,omitempty"`
+	MaxPasswords   int                        `json:"max_passwords,omitempty"`
+	DefaultPorts   string                     `json:"default_ports,omitempty"`
+	PublicIP       string                     `json:"public_ip,omitempty"`
+	AdminProfile   AdminProfileEntry          `json:"admin_profile,omitempty"`
+	AdminDownBytes int64                      `json:"admin_down_bytes,omitempty"`
+	AdminUpBytes   int64                      `json:"admin_up_bytes,omitempty"`
+	AdminTraffic   []TrafficBucket            `json:"admin_traffic,omitempty"`
+	Passwords      map[string]*PasswordEntry  `json:"passwords"`
+	Devices        map[string]*ClientDevice   `json:"devices"`
 }
 
 type deviceInfoPayload struct {
@@ -656,6 +667,7 @@ func adminDeviceIDSet(loaded *Database) map[string]struct{} {
 func initDB(dir, mainPass, adminID, botToken, dnsValue string) error {
 	dbFile = filepath.Join(dir, "passwords.json")
 	loaded, err := loadDatabaseFile(dbFile)
+	firstInstall := os.IsNotExist(err)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			return fmt.Errorf("загрузка passwords.json: %w", err)
@@ -673,17 +685,16 @@ func initDB(dir, mainPass, adminID, botToken, dnsValue string) error {
 			Devices:   make(map[string]*ClientDevice),
 		}
 	}
+	if err := recoverClientQuotas(loaded); err != nil {
+		return err
+	}
 	db = loaded
-	if mainPass != "" || db.MainPassword == "" {
-		db.MainPassword = mainPass
+	// Legacy units can still contain startup defaults or obsolete credentials.
+	// Once a database exists, management changes from any client take priority.
+	if firstInstall {
+		db.MainPassword, db.AdminID, db.BotToken = mainPass, adminID, botToken
 	}
-	if adminID != "" || db.AdminID == "" {
-		db.AdminID = adminID
-	}
-	if botToken != "" || db.BotToken == "" {
-		db.BotToken = botToken
-	}
-	if dnsValue == "" {
+	if db.DNS != "" {
 		dnsValue = db.DNS
 	}
 	if dnsValue == "" {
@@ -695,7 +706,7 @@ func initDB(dir, mainPass, adminID, botToken, dnsValue string) error {
 	}
 	db.DNS = normalizedDNS
 	setServerDNS(normalizedDNS)
-	if db.MaxPasswords > 0 && maxGeneratedPasswords == defaultMaxGeneratedPasswords {
+	if db.MaxPasswords > 0 {
 		if db.MaxPasswords > 500 {
 			maxGeneratedPasswords = 500
 		} else {
@@ -757,7 +768,7 @@ func isPasswordExpiredAt(entry *PasswordEntry, nowUnix int64) bool {
 }
 
 func passwordPurgeDeadline(entry *PasswordEntry) int64 {
-	if entry == nil || entry.ExpiresAt == 0 {
+	if entry == nil || entry.ExpiresAt == 0 || entry.PurgeAfter == 0 {
 		return 0
 	}
 	if entry.PurgeAfter > entry.ExpiresAt {
@@ -785,14 +796,22 @@ func isPasswordPurgeableAt(entry *PasswordEntry, nowUnix int64) bool {
 	return deadline > 0 && nowUnix >= deadline
 }
 
+// Manual cleanup can remove expired records without an automatic deadline,
+// but must still respect an explicitly configured future retention deadline.
+func isPasswordManuallyCleanableAt(entry *PasswordEntry, nowUnix int64) bool {
+	return isPasswordExpiredAt(entry, nowUnix) &&
+		(entry == nil || entry.PurgeAfter == 0 || isPasswordPurgeableAt(entry, nowUnix))
+}
+
 func setPasswordExpiryPreservingRetention(entry *PasswordEntry, expiresAt int64) {
 	if entry == nil {
 		return
 	}
 	retentionDuration := entry.PurgeAfter - entry.ExpiresAt
+	hasPurgeDeadline := entry.ExpiresAt > 0 && entry.PurgeAfter > 0
 	entry.ExpiresAt = expiresAt
 	entry.PurgeAfter = 0
-	if expiresAt > 0 && retentionDuration > 0 {
+	if expiresAt > 0 && hasPurgeDeadline && retentionDuration >= 0 {
 		purgeAfter := expiresAt + retentionDuration
 		if purgeAfter >= expiresAt {
 			entry.PurgeAfter = purgeAfter
@@ -841,11 +860,46 @@ func cleanupExpiredPasswordsLocked(wgDev wgDevice) int {
 }
 
 func cleanupExpiredPasswordsLockedAt(wgDev wgDevice, nowUnix int64) int {
+	removed := cleanupPasswordsLockedAt(wgDev, nowUnix, isPasswordPurgeableAt)
+	removeExpiredAccessPeersLocked(wgDev, nowUnix)
+	return removed
+}
+
+// Retaining client metadata must not keep its WireGuard access alive. A shared
+// device remains usable when another active access or the owner still uses it.
+func removeExpiredAccessPeersLocked(wgDev wgDevice, nowUnix int64) {
+	if wgDev == nil {
+		return
+	}
+	activeDevices := adminDeviceIDSet(db)
+	expiredDevices := make(map[string]struct{})
+	for _, entry := range db.Passwords {
+		if entry == nil || entry.DeviceID == "" {
+			continue
+		}
+		if isPasswordExpiredAt(entry, nowUnix) {
+			expiredDevices[entry.DeviceID] = struct{}{}
+		} else if !entry.IsDeactivated {
+			activeDevices[entry.DeviceID] = struct{}{}
+		}
+	}
+	for deviceID := range expiredDevices {
+		if _, active := activeDevices[deviceID]; !active {
+			removePeerFromWG(wgDev, db.Devices[deviceID])
+		}
+	}
+}
+
+func cleanupExpiredPasswordsManuallyLocked(wgDev wgDevice) int {
+	return cleanupPasswordsLockedAt(wgDev, time.Now().Unix(), isPasswordManuallyCleanableAt)
+}
+
+func cleanupPasswordsLockedAt(wgDev wgDevice, nowUnix int64, shouldRemove func(*PasswordEntry, int64) bool) int {
 	removed := 0
 	adminDevices := adminDeviceIDSet(db)
 	deviceCandidates := make(map[string]struct{})
 	for p, entry := range db.Passwords {
-		if isPasswordPurgeableAt(entry, nowUnix) {
+		if shouldRemove(entry, nowUnix) {
 			if entry != nil && entry.DeviceID != "" {
 				markActiveBindUnbound(entry, entry.DeviceID, nowUnix)
 				deviceCandidates[entry.DeviceID] = struct{}{}
@@ -891,6 +945,18 @@ func cleanupExpiredPasswords(wgDev wgDevice) int {
 	if removed > 0 {
 		if err := saveDB(); err != nil {
 			log.Printf("[DB] не удалось сохранить очистку истёкших записей: %v", err)
+		}
+	}
+	return removed
+}
+
+func cleanupExpiredPasswordsManually(wgDev wgDevice) int {
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	removed := cleanupExpiredPasswordsManuallyLocked(wgDev)
+	if removed > 0 {
+		if err := saveDB(); err != nil {
+			log.Printf("[DB] не удалось сохранить ручную очистку истёкших записей: %v", err)
 		}
 	}
 	return removed
@@ -1102,30 +1168,6 @@ func putBuf(b *[]byte) { bufPool.Put(b) }
 
 // ==================== Оптимизация ====================
 
-func enableBBR() {
-	log.Println("[SYS] Оптимизация сетевого стека...")
-	out, _ := runCmd("bash", "-c", "sysctl net.ipv4.tcp_congestion_control")
-	cmds := [][]string{
-		{"sysctl", "-w", "net.core.default_qdisc=fq"},
-		{"sysctl", "-w", "net.core.rmem_max=25165824"},
-		{"sysctl", "-w", "net.core.wmem_max=25165824"},
-		{"sysctl", "-w", "net.core.rmem_default=4194304"},
-		{"sysctl", "-w", "net.core.wmem_default=4194304"},
-		{"sysctl", "-w", "net.core.netdev_max_backlog=16384"},
-		{"sysctl", "-w", "net.ipv4.udp_rmem_min=262144"},
-		{"sysctl", "-w", "net.ipv4.udp_wmem_min=262144"},
-		{"sysctl", "-w", "net.ipv4.tcp_rmem=4096 87380 25165824"},
-		{"sysctl", "-w", "net.ipv4.tcp_wmem=4096 65536 25165824"},
-	}
-	if !strings.Contains(out, "bbr") {
-		cmds = append(cmds, []string{"sysctl", "-w", "net.ipv4.tcp_congestion_control=bbr"})
-	}
-	for _, cmd := range cmds {
-		runCmd(cmd[0], cmd[1:]...)
-	}
-	log.Println("[SYS] Сетевые буферы, fq и BBR настроены ✓")
-}
-
 // ==================== Статистика ====================
 
 var (
@@ -1209,7 +1251,7 @@ func statsLoop(ctx context.Context, configDir string) {
 		flushAccessTraffic()
 		dbMutex.Lock()
 		if atomic.SwapInt32(&dbTrafficDirty, 0) == 1 {
-			if err := saveDB(); err != nil {
+			if err := saveTrafficCheckpoint(); err != nil {
 				atomic.StoreInt32(&dbTrafficDirty, 1)
 			}
 		}
@@ -1238,7 +1280,7 @@ func statsLoop(ctx context.Context, configDir string) {
 			numPasswords := len(db.Passwords)
 			numDevices := len(db.Devices)
 			if atomic.SwapInt32(&dbTrafficDirty, 0) == 1 {
-				if err := saveDB(); err != nil {
+				if err := saveTrafficCheckpoint(); err != nil {
 					atomic.StoreInt32(&dbTrafficDirty, 1)
 				}
 			}
@@ -1297,18 +1339,6 @@ func commandExists(name string) bool {
 func isNetTimeout(err error) bool {
 	ne, ok := err.(net.Error)
 	return ok && ne.Timeout()
-}
-
-func getDefaultInterface() string {
-	out := runCmdSilent("bash", "-c", "ip route show default | awk '/default/ {print $5}' | head -1")
-	if out != "" {
-		return strings.TrimSpace(out)
-	}
-	out = runCmdSilent("bash", "-c", "ip -o link show | awk -F': ' '{print $2}' | grep -v -E 'lo|wg|tun|wdtt' | head -1")
-	if out != "" {
-		return strings.TrimSpace(out)
-	}
-	return "eth0"
 }
 
 // ==================== Ключи ====================
@@ -1399,67 +1429,12 @@ func loadOrGenerateKeys(dir string) (*wgKeys, error) {
 	return keys, nil
 }
 
-// ==================== NAT ====================
-
-func setupFullConeNAT(wgIface string) error {
-	log.Println("[NAT] ══════════════════════════════════════")
-
-	os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0644)
-
-	extIface := getDefaultInterface()
-	log.Printf("[NAT] Внешний: %s", extIface)
-
-	switch {
-	case commandExists("iptables"):
-		for i := 0; i < 5; i++ {
-			exec.Command("iptables", "-t", "nat", "-D", "POSTROUTING", "-s", wgServerCIDR, "-o", extIface, "-m", "comment", "--comment", "WDTT_MANAGED", "-j", "MASQUERADE").Run()
-		}
-		exec.Command("iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-s", wgServerCIDR, "-o", extIface, "-m", "comment", "--comment", "WDTT_MANAGED", "-j", "MASQUERADE").Run()
-		natType = "MASQUERADE iptables ✅"
-		setupForwardRules(wgIface)
-	case commandExists("nft"):
-		setupNftNAT(extIface)
-		natType = "MASQUERADE nft ✅"
-		setupForwardRules(wgIface)
-	default:
-		natType = "NAT не настроен: нет iptables/nft"
-		log.Printf("[NAT] WARNING: %s", natType)
-	}
-
-	log.Printf("[NAT] Режим: %s", natType)
-	log.Println("[NAT] ══════════════════════════════════════")
-	return nil
-}
-
-func setupNftNAT(extIface string) {
-	exec.Command("nft", "add", "table", "ip", "wdtt").Run()
-	exec.Command("nft", "add", "chain", "ip", "wdtt", "postrouting", "{ type nat hook postrouting priority 100; }").Run()
-	exec.Command("nft", "add", "rule", "ip", "wdtt", "postrouting", "ip", "saddr", wgServerCIDR, "oifname", extIface, "masquerade").Run()
-}
-
-func setupForwardRules(wgIface string) {
-	if commandExists("iptables") {
-		for i := 0; i < 5; i++ {
-			exec.Command("iptables", "-D", "FORWARD", "-i", wgIface, "-m", "comment", "--comment", "WDTT_MANAGED", "-j", "ACCEPT").Run()
-			exec.Command("iptables", "-D", "FORWARD", "-o", wgIface, "-m", "comment", "--comment", "WDTT_MANAGED", "-j", "ACCEPT").Run()
-		}
-		exec.Command("iptables", "-A", "FORWARD", "-i", wgIface, "-m", "comment", "--comment", "WDTT_MANAGED", "-j", "ACCEPT").Run()
-		exec.Command("iptables", "-A", "FORWARD", "-o", wgIface, "-m", "comment", "--comment", "WDTT_MANAGED", "-j", "ACCEPT").Run()
-		return
-	}
-	if commandExists("nft") {
-		exec.Command("nft", "add", "table", "inet", "wdtt").Run()
-		exec.Command("nft", "add", "chain", "inet", "wdtt", "forward", "{ type filter hook forward priority 0; policy accept; }").Run()
-		exec.Command("nft", "add", "rule", "inet", "wdtt", "forward", "iifname", wgIface, "accept").Run()
-		exec.Command("nft", "add", "rule", "inet", "wdtt", "forward", "oifname", wgIface, "accept").Run()
-	}
-}
-
 // ==================== WireGuard ====================
 
 func startUserspaceWG(keys *wgKeys, wgPort int) (*device.Device, error) {
-	runCmdSilent("ip", "link", "del", wgIfaceName)
-	time.Sleep(100 * time.Millisecond)
+	if err := ensureServerInterfaceAvailable(); err != nil {
+		return nil, err
+	}
 
 	tunDev, err := tun.CreateTUN(wgIfaceName, wgMTU)
 	if err != nil {
@@ -1539,7 +1514,8 @@ func configureInterface(ifaceName string) error {
 }
 
 func buildClientConfig(serverPublic, clientPrivate, clientIP, clientPort string) string {
-	return fmt.Sprintf(`[Interface]
+	return fmt.Sprintf(`# WDTT_SERVER_VERSION=%s
+[Interface]
 PrivateKey = %s
 Address = %s/32
 DNS = %s
@@ -1550,7 +1526,7 @@ PublicKey = %s
 AllowedIPs = 0.0.0.0/0
 Endpoint = 127.0.0.1:%s
 PersistentKeepalive = %d`,
-		clientPrivate, clientIP, getServerDNS(), wgMTU,
+		wdttServerVersion, clientPrivate, clientIP, getServerDNS(), wgMTU,
 		serverPublic, clientPort, keepalive,
 	)
 }
@@ -1572,14 +1548,49 @@ func main() {
 	mainPass := flag.String("password", "", "пароль владельца")
 	adminID := flag.String("admin", "", "Telegram Admin ID")
 	botToken := flag.String("bot-token", "", "Telegram Bot Token")
-	dnsValue := flag.String("dns", "", "DNS для WireGuard-клиентов, через запятую; пустое значение сохраняет DNS из базы")
+	dnsValue := flag.String("dns", "", "начальный DNS для WireGuard-клиентов; существующая база имеет приоритет")
 	maxPasswordsFlag := flag.Int("max-passwords", defaultMaxGeneratedPasswords, "максимум активных сгенерированных паролей")
 	maxWorkersFlag := flag.Int("max-workers-per-access", defaultMaxWorkersPerAccess, "максимум одновременных DTLS-воркеров одного доступа; 0 отключает лимит")
 	maxHandshakesFlag := flag.Int("max-handshakes", defaultMaxHandshakes, "максимум одновременных DTLS-рукопожатий")
 	handshakeRateFlag := flag.Float64("handshake-rate", defaultHandshakeRate, "допустимые DTLS-рукопожатия в секунду")
 	clientMbpsFlag := flag.Float64("max-client-mbps", defaultClientMbps, "общий лимит Мбит/с на один доступ; 0 отключает")
 	wgBackendFlag := flag.String("wg-backend", "auto", "WireGuard backend: auto, kernel или userspace")
+	networkCleanupFlag := flag.Bool("network-cleanup", false, "восстановить только подтверждённые сетевые изменения остановленного WDTT")
+	manageInputFlag := flag.Bool("manage-input", false, "разрешить только UDP-порты этого WDTT в локальном firewall")
 	flag.Parse()
+	if *networkCleanupFlag {
+		state, err := readServerNetworkLease(*configDir)
+		if err != nil {
+			log.Fatal("[NAT] Восстановление остановлено: ", err)
+		}
+		if state == nil {
+			fmt.Println("WDTT_NETWORK_CLEANUP=ok")
+			return
+		}
+		unlock, err := lockDatabaseWriter(*configDir)
+		if err != nil {
+			log.Fatal("[NAT] Восстановление остановлено: ", err)
+		}
+		defer unlock()
+		if err := cleanupServerNetwork(*configDir); err != nil {
+			log.Print("[NAT] Восстановление остановлено: ", err)
+			os.Exit(1)
+		}
+		fmt.Println("WDTT_NETWORK_CLEANUP=ok")
+		return
+	}
+	serverNetworkConfigDir = *configDir
+	if *manageInputFlag {
+		_, port, err := net.SplitHostPort(*listen)
+		if err != nil {
+			log.Fatal("[NAT] Некорректный адрес UDP для firewall")
+		}
+		dtls, err := strconv.Atoi(port)
+		if err != nil || dtls < 1 || dtls > 65535 || *wgPort < 1 || *wgPort > 65535 || dtls == *wgPort {
+			log.Fatal("[NAT] Некорректные UDP-порты firewall")
+		}
+		serverNetworkInputPorts = [2]int{dtls, *wgPort}
+	}
 
 	if *maxPasswordsFlag < 1 {
 		log.Printf("[DB] -max-passwords=%d некорректен, использую 1", *maxPasswordsFlag)
@@ -1622,10 +1633,18 @@ func main() {
 	go func() {
 		<-sig
 		cancel()
-		time.Sleep(2 * time.Second)
+		time.Sleep(30 * time.Second) // Allow owned network cleanup; a crash keeps its journal for recovery.
 		os.Exit(0)
 	}()
 
+	unlockDatabase, err := lockDatabaseWriter(*configDir)
+	if err != nil {
+		log.Fatalf("[DB] Безопасный запуск остановлен: %v", err)
+	}
+	defer unlockDatabase()
+	if err := cleanupServerNetwork(*configDir); err != nil {
+		log.Fatalf("[NAT] Прежняя сеть требует безопасного восстановления: %v", err)
+	}
 	if err := initDB(*configDir, *mainPass, *adminID, *botToken, *dnsValue); err != nil {
 		log.Fatalf("[DB] Безопасный запуск остановлен: %v", err)
 	}
@@ -1635,7 +1654,8 @@ func main() {
 		log.Fatalf("[WG] Ключи: %v", err)
 	}
 
-	enableBBR()
+	// Host-wide TCP/UDP tuning belongs to the server operator. In particular,
+	// do not change another service's congestion control or socket defaults.
 
 	wgDev, err := startWGBackend(*wgBackendFlag, keys, *wgPort, *configDir)
 	if err != nil {
@@ -1651,7 +1671,13 @@ func main() {
 	startServerBackupScheduler(ctx, *configDir)
 	defer func() {
 		wgDev.Close()
-		runCmdSilent("ip", "link", "del", wgIfaceName)
+		if state, err := readServerNetworkLease(*configDir); err != nil {
+			log.Print("[NAT] Журнал восстановления сохранён: ", err)
+		} else if state != nil {
+			if err := localServerNetwork().cleanupNetworkLease(*configDir, state, true); err != nil {
+				log.Print("[NAT] Журнал восстановления сохранён: ", err)
+			}
+		}
 	}()
 
 	go statsLoop(ctx, *configDir)
@@ -1971,7 +1997,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				authorized = true
 				snapshot := *dev
 				connDevice = &snapshot
-				configResponse = transportCapabilities() + buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
+				configResponse = transportCapabilities() + trafficStatusCapability + buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
 			} else {
 				configResponse = "NOCONF"
 			}
@@ -2059,6 +2085,8 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		return
 	}
 
+	prepareAccessLimits(runtimeLease)
+
 	atomic.AddInt32(&activeConns, 1)
 	defer atomic.AddInt32(&activeConns, -1)
 
@@ -2120,6 +2148,9 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		}
 	}
 	writeToWG := func(packet []byte) error {
+		if err := runtimeLease.consumeQuota(len(packet)); err != nil {
+			return err
+		}
 		if relay != nil {
 			return relay.writeFrom(relayAttachment, packet)
 		}
@@ -2131,10 +2162,13 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			return
 		}
 		if err := writeToWG(firstPacket); err != nil {
-			return
+			if !errors.Is(err, errAccessUnavailable) {
+				return
+			}
+		} else {
+			atomic.AddInt64(&totalBytesFromClient, int64(len(firstPacket)))
+			recordAccessTraffic(runtimeLease, 0, int64(len(firstPacket)))
 		}
-		atomic.AddInt64(&totalBytesFromClient, int64(len(firstPacket)))
-		recordAccessTraffic(runtimeLease, 0, int64(len(firstPacket)))
 	}
 
 	pctx, pcancel := context.WithCancel(ctx)
@@ -2148,6 +2182,11 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 	}
 	var clientWriteMu sync.Mutex
 	writeClientPacket := func(packet []byte) error {
+		if isQuotaDataPacket(packet) {
+			if err := runtimeLease.consumeDirectionalQuota(len(packet), true); err != nil {
+				return err
+			}
+		}
 		clientWriteMu.Lock()
 		defer clientWriteMu.Unlock()
 		clientConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
@@ -2231,6 +2270,16 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				continue
 			}
 			framed := false
+			if strings.HasPrefix(string((*b)[:nn]), trafficStatusPrefix) {
+				response, valid := clientTrafficStatusResponse(runtimeLease, string((*b)[:nn]))
+				if connDevice == nil || !valid || !accessIdentityIsActive(identity) {
+					return
+				}
+				if err := writeClientPacket([]byte(response)); err != nil {
+					return
+				}
+				continue
+			}
 			if useUplink {
 				kind, seq, payload, ok := pathprobe.Parse((*b)[:nn])
 				if ok {
@@ -2444,6 +2493,9 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				}
 			}
 			if err := writeToWG((*b)[:nn]); err != nil {
+				if errors.Is(err, errAccessUnavailable) {
+					continue
+				}
 				return
 			}
 			atomic.AddInt64(&totalBytesFromClient, int64(nn))
@@ -2498,6 +2550,9 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				}
 				writeStarted := time.Now()
 				err := writeClientPacket(packet)
+				if errors.Is(err, errAccessUnavailable) {
+					return true
+				}
 				if relayAttachment != nil && relayAttachment.queue != nil {
 					relayAttachment.queue.noteWrite(writeStarted, len(packet), err)
 				}
@@ -4168,7 +4223,7 @@ func deploySafeOutboundStatus(ctx context.Context, configDir string) string {
 }
 
 func deploySafeOutboundDiagnostics(ctx context.Context, configDir string) string {
-	sections := []string{deploySafeOutboundStatus(ctx, configDir)}
+	sections := []string{deploySafeOutboundReportSummary(deploySafeOutboundStatus(ctx, configDir))}
 	for _, command := range [][]string{
 		{"ip", "rule", "show"},
 		{"ip", "route", "show", "table", "100"},
@@ -4397,35 +4452,7 @@ func deploySafeTunCandidates() (string, error) {
 }
 
 func deploySafeExistingInstall(ctx context.Context, configDir string) string {
-	flag := func(path string, directory bool) string {
-		info, err := os.Stat(path)
-		return deploySafeFlag(err == nil && info.IsDir() == directory)
-	}
-	active := deploySafeServiceState(ctx, "wdtt.service", false)
-	standaloneManaged := false
-	ownership, ownershipErr := os.ReadFile("/var/lib/wdtt-server-installer/ownership")
-	unit, unitErr := os.ReadFile("/etc/systemd/system/wdtt.service")
-	if ownershipErr == nil && unitErr == nil &&
-		strings.Contains(string(ownership), "Managed by WDTT Plus standalone server installer") &&
-		strings.Contains(string(unit), "# Managed by WDTT Plus standalone server installer") {
-		standaloneManaged = true
-	}
-	androidManaged := unitErr == nil &&
-		strings.Contains(string(unit), "# Managed by WDTT Plus Android deploy") &&
-		strings.Contains(string(unit), "# WDTT deploy compatibility: 1")
-	return strings.Join([]string{
-		"SERVICE=" + flag("/etc/systemd/system/wdtt.service", false),
-		"BINARY=" + flag("/usr/local/bin/wdtt-server", false),
-		"CONFIG_DIR=" + flag(configDir, true),
-		"ACCESS_DB=" + flag(filepath.Join(configDir, "passwords.json"), false),
-		"WG_KEYS=" + flag(filepath.Join(configDir, "wg-keys.dat"), false),
-		"ACTIVE=" + active,
-		"WDTT_STANDALONE_MANAGED=" + deploySafeFlag(standaloneManaged),
-		"WDTT_ANDROID_DEPLOY_MANAGED=" + deploySafeFlag(androidManaged),
-		"WDTT_LEGACY_ANDROID_DEPLOY_CANDIDATE=0",
-		"WDTT_ANDROID_DATA_PRESERVED=" + deploySafeFlag(fileExists(filepath.Join(configDir, ".android-deploy-preserved"))),
-		"WDTT_INCOMPLETE_ANDROID_DEPLOY_CANDIDATE=0",
-	}, "\n")
+	return deploySafeExistingInstallAt(ctx, configDir, "/")
 }
 
 func deploySafeDiagLine(severity, title, status, details, recommendation string) string {
@@ -4447,16 +4474,29 @@ func deploySafeServerDiagnostics(ctx context.Context, configDir, dtlsPort, wgPor
 		severity = "OK"
 	}
 	lines := []string{
+		serverBackupDiagnosticLine(configDir),
+		deploySafeDiagLine("INFO", "Версия wdtt-server", wdttServerVersion,
+			"Версия работающего процесса сервера; версия приложения и запись установщика не используются.", ""),
+		deploySafeDiagLine("INFO", "Тип установки", deploySafeInstallationTypeOnHost(),
+			"Тип определяется по маркерам владельца установки. Без маркеров или при их конфликте способ установки не подтверждён.", ""),
+		deploySafeDiagLine("INFO", "Метаданные установки", "подтверждённые записи", deploySafeInstallationMetadataOnHost(), ""),
+		deploySafeDiagLine("INFO", "Состояние службы WDTT", service,
+			deploySafeCommand(ctx, "systemctl", "show", "wdtt.service", "--property=ActiveState,SubState,UnitFileState,MainPID,NRestarts,Result,ExecMainCode,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,ExecMainExitTimestamp,MemoryCurrent,CPUUsageNSec,TasksCurrent", "--no-pager"),
+			"NRestarts считает автоматические рестарты systemd; MemoryCurrent относится к всей службе, CPUUsageNSec — накопленное время CPU. Недоступные счётчики не означают нулевую нагрузку."),
+		deploySafeDiagLine("INFO", "Нагрузка VPS", "моментальный снимок",
+			"vCPU="+deploySafeCommand(ctx, "nproc")+"; load average="+deploySafeCommand(ctx, "awk", "{print $1, $2, $3}", "/proc/loadavg"), "Load average не является процентом загрузки CPU."),
+		deploySafeDiagLine("INFO", "Время проверки на сервере", time.Now().Format(time.RFC3339),
+			"Время включает смещение часового пояса VPS. Сведения получены через работающий WDTT.", ""),
 		deploySafeDiagLine(severity, "WDTT сервер", "служба "+service,
 			fmt.Sprintf("Бинарный файл=%t, каталог настроек=%t, база доступа=%t.", fileExists("/usr/local/bin/wdtt-server"), fileExists(configDir), fileExists(filepath.Join(configDir, "passwords.json"))),
 			"Если служба не активна, проверьте журнал wdtt.service или обновите сервер с сохранением данных."),
 		deploySafeDiagLine("INFO", "Порты активного профиля", "проверка без изменений",
 			fmt.Sprintf("Ожидаются DTLS UDP %s, WireGuard UDP %s; локальный Android-порт %s проверяется на телефоне.", dtlsPort, wgPort, clientPort),
 			"При несовпадении портов проверьте настройки профиля и серверной службы."),
-		deploySafeDiagLine("INFO", "Выходной IP / прокси", deploySafeModeLabel(func() string { mode, _, _ := deploySafeOutboundMode(configDir); return mode }()),
-			strings.ReplaceAll(deploySafeOutboundStatus(ctx, configDir), "\n", "; "), "Откройте выбранный режим для отдельной функциональной проверки."),
+		deploySafeDiagLine("INFO", "Выходной IP / прокси", deploySafeOutboundDiagnosticLabel(func() string { mode, _, _ := deploySafeOutboundMode(configDir); return mode }()),
+			strings.ReplaceAll(deploySafeOutboundReportSummary(deploySafeOutboundStatus(ctx, configDir)), "\n", "; "), "Откройте выбранный режим для отдельной функциональной проверки."),
 	}
-	return strings.Join(lines, "\n")
+	return fmt.Sprintf("WDTT_DIAG_CLOCK_MS=%d\n", time.Now().UnixMilli()) + strings.Join(lines, "\n")
 }
 
 func fileExists(path string) bool {

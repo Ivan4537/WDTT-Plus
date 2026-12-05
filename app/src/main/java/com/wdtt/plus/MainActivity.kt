@@ -108,6 +108,7 @@ import com.wdtt.plus.ui.FloatingToolbar
 import com.wdtt.plus.ui.LogsTab
 import com.wdtt.plus.ui.SettingsTab
 import com.wdtt.plus.ui.VK_HASH_AUTO_HELP_TEXT
+import com.wdtt.plus.ui.localizeVkUiText
 import com.wdtt.plus.ui.HintIconButton
 import com.wdtt.plus.ui.WdttInlineNotice
 import com.wdtt.plus.ui.DeployTab
@@ -140,7 +141,7 @@ import kotlin.math.sin
 private const val STATE_EXTERNAL_INTENT_CONSUMED = "external_intent_consumed"
 
 internal fun isOneShotIncomingIntentAction(action: String?): Boolean =
-    action == Intent.ACTION_VIEW || action == Intent.ACTION_SEND
+    action == Intent.ACTION_VIEW || action == Intent.ACTION_SEND || action == ACTION_SHOW_TUNNEL_STATUS
 
 internal fun shouldHandleIncomingIntent(
     action: String?,
@@ -175,7 +176,7 @@ private sealed interface WdttConnectFlow {
     ) : WdttConnectFlow
     data class Complete(
         val message: String,
-        val title: String = "Подключение WDTT Plus",
+        val title: String = "Подключение TARVIS",
     ) : WdttConnectFlow
     data class Failed(
         val message: String,
@@ -184,6 +185,7 @@ private sealed interface WdttConnectFlow {
 }
 
 class MainActivity : ComponentActivity() {
+    private var tunnelStatusRequest by mutableIntStateOf(0)
     private var sharedVkHashResult by mutableStateOf<VkHashInsertResult?>(null)
     private var sharedVkHashError by mutableStateOf<String?>(null)
     private var wdttDeepLinkMessage by mutableStateOf<String?>(null)
@@ -208,7 +210,7 @@ class MainActivity : ComponentActivity() {
         }
         val documentUri = RemoteContinuationLauncher.callbackDocumentUri(result.resultUri)
         if (documentUri == null) {
-            wdttDeepLinkMessage = "WDTT Plus получил повреждённый результат автоматической настройки."
+            wdttDeepLinkMessage = "TARVIS получил повреждённый результат автоматической настройки."
             return@registerActivityResultLauncher
         }
         handleRemoteDocument(documentUri)
@@ -225,6 +227,13 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         activeActivities++
+        lifecycleScope.launch {
+            // Account Activities live in isolated processes. Import an explicit
+            // Apply result even when its original dialog was dismissed/recreated.
+            try { com.wdtt.plus.vk.VkAuthorizedGateway.recoverPublishedLinks(this@MainActivity) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { /* The durable published revision remains recoverable. */ }
+        }
         ManlCaptchaWebViewManager.checkAndShowPendingCaptcha(this)
         lifecycleScope.launch {
             runCatching {
@@ -279,7 +288,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settingsStore = remember { this@MainActivity.settingsStore }
             val themeMode by settingsStore.themeMode.collectAsStateWithLifecycle(initialValue = "system")
-            val isDynamicColor by settingsStore.isDynamicColor.collectAsStateWithLifecycle(initialValue = false)
+            val savedDynamicColor by settingsStore.dynamicColorUiSetting.collectAsStateWithLifecycle()
+            val dynamicColorSetting = com.wdtt.plus.ui.rememberImmediateSetting(settingsStore,
+                savedDynamicColor ?: SavedUiSetting(false, 0L))
+            val isDynamicColor = dynamicColorSetting.value
             val themePalette by settingsStore.themePalette.collectAsStateWithLifecycle(initialValue = "indigo")
             val activeFingerprint by settingsStore.selectedFingerprint.collectAsStateWithLifecycle(initialValue = "firefox")
             val activeClientIds by settingsStore.activeClientIds.collectAsStateWithLifecycle(initialValue = "6287487,8202606")
@@ -288,6 +300,7 @@ class MainActivity : ComponentActivity() {
             WDTTTheme(themeMode = themeMode, dynamicColor = isDynamicColor, themePalette = themePalette) {
                 MainScreen(
                     settingsStore = settingsStore,
+                    tunnelStatusRequest = tunnelStatusRequest,
                     onUiReadyForFirstDraw = { uiReadyForFirstDraw = true },
                     sharedVkHashResult = sharedVkHashResult,
                     sharedVkHashError = sharedVkHashError,
@@ -399,7 +412,10 @@ class MainActivity : ComponentActivity() {
                     },
                     isDynamicColor = isDynamicColor,
                     onDynamicColorChange = { enabled ->
-                        scope.launch { settingsStore.saveDynamicColor(enabled) }
+                        dynamicColorSetting.change(enabled, settingsStore.uiSettingWriteScope,
+                            { settingsStore.saveDynamicColor(it) }, {
+                                Toast.makeText(applicationContext, "Не удалось сохранить настройку. Попробуйте ещё раз.", Toast.LENGTH_LONG).show()
+                            })
                     },
                     currentPalette = themePalette,
                     onPaletteChange = { palette ->
@@ -453,6 +469,11 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?) {
         when (intent?.action) {
+            ACTION_SHOW_TUNNEL_STATUS -> {
+                externalIntentConsumed = true
+                replaceConsumedIncomingIntent()
+                tunnelStatusRequest++
+            }
             Intent.ACTION_VIEW -> {
                 val data = intent.data
                 val mimeType = intent.type
@@ -970,7 +991,7 @@ class MainActivity : ComponentActivity() {
                         profile = profile,
                         continuation = continuation,
                         access = access,
-                        message = "Связываемся с WDTT Plus через ещё работающее соединение..."
+                        message = "Связываемся с TARVIS через ещё работающее соединение..."
                     )
                     val target = RemoteContinuationLauncher.begin(
                         context = this@MainActivity,
@@ -1125,10 +1146,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun restoreConnectHashes(profile: Int, capability: RemoteAccessCapability) {
-        connectActionJob?.cancel()
+        if (connectActionJob?.isActive == true) return
         wdttConnectFlow = WdttConnectFlow.Progress(
             capability.exchange.message.ifBlank {
-                "Возвращаем сохранённые ВК-хеши в этот профиль..."
+                "Применяем данные к этому профилю..."
             }
         )
         connectActionJob = lifecycleScope.launch {
@@ -1140,13 +1161,13 @@ class MainActivity : ComponentActivity() {
                     expectedCapability = capability,
                 )
                 wdttConnectFlow = WdttConnectFlow.Complete(
-                    "Сохранённые ВК-хеши возвращены в профиль."
+                    "Данные профиля обновлены."
                 )
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 wdttConnectFlow = WdttConnectFlow.Failed(
-                    error.message ?: "Не удалось вернуть сохранённые ВК-хеши."
+                    error.message ?: "Не удалось обновить данные профиля."
                 )
             } finally {
                 if (connectActionJob === runningJob) {
@@ -1161,7 +1182,7 @@ class MainActivity : ComponentActivity() {
         val looksLikeJoinLink = trimmed.contains("/call/join/", ignoreCase = true)
         val looksLikeRawHash = Regex("^[A-Za-z0-9_-]{16,512}$").matches(trimmed)
         if (!looksLikeJoinLink && !looksLikeRawHash) {
-            sharedVkHashError = "Данные не распознаны. Поддерживаются ссылка подключения wdtt://, файл или QR WDTT Plus и ссылка ВК-звонка."
+            sharedVkHashError = "Данные не распознаны. Поддерживаются ссылка подключения wdtt://, файл или QR TARVIS и ссылка ВК-звонка."
             return
         }
         val hash = VkJoinLink.extractHash(sharedText)
@@ -1225,7 +1246,7 @@ private fun RoleSelectionScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        "Как вы будете использовать WDTT Plus?",
+                        "Как вы будете использовать TARVIS?",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -1241,7 +1262,7 @@ private fun RoleSelectionScreen(
 
                     RoleChoiceButton(
                         title = "Я - юзер",
-                        body = "Хочу подключаться бесплатно по ссылке WDTT или вручную, выбирать режим, управлять исключениями и смотреть логи.",
+                        body = "Хочу подключаться бесплатно по ссылке TARVIS или вручную, выбирать режим, управлять исключениями и смотреть логи.",
                         icon = Icons.Filled.VpnKey,
                         onClick = { onRoleSelected("user") },
                         modifier = Modifier.focusRequester(initialFocusRequester),
@@ -1415,9 +1436,9 @@ private fun PermissionOnboardingScreen(
                     )
                     Text(
                         if (isNotifications) {
-                            "WDTT Plus использует уведомление, чтобы показывать состояние туннеля, ошибки подключения и важные действия вроде капчи. Для полноценной работы приложения без ошибок очень рекомендуется выдать этот доступ."
+                            "TARVIS использует уведомление, чтобы показывать состояние туннеля, ошибки подключения и важные действия вроде капчи. Для полноценной работы приложения без ошибок очень рекомендуется выдать этот доступ."
                         } else if (batteryFallbackVisible) {
-                            "Системное окно фонового режима не открылось или разрешение не было выдано. Откройте настройки приложения и отключите ограничения батареи для WDTT Plus; это очень рекомендуется для стабильной работы без ошибок."
+                            "Системное окно фонового режима не открылось или разрешение не было выдано. Откройте настройки приложения и отключите ограничения батареи для TARVIS; это очень рекомендуется для стабильной работы без ошибок."
                         } else {
                             "Фоновый режим помогает туннелю не засыпать при выключенном экране, смене сети и долгой работе VPN. Для полноценной работы приложения без ошибок очень рекомендуется разрешить фоновую работу."
                         },
@@ -1495,6 +1516,7 @@ internal fun effectiveInterfaceRole(
 @Composable
 private fun MainScreen(
     settingsStore: SettingsStore,
+    tunnelStatusRequest: Int = 0,
     onUiReadyForFirstDraw: () -> Unit = {},
     sharedVkHashResult: VkHashInsertResult? = null,
     sharedVkHashError: String? = null,
@@ -1601,16 +1623,13 @@ private fun MainScreen(
     var dragTargetIndex by remember { mutableIntStateOf(-1) }
     var dragProgress by remember { mutableFloatStateOf(0f) }
     var navigationDragActive by remember { mutableStateOf(false) }
-    val updateCheckIntervalMinutes by settingsStore.updateCheckIntervalMinutes.collectAsStateWithLifecycle(
-        initialValue = DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES
-    )
+    // Wait for the saved policy instead of checking with a temporary enabled default.
+    val automaticUpdateSettings by settingsStore.automaticUpdateSettings.collectAsStateWithLifecycle()
     var pendingUpdateCandidate by remember { mutableStateOf<AppUpdateCandidate?>(null) }
     var updateDownloadProgress by remember { mutableStateOf<AppUpdateDownloadProgress?>(null) }
     var updateDownloadStatus by rememberSaveable { mutableStateOf("") }
     var updateDownloadBusy by remember { mutableStateOf(false) }
     var pendingUpdateApkPath by rememberSaveable { mutableStateOf<String?>(null) }
-    var startupUpdateCheckComplete by remember { mutableStateOf(false) }
-    val startupUpdateCheckCompleteState by rememberUpdatedState(startupUpdateCheckComplete)
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
     val safeBottomInset = with(density) { WindowInsets.safeDrawing.getBottom(density).toDp() }
     val navOverlayReserve = safeBottomInset + 96.dp
@@ -1641,7 +1660,7 @@ private fun MainScreen(
                 Toast.makeText(context, updateDownloadStatus, Toast.LENGTH_LONG).show()
             }
         } else if (apkFile != null) {
-            updateDownloadStatus = "Разрешение на установку из WDTT Plus не выдано."
+            updateDownloadStatus = "Разрешение на установку из TARVIS не выдано."
             Toast.makeText(context, updateDownloadStatus, Toast.LENGTH_LONG).show()
         }
     }
@@ -1649,7 +1668,7 @@ private fun MainScreen(
     fun requestDownloadedUpdateInstall(apkFile: File) {
         pendingUpdateApkPath = apkFile.absolutePath
         if (!canRequestApkInstall(context)) {
-            updateDownloadStatus = "Разрешите установку из WDTT Plus в настройках Android."
+            updateDownloadStatus = "Разрешите установку из TARVIS в настройках Android."
             val intent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}")
@@ -1706,7 +1725,7 @@ private fun MainScreen(
             DeviceCompatibilityDialog(
                 report = report,
                 title = "Проверка устройства",
-                subtitle = "WDTT Plus нашёл нюансы совместимости. Запуск не блокируется — это предупреждение, чтобы было понятно, куда смотреть при проблемах.",
+                subtitle = "TARVIS нашёл нюансы совместимости. Запуск не блокируется — это предупреждение, чтобы было понятно, куда смотреть при проблемах.",
                 note = "Первый запуск проверяет только базовую совместимость устройства: Android, ABI, нативный клиент, память и page size. Активен ли VPN сейчас — на этом этапе не важно.",
                 onDismiss = ::dismissStartupDeviceReport
             )
@@ -1730,7 +1749,7 @@ private fun MainScreen(
             DeviceCompatibilityDialog(
                 report = report,
                 title = "Проверка устройства",
-                subtitle = "WDTT Plus нашёл нюансы совместимости. Запуск не блокируется — это предупреждение, чтобы было понятно, куда смотреть при проблемах.",
+                subtitle = "TARVIS нашёл нюансы совместимости. Запуск не блокируется — это предупреждение, чтобы было понятно, куда смотреть при проблемах.",
                 note = "Первый запуск проверяет только базовую совместимость устройства: Android, ABI, нативный клиент, память и page size. Активен ли VPN сейчас — на этом этапе не важно.",
                 onDismiss = ::dismissStartupDeviceReport
             )
@@ -1767,6 +1786,10 @@ private fun MainScreen(
         }
     }
 
+    LaunchedEffect(tunnelStatusRequest) {
+        if (tunnelStatusRequest > 0) selectedTab = 0
+    }
+
     LaunchedEffect(sharedVkHashResult, sharedVkHashError) {
         if (sharedVkHashResult != null || sharedVkHashError != null) {
             selectedTab = 0
@@ -1794,10 +1817,10 @@ private fun MainScreen(
         reason: String,
         shouldRun: suspend () -> Boolean = { true }
     ) {
-        if (updateCheckIntervalMinutes == UPDATE_CHECK_NEVER) return
-
         updateCheckMutex.withLock {
-            if (!shouldRun()) return@withLock
+            if (!settingsStore.currentAutomaticUpdateSettings().canCheck(System.currentTimeMillis()) ||
+                pendingUpdateCandidate != null || !shouldRun()
+            ) return@withLock
             val checkedAt = System.currentTimeMillis()
             var release: AppReleaseInfo? = null
             var updateCandidate: AppUpdateCandidate? = null
@@ -1810,9 +1833,12 @@ private fun MainScreen(
                 }
                 updateCandidate = resolveAppUpdateCandidate(context, currentVersion, release)
             }.onFailure { error ->
+                if (error is CancellationException) throw error
                 errorMessage = error.message ?: "Не удалось проверить"
                 Log.w("WDTT", "[WARN] Update check failed unexpectedly, local=$currentVersion reason=$reason", error)
             }
+            // The user may have disabled checks or pressed Later while the request was in flight.
+            if (!settingsStore.currentAutomaticUpdateSettings().canCheck(System.currentTimeMillis())) return@withLock
             settingsStore.saveUpdateState(
                 lastCheckAt = checkedAt,
                 latestVersion = release?.versionTag ?: "",
@@ -1826,66 +1852,58 @@ private fun MainScreen(
 
             val candidate = updateCandidate
             val hasUpdate = candidate != null
-            val postponeVer = settingsStore.updatePostponeVersion.first()
-            val postponeUntil = settingsStore.updatePostponeUntil.first()
-            val isPostponed = candidate != null && postponeVer == candidate.postponeKey && checkedAt < postponeUntil
             Log.i(
                 "WDTT",
-                "Update check: local=$currentVersion remote=${release?.versionTag} candidate=${candidate?.kind} newer=$hasUpdate postponed=$isPostponed reason=$reason"
+                "Update check: local=$currentVersion remote=${release?.versionTag} candidate=${candidate?.kind} newer=$hasUpdate reason=$reason"
             )
 
-            if (candidate != null && !isPostponed) {
+            if (candidate != null &&
+                settingsStore.currentAutomaticUpdateSettings().canCheck(System.currentTimeMillis())
+            ) {
                 settingsStore.saveUpdateDialogShown(candidate.postponeKey, checkedAt)
                 pendingUpdateCandidate = candidate
             }
         }
     }
 
-    DisposableEffect(lifecycleOwner, updateCheckIntervalMinutes) {
+    LaunchedEffect(lifecycleOwner, automaticUpdateSettings) {
+        val policy = automaticUpdateSettings ?: return@LaunchedEffect
+        if (!policy.canCheck(System.currentTimeMillis()) && !updateDownloadBusy) {
+            pendingUpdateCandidate = null
+        }
+        if (!policy.enabled) return@LaunchedEffect
+
+        val intervalMillis = updateIntervalMinutesToMillis(policy.intervalMinutes) ?: return@LaunchedEffect
+        // Later is a global 24-hour pause, preserved across app and device restarts.
+        val pauseRemaining = policy.postponedUntil - System.currentTimeMillis()
+        if (pauseRemaining > 0L) delay(pauseRemaining)
+
+        var initialCheckComplete = false
+        var foregroundCheck: Job? = null
         val observer = LifecycleEventObserver { _, event ->
-            if (
-                event == Lifecycle.Event.ON_START &&
-                startupUpdateCheckCompleteState &&
-                updateCheckIntervalMinutes != UPDATE_CHECK_NEVER
-            ) {
-                scope.launch {
+            if (event == Lifecycle.Event.ON_START && initialCheckComplete && foregroundCheck?.isActive != true) {
+                // This child is cancelled along with periodic checks when the policy changes.
+                foregroundCheck = launch {
                     runUpdateCheck("foreground") {
-                        val now = System.currentTimeMillis()
-                        val lastCheckAt = settingsStore.updateLastCheckAt.first()
-                        shouldRunForegroundUpdateCheck(lastCheckAt, now)
+                        shouldRunForegroundUpdateCheck(settingsStore.updateLastCheckAt.first(), System.currentTimeMillis())
                     }
                 }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
-
-    LaunchedEffect(updateCheckIntervalMinutes) {
-        if (updateCheckIntervalMinutes == UPDATE_CHECK_NEVER) return@LaunchedEffect
-
-        val intervalMillis = updateIntervalMinutesToMillis(updateCheckIntervalMinutes)
-            ?: updateIntervalMinutesToMillis(DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES)
-            ?: DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES * 60L * 1000L
-
-        runUpdateCheck("startup")
-        startupUpdateCheckComplete = true
-
-        while (isActive) {
-            val now = System.currentTimeMillis()
-            val lastCheck = settingsStore.updateLastCheckAt.first()
-            val nextCheckAt = lastCheck + intervalMillis
-            val waitMs = (nextCheckAt - now).coerceAtLeast(intervalMillis)
-            delay(waitMs)
-            if (isActive) {
+        try {
+            runUpdateCheck("startup")
+            initialCheckComplete = true
+            while (isActive) {
+                delay(intervalMillis)
                 runUpdateCheck("periodic") {
                     val currentTime = System.currentTimeMillis()
                     val currentLastCheck = settingsStore.updateLastCheckAt.first()
                     currentTime - currentLastCheck >= intervalMillis
                 }
             }
+        } finally {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -2189,7 +2207,7 @@ private fun MainScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        "В новых версиях WDTT Plus была изменена серверная часть. Для корректной работы приложения с сервером во вкладке «Деплой» выберите «Установить», нажмите «Обновить сервер», затем «Обновить с сохранением».\n\n" +
+                        "В новых версиях TARVIS была изменена серверная часть. Для корректной работы приложения с сервером во вкладке «Деплой» выберите «Установить», нажмите «Обновить сервер», затем «Обновить с сохранением».\n\n" +
                             "Клиенты, выданные доступы и настройки сохранятся. Установку с нуля выполнять не нужно."
                     )
                     Text(
@@ -2234,7 +2252,7 @@ private fun MainScreen(
         DeviceCompatibilityDialog(
             report = report,
             title = "Проверка устройства",
-            subtitle = "WDTT Plus нашёл нюансы совместимости. Запуск не блокируется — это предупреждение, чтобы было понятно, куда смотреть при проблемах.",
+            subtitle = "TARVIS нашёл нюансы совместимости. Запуск не блокируется — это предупреждение, чтобы было понятно, куда смотреть при проблемах.",
             note = "Первый запуск проверяет только базовую совместимость устройства: Android, ABI, нативный клиент, память и page size. Активен ли VPN сейчас — на этом этапе не важно.",
             onDismiss = ::dismissStartupDeviceReport
         )
@@ -2262,7 +2280,9 @@ private fun MainScreen(
         )
     }
 
-    pendingUpdateCandidate?.let { candidate ->
+    pendingUpdateCandidate?.takeIf {
+        automaticUpdateSettings?.canCheck(System.currentTimeMillis()) == true || updateDownloadBusy
+    }?.let { candidate ->
         val release = candidate.release
         val apkAsset = remember(release) { selectUpdateApkAsset(release) }
         AppUpdateDialog(
@@ -2281,7 +2301,7 @@ private fun MainScreen(
                     val now = System.currentTimeMillis()
                     settingsStore.saveUpdatePostpone(
                         version = candidate.postponeKey,
-                        until = now + 24L * 60L * 60L * 1000L
+                        until = now + UPDATE_POSTPONE_DURATION_MS
                     )
                     settingsStore.saveUpdateDialogAction(
                         version = candidate.postponeKey,
@@ -2360,6 +2380,8 @@ private fun MainScreen(
     wdttConnectFlow?.let { flow ->
         WdttConnectActivationDialog(
             flow = flow,
+            settingsStore = settingsStore,
+            tunnelRunning = tunnelRunning,
             profileNames = profileNames,
             onSelectAttachmentProfile = onSelectWdttAttachmentProfile,
             onConfirmAttachmentProfile = onConfirmWdttAttachmentProfile,
@@ -2379,7 +2401,7 @@ private fun MainScreen(
     wdttDeepLinkMessage?.let { message ->
         BoundedAlertDialog(
             onDismissRequest = onWdttDeepLinkMessageShown,
-            title = { Text("Передача WDTT") },
+            title = { Text("Передача TARVIS") },
             text = { Text(message) },
             confirmButton = {
                 TextButton(onClick = onWdttDeepLinkMessageShown) {
@@ -2465,6 +2487,8 @@ private fun ProfileReplacementChips(
 @Composable
 private fun WdttConnectActivationDialog(
     flow: WdttConnectFlow,
+    settingsStore: SettingsStore,
+    tunnelRunning: Boolean,
     profileNames: List<String>,
     onSelectAttachmentProfile: (Int) -> Unit,
     onConfirmAttachmentProfile: () -> Unit,
@@ -2484,6 +2508,11 @@ private fun WdttConnectActivationDialog(
     var selectedHashMethod by rememberSaveable { mutableStateOf<String?>(null) }
     var helpMethod by rememberSaveable { mutableStateOf<String?>(null) }
     var unavailableAutoMessage by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedProfile = (flow as? WdttConnectFlow.SelectHashes)?.profile
+    var activationAccountMode by remember(selectedProfile) { mutableStateOf<Boolean?>(null) }
+    val existingHashes by remember(selectedProfile) {
+        selectedProfile?.let(settingsStore::vkHashesForProfile) ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
     val canDismiss = flow is WdttConnectFlow.SelectAttachmentProfile ||
         flow is WdttConnectFlow.Complete ||
         flow is WdttConnectFlow.Failed
@@ -2500,7 +2529,7 @@ private fun WdttConnectActivationDialog(
                 if (flow is WdttConnectFlow.Complete) {
                     flow.title
                 } else {
-                    "Подключение WDTT Plus"
+                    "Подключение TARVIS"
                 }
             )
         },
@@ -2612,27 +2641,35 @@ private fun WdttConnectActivationDialog(
                     }
                     is WdttConnectFlow.SelectHashes -> {
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text("Выберите способ заполнения ВК-хешей для профиля.")
+                            Text("Выберите режим и добавьте ВК-хеши профиля.")
+                            com.wdtt.plus.ui.VkAuthorizedSettings(
+                                settingsStore, state.profile, tunnelRunning, existingHashes,
+                                onModeChanged = { activationAccountMode = it },
+                                onHashesApplied = onDismiss,
+                            )
+                            if (existingHashes.isNotEmpty()) Text(
+                                "Добавлено ВК-хешей: ${existingHashes.size}. Можно завершить настройку.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                             if (state.access.exchange.actionAvailable) {
                                 HashMethodRow(
-                                    title = state.access.exchange.label.ifBlank {
+                                    title = localizeVkUiText(state.access.exchange.label.ifBlank {
                                         "Получить сохранённые данные"
-                                    },
-                                    body = state.access.exchange.message.ifBlank {
+                                    }),
+                                    body = localizeVkUiText(state.access.exchange.message.ifBlank {
                                         "Добавить данные, сохранённые для этого профиля"
-                                    },
+                                    }),
                                     onHelp = { helpMethod = "restore" },
                                     onClick = {
                                         onRestoreSavedHashes(state.profile, state.access)
                                     }
                                 )
                             }
-                            HashMethodRow(
-                                title = "Получить автоматически",
+                            if (activationAccountMode == false) HashMethodRow(
+                                title = "Получить новые хеши автоматически",
                                 body = if (state.continuation.available) {
-                                    state.continuation.message.ifBlank {
-                                        "Войти в ВК при необходимости и создать ссылки"
-                                    }
+                                    "Создать новые ссылки. Вход для звонков настраивается отдельно выше."
                                 } else {
                                     "Недоступно — нажмите, чтобы узнать, что делать"
                                 },
@@ -2649,7 +2686,7 @@ private fun WdttConnectActivationDialog(
                             )
                             HashMethodRow(
                                 title = "Заполнить вручную",
-                                body = "Вставить 1-4 хеша или ссылки ВК Звонков",
+                                body = "Вставить существующие хеши без создания звонков.",
                                 onHelp = { helpMethod = "manual" },
                                 onClick = { selectedHashMethod = "manual" }
                             )
@@ -2746,8 +2783,8 @@ private fun WdttConnectActivationDialog(
                     }
                 }
                 is WdttConnectFlow.SelectHashes -> {
-                    TextButton(onClick = onSkipHashes) {
-                        Text("Пропустить")
+                    TextButton(onClick = if (existingHashes.isNotEmpty()) onDismiss else onSkipHashes) {
+                        Text(if (existingHashes.isNotEmpty()) "Готово" else "Пропустить")
                     }
                 }
                 is WdttConnectFlow.Failed -> {
@@ -2770,9 +2807,11 @@ private fun WdttConnectActivationDialog(
             title = {
                 Text(
                     when (method) {
-                        "auto" -> "Автоматически"
-                        "restore" -> "Вернуть хеши"
-                        else -> "Вручную"
+                        "auto" -> "Получить автоматически"
+                        "restore" -> localizeVkUiText((flow as? WdttConnectFlow.SelectHashes)
+                            ?.access?.exchange?.label?.ifBlank { "Данные профиля" }
+                            ?: "Данные профиля")
+                        else -> "Заполнить вручную"
                     }
                 )
             },
@@ -2783,13 +2822,16 @@ private fun WdttConnectActivationDialog(
                             VK_HASH_AUTO_HELP_TEXT
                         }
                         "restore" -> {
-                            "WDTT Plus безопасно вернёт хеши, ранее сохранённые именно для " +
-                                "этого профиля. Значения других профилей не используются."
+                            val exchange = (flow as? WdttConnectFlow.SelectHashes)?.access?.exchange
+                            val help = exchange?.helpText.orEmpty().ifBlank {
+                                exchange?.message.orEmpty()
+                            }.ifBlank { "Получить данные для выбранного профиля." }
+                            localizeVkUiText(help)
                         }
                         else -> {
-                            "Создайте или скопируйте до четырёх ссылок-приглашений ВК Звонков, " +
-                                "либо вставьте готовые хеши. Разделяйте значения пробелом, запятой " +
-                                "или новой строкой."
+                            "Если у вас уже есть хеши или ссылки ВК Звонков, вставьте их сюда. " +
+                                "Можно добавить от одного до четырёх значений, разделив их " +
+                                "пробелом, запятой или новой строкой."
                         }
                     }
                 )

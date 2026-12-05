@@ -51,7 +51,9 @@ data class DeviceCheckItem(
 data class DeviceCompatibilityReport(
     val checkedAt: Long,
     val items: List<DeviceCheckItem>,
-    val summaryLines: List<String> = emptyList()
+    val summaryLines: List<String> = emptyList(),
+    val supportJournal: String = "",
+    val networkChecks: Boolean = false
 ) {
     val problemItems: List<DeviceCheckItem>
         get() = items.filter { it.severity == DeviceCheckSeverity.Warning || it.severity == DeviceCheckSeverity.Error }
@@ -73,12 +75,14 @@ data class DeviceCompatibilityReport(
         }
 
     fun firstLaunchReport(): DeviceCompatibilityReport =
-        copy(items = firstLaunchProblemItems)
+        copy(items = firstLaunchProblemItems, supportJournal = "", networkChecks = false)
 
     fun toPlainText(): String {
-        val formatter = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.ROOT)
-        return buildString {
-            appendLine("Проверка устройства WDTT Plus")
+        val formatter = SimpleDateFormat("dd.MM.yyyy HH:mm:ss Z", Locale.ROOT)
+        return sanitizeSupportReportText(buildString {
+            appendLine(if (networkChecks) "Диагностика подключения TARVIS" else "Проверка устройства TARVIS")
+            appendLine("Платформа: Android")
+            appendLine("Формат отчёта: 2")
             appendLine("Проверено: ${formatter.format(Date(checkedAt))}")
             appendLine("Итог: $overallStatus")
             if (summaryLines.isNotEmpty()) {
@@ -94,7 +98,12 @@ data class DeviceCompatibilityReport(
                     appendLine("Рекомендация: ${item.recommendation}")
                 }
             }
-        }.trim()
+            if (networkChecks && supportJournal.isNotBlank()) {
+                appendLine()
+                appendLine("Журнал приложения на момент сбора отчёта")
+                appendLine(supportJournal)
+            }
+        }.trim())
     }
 }
 
@@ -179,9 +188,9 @@ internal fun backgroundRestrictionRecommendation(
 ): String {
     val systemState = when {
         backgroundRestricted == true ->
-            "Android пометил WDTT Plus как ограниченное в фоне. Сначала разрешите фоновую работу в настройках приложения. "
+            "Android пометил TARVIS как ограниченное в фоне. Сначала разрешите фоновую работу в настройках приложения. "
         batteryOptimizationsIgnored == false ->
-            "Для WDTT Plus ещё действует системная оптимизация батареи. Отключите её. "
+            "Для TARVIS ещё действует системная оптимизация батареи. Отключите её. "
         else -> ""
     }
     val vendorHint = when (manufacturer.trim().lowercase(Locale.ROOT)) {
@@ -190,11 +199,11 @@ internal fun backgroundRestrictionRecommendation(
         "oneplus", "oppo", "realme" ->
             "На OxygenOS/ColorOS/realme UI разрешите работу в фоне и проверьте оптимизацию сна или ожидания для приложения."
         "samsung" ->
-            "На Samsung добавьте WDTT Plus в список приложений, которые не переводятся в сон."
+            "На Samsung добавьте TARVIS в список приложений, которые не переводятся в сон."
         "huawei", "honor" ->
-            "В настройках запуска приложений разрешите WDTT Plus автозапуск и работу в фоне."
+            "В настройках запуска приложений разрешите TARVIS автозапуск и работу в фоне."
         else ->
-            "Откройте настройки батареи WDTT Plus и выберите неограниченную фоновую работу, если такой пункт доступен."
+            "Откройте настройки батареи TARVIS и выберите неограниченную фоновую работу, если такой пункт доступен."
     }
     return systemState + vendorHint
 }
@@ -225,13 +234,13 @@ internal fun processExitHistoryItem(
             ProcessExitCategory.NormalExit -> DeviceCheckItem(
                 title = "Последнее завершение приложения",
                 status = "штатное",
-                details = "За последние 7 дней Android не зафиксировал неожиданного завершения основного процесса WDTT Plus.",
+                details = "За последние 7 дней Android не зафиксировал неожиданного завершения основного процесса TARVIS.",
                 severity = DeviceCheckSeverity.Ok,
             )
             else -> DeviceCheckItem(
                 title = "Последнее завершение приложения",
                 status = "неожиданных завершений не найдено",
-                details = "В доступной Android истории за последние 7 дней нет системного завершения процесса или сбоя WDTT Plus.",
+                details = "В доступной Android истории за последние 7 дней нет системного завершения процесса или сбоя TARVIS.",
                 severity = DeviceCheckSeverity.Ok,
             )
         }
@@ -250,7 +259,7 @@ internal fun processExitHistoryItem(
     val commonRecommendation = if (settingsPermitted) {
         "Android сейчас разрешает фоновую работу и исключение из оптимизации батареи. " +
             "Повторно менять эти разрешения не нужно. Если VPN снова прервётся, " +
-            "сразу скопируйте отчёт устройства и журнал приложения."
+            "сразу скопируйте отчёт устройства."
     } else {
         backgroundRestrictionRecommendation(manufacturer, backgroundRestricted, batteryOptimizationsIgnored)
     }
@@ -276,7 +285,7 @@ internal fun processExitHistoryItem(
                 "Актуальные ограничения показаны отдельно в проверке батареи и фоновой работы."
             } else if (settingsPermitted) commonRecommendation else {
                 "Если VPN работает без обрывов, дополнительных действий не требуется. " +
-                    "При повторении сразу сохраните отчёт устройства и журнал приложения."
+                    "При повторении сразу сохраните отчёт устройства."
             },
             severity = DeviceCheckSeverity.Info,
         )
@@ -286,7 +295,7 @@ internal fun processExitHistoryItem(
         ProcessExitCategory.SystemPolicy -> DeviceCheckItem(
             title = "Последнее завершение приложения",
             status = "процесс завершён системой",
-            details = "Android завершил основной процесс WDTT Plus $time вне штатной остановки приложения.$markerText$laterEventNote",
+            details = "Android завершил основной процесс TARVIS $time вне штатной остановки приложения.$markerText$laterEventNote",
             recommendation = commonRecommendation,
             severity = DeviceCheckSeverity.Warning,
             action = if (knownRestriction) DeviceCheckAction.BatterySettings else null,
@@ -294,37 +303,37 @@ internal fun processExitHistoryItem(
         ProcessExitCategory.ExcessiveResources -> DeviceCheckItem(
             title = "Последнее завершение приложения",
             status = "система ограничила использование ресурсов",
-            details = "Android завершил WDTT Plus $time из-за зафиксированного системой длительного использования ресурсов.$laterEventNote",
-            recommendation = "$commonRecommendation Если это повторяется в режиме «Удерживать соединение», приложите отчёт устройства и системный журнал.",
+            details = "Android завершил TARVIS $time из-за зафиксированного системой длительного использования ресурсов.$laterEventNote",
+            recommendation = "$commonRecommendation Если это повторяется в режиме «Удерживать соединение», приложите отчёт устройства.",
             severity = DeviceCheckSeverity.Warning,
             action = DeviceCheckAction.BatterySettings,
         )
         ProcessExitCategory.LowMemory -> DeviceCheckItem(
             title = "Последнее завершение приложения",
             status = "не хватило памяти",
-            details = "Android завершил WDTT Plus $time при нехватке оперативной памяти.$laterEventNote",
+            details = "Android завершил TARVIS $time при нехватке оперативной памяти.$laterEventNote",
             recommendation = "Закройте тяжёлые приложения и повторите проверку. Если это происходит регулярно, приложите отчёт устройства.",
             severity = DeviceCheckSeverity.Warning,
         )
         ProcessExitCategory.Crash -> DeviceCheckItem(
             title = "Последнее завершение приложения",
             status = "обнаружен сбой приложения",
-            details = "Android зафиксировал аварийное завершение WDTT Plus $time.$laterEventNote",
-            recommendation = "Скопируйте отчёт устройства и журнал приложения после повторения проблемы.",
+            details = "Android зафиксировал аварийное завершение TARVIS $time.$laterEventNote",
+            recommendation = "Скопируйте отчёт устройства после повторения проблемы.",
             severity = DeviceCheckSeverity.Error,
         )
         ProcessExitCategory.Dependency -> DeviceCheckItem(
             title = "Последнее завершение приложения",
             status = "завершился зависимый системный компонент",
-            details = "Android остановил WDTT Plus $time после завершения связанного системного процесса.$laterEventNote",
+            details = "Android остановил TARVIS $time после завершения связанного системного процесса.$laterEventNote",
             recommendation = "Повторите подключение. Если проблема возвращается, приложите отчёт устройства.",
             severity = DeviceCheckSeverity.Warning,
         )
         else -> DeviceCheckItem(
             title = "Последнее завершение приложения",
             status = "причина не распознана",
-            details = "Android сохранил запись о завершении WDTT Plus $time, но не сообщил однозначную причину.$laterEventNote",
-            recommendation = "Приложите отчёт устройства и системный журнал после повторения проблемы.",
+            details = "Android сохранил запись о завершении TARVIS $time, но не сообщил однозначную причину.$laterEventNote",
+            recommendation = "Приложите отчёт устройства после повторения проблемы.",
             severity = DeviceCheckSeverity.Warning,
         )
     }
@@ -373,7 +382,7 @@ internal fun pageSizeCompatibilityItem(
     pageSize == 16L * 1024L && processIs64Bit -> DeviceCheckItem(
         title = "Страница памяти",
         status = "16 КиБ · поддерживается",
-        details = "Устройство использует страницы памяти 16 КиБ. Все 64-битные нативные библиотеки release-сборки WDTT Plus проверяются на совместимое LOAD-выравнивание.",
+        details = "Устройство использует страницы памяти 16 КиБ. Все 64-битные нативные библиотеки release-сборки TARVIS проверяются на совместимое LOAD-выравнивание.",
         severity = DeviceCheckSeverity.Ok,
         firstLaunchRelevant = true,
     )
@@ -417,7 +426,7 @@ internal fun tunnelHealthItem(
             "VPN-интерфейс включён, активных каналов: $activeWorkers, но приложение подтвердило отсутствие ответов на переданный трафик."
         },
         recommendation = issue?.let { "${it.title}: ${it.action}" }
-            ?: "WDTT Plus автоматически проверит восстановление и при необходимости переподключит транспорт.",
+            ?: "TARVIS автоматически проверит восстановление и при необходимости переподключит транспорт.",
         severity = DeviceCheckSeverity.Warning,
     )
     issue != null -> DeviceCheckItem(
@@ -457,6 +466,7 @@ internal fun lastTunnelStopItem(
     if (running || reason == null) return null
     return when (reason) {
         TunnelStopReason.User,
+        TunnelStopReason.Shortcut,
         TunnelStopReason.CaptchaCancelled -> DeviceCheckItem(
             title = "Последняя остановка соединения",
             status = reason.displayText,
@@ -467,9 +477,17 @@ internal fun lastTunnelStopItem(
         TunnelStopReason.VpnStoppedExternally -> DeviceCheckItem(
             title = "Последняя остановка соединения",
             status = reason.displayText,
-            details = "Android освободил единственный системный VPN-слот WDTT Plus. Это отдельное событие и не означает, что процесс приложения был завершён системой.",
-            recommendation = "Проверьте, не запускался ли другой VPN или его плитка быстрых настроек. Затем включите WDTT Plus снова.",
+            details = "Android освободил единственный системный VPN-слот TARVIS. Это отдельное событие и не означает, что процесс приложения был завершён системой.",
+            recommendation = "Проверьте, не запускался ли другой VPN или его плитка быстрых настроек. Затем включите TARVIS снова.",
             severity = DeviceCheckSeverity.Info,
+            action = DeviceCheckAction.VpnSettings,
+        )
+        TunnelStopReason.VpnSlotUnavailable -> DeviceCheckItem(
+            title = "Последняя остановка соединения",
+            status = reason.displayText,
+            details = "Android отказал в создании системного VPN-интерфейса.",
+            recommendation = "Проверьте VPN-разрешение и другие VPN в настройках Android. Затем включите TARVIS из приложения.",
+            severity = DeviceCheckSeverity.Warning,
             action = DeviceCheckAction.VpnSettings,
         )
         TunnelStopReason.TrustedWifi -> DeviceCheckItem(
@@ -481,8 +499,8 @@ internal fun lastTunnelStopItem(
         else -> DeviceCheckItem(
             title = "Последняя остановка соединения",
             status = reason.displayText,
-            details = "WDTT Plus остановил соединение после обнаруженной ошибки или системного события. Причина выше относится к соединению; отдельный пункт о завершении приложения показывает, был ли уничтожен весь процесс.",
-            recommendation = "Если остановка повторяется, приложите отчёт устройства и журнал приложения.",
+            details = "TARVIS остановил соединение после обнаруженной ошибки или системного события. Причина выше относится к соединению; отдельный пункт о завершении приложения показывает, был ли уничтожен весь процесс.",
+            recommendation = "Если остановка повторяется, приложите отчёт устройства.",
             severity = DeviceCheckSeverity.Warning,
         )
     }
@@ -504,11 +522,11 @@ internal fun sleepBatteryModeItem(
         return DeviceCheckItem(
             title = "Работа при выключенном экране",
             status = "удерживать соединение",
-            details = "WDTT Plus старается сохранять активное соединение при выключенном экране, в том числе при работе через Wi-Fi. Android может применять собственные ограничения фоновой работы. Режим повышает надёжность, но увеличивает расход батареи.",
+            details = "TARVIS старается сохранять активное соединение при выключенном экране, в том числе при работе через Wi-Fi. Android может применять собственные ограничения фоновой работы. Режим повышает надёжность, но увеличивает расход батареи.",
             recommendation = if (backgroundRestricted == true) {
-                "Android сообщает, что WDTT Plus ограничен в фоне. Разрешите фоновую работу и снимите ограничение батареи, иначе система всё равно может остановить приложение."
+                "Android сообщает, что TARVIS ограничен в фоне. Разрешите фоновую работу и снимите ограничение батареи, иначе система всё равно может остановить приложение."
             } else if (restricted) {
-                "Снимите системное ограничение батареи с WDTT Plus, иначе Android всё равно может остановить приложение."
+                "Снимите системное ограничение батареи с TARVIS, иначе Android всё равно может остановить приложение."
             } else {
                 ""
             },
@@ -520,7 +538,7 @@ internal fun sleepBatteryModeItem(
         return DeviceCheckItem(
             title = "Работа при выключенном экране",
             status = "сбалансированно",
-            details = "WDTT Plus использует обычную фоновую работу Android и автоматически проверяет каналы после пробуждения.",
+            details = "TARVIS использует обычную фоновую работу Android и автоматически проверяет каналы после пробуждения.",
             severity = DeviceCheckSeverity.Info,
         )
     }
@@ -555,9 +573,9 @@ internal fun sleepBatteryModeItem(
     }
     val recommendation = when {
         !notificationsGranted ->
-            "Разрешите уведомления WDTT Plus, чтобы видеть отсчёт и быстрые действия сценария сна."
+            "Разрешите уведомления TARVIS, чтобы видеть отсчёт и быстрые действия сценария сна."
         timedResumeNeedsAttention && batteryOptimizationsIgnored == false ->
-            "Снимите ограничения батареи с WDTT Plus, если Android задерживает включение VPN по таймеру."
+            "Снимите ограничения батареи с TARVIS, если Android задерживает включение VPN по таймеру."
         else -> ""
     }
     val timerNote = if (timedResumeNeedsAttention) {
@@ -606,7 +624,7 @@ internal fun connectionHoldRuntimeItem(
             title = "Удержание соединения",
             status = "не действует",
             details = "Соединение запущено, но системное удержание CPU не подтверждено. $technicalDetails",
-            recommendation = "Перезапустите соединение. Если состояние повторится, приложите отчёт устройства и журнал.",
+            recommendation = "Перезапустите соединение. Если состояние повторится, приложите отчёт подключения.",
             severity = DeviceCheckSeverity.Warning,
         )
         !diagnostics.deviceInteractive &&
@@ -615,7 +633,7 @@ internal fun connectionHoldRuntimeItem(
             title = "Удержание соединения",
             status = "Wi-Fi не удерживается",
             details = "Удержание CPU активно, но удержание используемого Wi-Fi не подтверждено. $technicalDetails",
-            recommendation = "Проверьте ограничения батареи и фоновой работы WDTT Plus. Если состояние повторится, приложите отчёт устройства и журнал.",
+            recommendation = "Проверьте ограничения батареи и фоновой работы TARVIS. Если состояние повторится, приложите отчёт подключения.",
             severity = DeviceCheckSeverity.Warning,
             action = DeviceCheckAction.BatterySettings,
         )
@@ -646,7 +664,7 @@ internal fun trustedWifiModeItem(
 
     val accessRecommendation = when (accessProblem) {
         TrustedWifiAccessProblem.ForegroundPermission ->
-            "Разрешите WDTT Plus доступ к местоположению или ближайшим устройствам, чтобы Android возвращал имя Wi-Fi."
+            "Разрешите TARVIS доступ к местоположению или ближайшим устройствам, чтобы Android возвращал имя Wi-Fi."
         TrustedWifiAccessProblem.BackgroundPermission ->
             "Разрешите фоновый доступ к местоположению, чтобы доверенная сеть определялась при закрытом приложении."
         TrustedWifiAccessProblem.LocationDisabled ->
@@ -722,11 +740,11 @@ internal fun vpnRoutingModeItem(
     }
     val behavior = when {
         snapshot.isWhitelist && selectedPackages.isEmpty() && addressCount > 0 ->
-            "Адресные правила применяются ко всем приложениям, кроме обязательных системных исключений WDTT Plus."
+            "Адресные правила применяются ко всем приложениям, кроме обязательных системных исключений TARVIS."
         snapshot.isWhitelist ->
             "Через VPN идут только выбранные установленные приложения и заданные адресные направления."
         selectedPackages.isEmpty() && addressCount == 0 ->
-            "Пользовательских исключений нет; через VPN идёт весь поддерживаемый трафик, кроме обязательных исключений WDTT Plus."
+            "Пользовательских исключений нет; через VPN идёт весь поддерживаемый трафик, кроме обязательных исключений TARVIS."
         else ->
             "Выбранные приложения и адреса обходят VPN, остальной поддерживаемый трафик идёт через туннель."
     }
@@ -795,7 +813,7 @@ internal fun vpnDnsModeItem(
 }
 
 object DeviceCompatibility {
-    const val APP_VERSION_ITEM_TITLE = "Версия WDTT Plus"
+    const val APP_VERSION_ITEM_TITLE = "Версия TARVIS"
     private const val MIN_RECOMMENDED_SDK = 29
     private const val LOW_STORAGE_WARNING_BYTES = 200L * 1024L * 1024L
     private val supportedNativeAbis = setOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -862,14 +880,14 @@ object DeviceCompatibility {
             latestRelease == null -> DeviceCheckItem(
                 title = APP_VERSION_ITEM_TITLE,
                 status = "$currentWithDate · актуальность не проверена",
-                details = "Не удалось получить последнюю версию WDTT Plus с GitHub на момент проверки.",
+                details = "Не удалось получить последнюю версию TARVIS с GitHub на момент проверки.",
                 recommendation = "Проверьте интернет или нажмите «Проверить обновления» позже.",
                 severity = DeviceCheckSeverity.Warning
             )
             isNewerVersion(normalizedCurrent, latestRelease.versionTag) -> DeviceCheckItem(
                 title = APP_VERSION_ITEM_TITLE,
                 status = "$currentWithDate · доступна ${latestRelease.versionTag}",
-                details = "На GitHub уже есть более новая версия WDTT Plus. Часть исправлений может отсутствовать на этом телефоне.",
+                details = "На GitHub уже есть более новая версия TARVIS. Часть исправлений может отсутствовать на этом телефоне.",
                 recommendation = "Обновите приложение до ${latestRelease.versionTag}.",
                 severity = DeviceCheckSeverity.Warning
             )
@@ -889,7 +907,7 @@ object DeviceCompatibility {
             DeviceCheckItem(
                 title = "Версия Android",
                 status = "Android $version / SDK $sdk",
-                details = "WDTT Plus ориентируется на Android 10+ / SDK 29+. На этой версии работа нативного клиента и сетевого стека не гарантируется.",
+                details = "TARVIS ориентируется на Android 10+ / SDK 29+. На этой версии работа нативного клиента и сетевого стека не гарантируется.",
                 recommendation = "Используйте устройство с Android 10 или новее.",
                 severity = DeviceCheckSeverity.Error,
                 firstLaunchRelevant = true
@@ -898,7 +916,7 @@ object DeviceCompatibility {
             DeviceCheckItem(
                 title = "Версия Android",
                 status = "Android $version / SDK $sdk",
-                details = "Версия Android подходит под основной ориентир совместимости WDTT Plus.",
+                details = "Версия Android подходит под основной ориентир совместимости TARVIS.",
                 severity = DeviceCheckSeverity.Ok,
                 firstLaunchRelevant = true
             )
@@ -913,7 +931,7 @@ object DeviceCompatibility {
             supported.isEmpty() -> DeviceCheckItem(
                 title = "Архитектура CPU",
                 status = "неподдерживаемая ABI",
-                details = "Устройство сообщает ABI: ${allAbis.joinToString().ifBlank { "не определены" }}. WDTT Plus собирается для ${supportedNativeAbis.joinToString()}.",
+                details = "Устройство сообщает ABI: ${allAbis.joinToString().ifBlank { "не определены" }}. TARVIS собирается для ${supportedNativeAbis.joinToString()}.",
                 recommendation = "Попробуйте universal APK только если устройство действительно поддерживает одну из этих ABI; иначе приложение не сможет запустить нативный клиент.",
                 severity = DeviceCheckSeverity.Error,
                 firstLaunchRelevant = true
@@ -964,7 +982,7 @@ object DeviceCompatibility {
                 title = "Нативные компоненты",
                 status = "не найдены: ${missing.joinToString()}",
                 details = "В установленном APK отсутствует или повреждён нативный клиент TURN/DTLS либо WireGuard backend системного VPN.",
-                recommendation = "Переустановите APK нужной ABI или universal APK из официального релиза WDTT Plus.",
+                recommendation = "Переустановите APK нужной ABI или universal APK из официального релиза TARVIS.",
                 severity = DeviceCheckSeverity.Error,
                 firstLaunchRelevant = true
             )
@@ -1222,7 +1240,7 @@ object DeviceCompatibility {
             return DeviceCheckItem(
                 title = "Уведомления",
                 status = "телефонный запрос не требуется на TV",
-                details = "WDTT Plus не показывает стартовый запрос уведомлений на Android TV. Системная foreground-служба VPN продолжает работать без этого диалога.",
+                details = "TARVIS не показывает стартовый запрос уведомлений на Android TV. Системная foreground-служба VPN продолжает работать без этого диалога.",
                 severity = DeviceCheckSeverity.Ok,
             )
         }
@@ -1249,7 +1267,7 @@ object DeviceCompatibility {
                 title = "Уведомления",
                 status = "не разрешены",
                 details = "Это не мешает архитектурной совместимости, но может скрывать статус VPN, ошибки и запросы captcha.",
-                recommendation = "Разрешите уведомления WDTT Plus в настройках Android.",
+                recommendation = "Разрешите уведомления TARVIS в настройках Android.",
                 severity = DeviceCheckSeverity.Warning,
                 action = DeviceCheckAction.AppSettings
             )
@@ -1279,7 +1297,7 @@ object DeviceCompatibility {
             backgroundRestricted == true -> DeviceCheckItem(
                 title = "Фоновая работа",
                 status = "ограничена системой",
-                details = "Android сообщает, что фоновая работа WDTT Plus ограничена. Это ограничение может действовать даже при исключении из обычной оптимизации батареи.",
+                details = "Android сообщает, что фоновая работа TARVIS ограничена. Это ограничение может действовать даже при исключении из обычной оптимизации батареи.",
                 recommendation = backgroundRestrictionRecommendation(
                     manufacturer = Build.MANUFACTURER,
                     backgroundRestricted = true,
@@ -1291,7 +1309,7 @@ object DeviceCompatibility {
             ignored == true -> DeviceCheckItem(
                 title = "Фоновая работа",
                 status = "стандартная оптимизация отключена",
-                details = "Стандартная оптимизация батареи Android отключена для WDTT Plus. Производитель телефона всё равно может применять отдельные правила фоновой работы.",
+                details = "Стандартная оптимизация батареи Android отключена для TARVIS. Производитель телефона всё равно может применять отдельные правила фоновой работы.",
                 severity = DeviceCheckSeverity.Ok,
                 action = DeviceCheckAction.BatterySettings
             )
@@ -1369,7 +1387,7 @@ object DeviceCompatibility {
         val history = recentProcessExitHistory(context) ?: return DeviceCheckItem(
             title = "Последнее завершение приложения",
             status = "не удалось проверить",
-            details = "Android не вернул историю завершений основного процесса WDTT Plus.",
+            details = "Android не вернул историю завершений основного процесса TARVIS.",
             severity = DeviceCheckSeverity.Info,
         )
         val powerManager = runCatching { context.getSystemService(PowerManager::class.java) }.getOrNull()
@@ -1394,7 +1412,7 @@ object DeviceCompatibility {
             DeviceCheckItem(
                 title = "Установка обновлений",
                 status = "разрешена",
-                details = "WDTT Plus сможет скачать APK и передать его системному установщику Android.",
+                details = "TARVIS сможет скачать APK и передать его системному установщику Android.",
                 severity = DeviceCheckSeverity.Ok,
                 action = DeviceCheckAction.UnknownAppInstallSettings
             )
@@ -1403,7 +1421,7 @@ object DeviceCompatibility {
                 title = "Установка обновлений",
                 status = "потребуется разрешение",
                 details = "Это не мешает VPN. Разрешение понадобится только для установки APK, скачанного внутри приложения.",
-                recommendation = "Когда будете обновляться из приложения, Android попросит разрешить установку из WDTT Plus.",
+                recommendation = "Когда будете обновляться из приложения, Android попросит разрешить установку из TARVIS.",
                 severity = DeviceCheckSeverity.Info,
                 action = DeviceCheckAction.UnknownAppInstallSettings
             )

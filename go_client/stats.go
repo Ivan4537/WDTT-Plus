@@ -12,6 +12,8 @@ type Stats struct {
 	ActiveConnections atomic.Int32
 	TotalBytesUp      atomic.Int64
 	TotalBytesDown    atomic.Int64
+	TrafficUp         atomic.Int64
+	TrafficDown       atomic.Int64
 }
 
 func NewStats() *Stats {

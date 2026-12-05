@@ -160,7 +160,7 @@ object RemoteActionCatalogGateway {
             val body = stream?.use { it.readUtf8TextLimited(MAX_RESPONSE_CHARS) }.orEmpty()
             if (status !in 200..299) {
                 val detail = runCatching {
-                    JSONObject(body).optString("detail").trim().take(240)
+                    JSONObject(body).optString("detail").trim().take(240).let(AppBranding::display)
                 }.getOrDefault("")
                 throw RemoteActionExecutionException(
                     detail.ifBlank { form.failureMessage }
@@ -226,24 +226,24 @@ object RemoteActionCatalogGateway {
     }
 
     private fun parseAction(item: JSONObject): RemoteUiAction? {
-        val title = item.optString("title").trim().take(120)
-        val message = item.optString("message").trim().take(400)
-        val label = item.optString("label").trim().take(80)
-        val confirmationTitle = item.optString("confirmation_title").trim().take(120)
-        val confirmationMessage = item.optString("confirmation_message").trim().take(1600)
-        val confirmationLabel = item.optString("confirmation_label").trim().take(80)
-        val progressLabel = item.optString("progress_label").trim().take(80)
-        val preparingMessage = item.optString("preparing_message").trim().take(240)
-        val stoppingMessage = item.optString("stopping_message").trim().take(240)
-        val openingMessage = item.optString("opening_message").trim().take(240)
-        val successMessage = item.optString("success_message").trim().take(400)
-        val cancelledMessage = item.optString("cancelled_message").trim().take(240)
-        val failureMessage = item.optString("failure_message").trim().take(240)
-        val compactMessage = item.optString("compact_message").trim().take(400)
-        val compactLabel = item.optString("compact_label").trim().take(80)
-        val compactLinkText = item.optString("compact_link_text").trim().take(120)
+        val title = item.optString("title").trim().take(120).let(AppBranding::display)
+        val message = item.optString("message").trim().take(400).let(AppBranding::display)
+        val label = item.optString("label").trim().take(80).let(AppBranding::display)
+        val confirmationTitle = item.optString("confirmation_title").trim().take(120).let(AppBranding::display)
+        val confirmationMessage = item.optString("confirmation_message").trim().take(1600).let(AppBranding::display)
+        val confirmationLabel = item.optString("confirmation_label").trim().take(80).let(AppBranding::display)
+        val progressLabel = item.optString("progress_label").trim().take(80).let(AppBranding::display)
+        val preparingMessage = item.optString("preparing_message").trim().take(240).let(AppBranding::display)
+        val stoppingMessage = item.optString("stopping_message").trim().take(240).let(AppBranding::display)
+        val openingMessage = item.optString("opening_message").trim().take(240).let(AppBranding::display)
+        val successMessage = item.optString("success_message").trim().take(400).let(AppBranding::display)
+        val cancelledMessage = item.optString("cancelled_message").trim().take(240).let(AppBranding::display)
+        val failureMessage = item.optString("failure_message").trim().take(240).let(AppBranding::display)
+        val compactMessage = item.optString("compact_message").trim().take(400).let(AppBranding::display)
+        val compactLabel = item.optString("compact_label").trim().take(80).let(AppBranding::display)
+        val compactLinkText = item.optString("compact_link_text").trim().take(120).let(AppBranding::display)
         val compactButtonVisible = item.optBoolean("compact_button_visible", true)
-        val cancelLabel = item.optString("cancel_label").trim().take(80)
+        val cancelLabel = item.optString("cancel_label").trim().take(80).let(AppBranding::display)
         val primary = item.optString("url").trim()
         val fallback = item.optString("fallback").trim()
         val handler = item.optString("handler").trim()
@@ -287,20 +287,20 @@ object RemoteActionCatalogGateway {
     private fun parseForm(item: JSONObject): RemoteActionForm? {
         val token = item.optString("token").trim()
         val submitUrl = item.optString("submit_url").trim()
-        val title = item.optString("title").trim().take(120)
-        val message = item.optString("message").trim().take(600)
-        val inputLabel = item.optString("input_label").trim().take(80)
-        val inputSuffix = item.optString("input_suffix").trim().take(16)
+        val title = item.optString("title").trim().take(120).let(AppBranding::display)
+        val message = item.optString("message").trim().take(600).let(AppBranding::display)
+        val inputLabel = item.optString("input_label").trim().take(80).let(AppBranding::display)
+        val inputSuffix = item.optString("input_suffix").trim().take(16).let(AppBranding::display)
         val initialValue = item.optString("initial_value").trim().take(32)
         val minimum = item.optLong("minimum", Long.MIN_VALUE)
         val maximum = item.optLong("maximum", Long.MIN_VALUE)
         val maxCharacters = item.optInt("max_characters", 0)
-        val supportingText = item.optString("supporting_text").trim().take(160)
-        val invalidText = item.optString("invalid_text").trim().take(160)
-        val submitLabel = item.optString("submit_label").trim().take(120)
-        val busyLabel = item.optString("busy_label").trim().take(80)
-        val failureMessage = item.optString("failure_message").trim().take(240)
-        val fallbackLabel = item.optString("fallback_label").trim().take(80)
+        val supportingText = item.optString("supporting_text").trim().take(160).let(AppBranding::display)
+        val invalidText = item.optString("invalid_text").trim().take(160).let(AppBranding::display)
+        val submitLabel = item.optString("submit_label").trim().take(120).let(AppBranding::display)
+        val busyLabel = item.optString("busy_label").trim().take(80).let(AppBranding::display)
+        val failureMessage = item.optString("failure_message").trim().take(240).let(AppBranding::display)
+        val fallbackLabel = item.optString("fallback_label").trim().take(80).let(AppBranding::display)
         val choicesSource = item.optJSONArray("choices") ?: return null
         if (
             !validOpaqueToken(token) ||
@@ -327,7 +327,7 @@ object RemoteActionCatalogGateway {
         if (initialNumber !in minimum..maximum) return null
         val choices = (0 until choicesSource.length()).mapNotNull { index ->
             val choice = choicesSource.optJSONObject(index) ?: return@mapNotNull null
-            val choiceLabel = choice.optString("label").trim().take(40)
+            val choiceLabel = choice.optString("label").trim().take(40).let(AppBranding::display)
             val choiceValue = choice.optString("value").trim()
             if (choiceLabel.isBlank() || choiceValue.length !in 1..256) {
                 null

@@ -63,8 +63,20 @@ secrets*.json
 .codex-local
 .codex-local/
 AGENTS.md
-docs/*.md
-docs/**/*.md
+/docs/*
+!/docs/icon-sources/
+/docs/icon-sources/*
+!/docs/icon-sources/wdtt_plus_icon.png
+!/docs/icon-sources/wdtt_plus_monochrome.png
+!/docs/icon-sources/wdtt_plus_monochrome.svg
+!/docs/icon-sources/wdtt_tv_banner.png
+/windows-release-audit
+/.agents/
+/.codex/
+/.pytest_cache/
+/.ruff_cache/
+__pycache__/
+*.py[cod]
 
 # ===== IDE =====
 .idea/

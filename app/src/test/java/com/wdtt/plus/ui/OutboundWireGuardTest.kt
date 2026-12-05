@@ -765,7 +765,7 @@ class OutboundWireGuardTest {
         val script = outboundStatusScript()
 
         assertTrue("Автозапуск внешнего TCP-прокси" in script)
-        assertTrue("Правило маршрутизации подсети WDTT" in script)
+        assertTrue("Правило маршрутизации подсети TARVIS" in script)
         assertTrue("NAT WireGuard-выхода" in script)
         assertShellSyntax(script)
     }

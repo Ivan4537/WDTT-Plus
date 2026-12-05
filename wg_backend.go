@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,6 +20,7 @@ type wgDevice interface {
 
 type kernelWGDevice struct {
 	iface string
+	index int
 	mu    sync.Mutex
 }
 
@@ -26,7 +28,9 @@ func (d *kernelWGDevice) Close() {
 	if d == nil || d.iface == "" {
 		return
 	}
-	_, _ = runCmd("ip", "link", "del", d.iface)
+	if current, err := net.InterfaceByName(d.iface); err == nil && current.Index == d.index {
+		_, _ = runCmd("ip", "link", "del", d.iface)
+	}
 }
 
 func (d *kernelWGDevice) IpcSet(configuration string) error {
@@ -80,11 +84,18 @@ func startKernelWG(keys *wgKeys, wgPort int, configDir string) (wgDevice, error)
 	if !commandExists("wg") || !commandExists("ip") {
 		return nil, errors.New("commands ip/wg are not installed")
 	}
-	_, _ = runCmd("ip", "link", "del", wgIfaceName)
+	if err := ensureServerInterfaceAvailable(); err != nil {
+		return nil, err
+	}
 	if output, err := runCmd("ip", "link", "add", wgIfaceName, "type", "wireguard"); err != nil {
 		return nil, fmt.Errorf("kernel WireGuard unavailable: %s", output)
 	}
 	dev := &kernelWGDevice{iface: wgIfaceName}
+	created, err := net.InterfaceByName(wgIfaceName)
+	if err != nil {
+		return nil, err
+	}
+	dev.index = created.Index
 	ok := false
 	defer func() {
 		if !ok {

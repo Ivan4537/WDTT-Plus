@@ -210,7 +210,7 @@ object WdttTransferCodec {
         require(value.length <= MAX_TRANSFER_DOCUMENT_CHARS) { "Файл передачи слишком большой." }
         val json = runCatching { JSONObject(value.trim()) }
             .getOrElse { throw IllegalArgumentException("Файл передачи повреждён или имеет неизвестный формат.") }
-        require(json.optString("format") == TRANSFER_FORMAT) { "Это не файл передачи WDTT Plus." }
+        require(json.optString("format") == TRANSFER_FORMAT) { "Это не файл передачи TARVIS." }
         require(json.optInt("version") == TRANSFER_VERSION) { "Версия файла пока не поддерживается." }
         require(json.optString("kind") == kind) {
             if (kind == ADMIN_KIND) "В файле нет настроек администратора."

@@ -103,8 +103,14 @@ internal fun shouldUseVkCallsPreflight(
     nowMs: Long = System.currentTimeMillis(),
 ): Boolean = enabledByUser && nowMs >= cooldownUntilMs
 
+private val vkCallsMarker = Regex("""\[(?:VK|ВК)Calls]""", RegexOption.IGNORE_CASE)
+private val vkCallsFloodLog = Regex(
+    """\[(?:VK|ВК)Calls]\s+(?:VK|ВК) временно ограничил анонимный вход""",
+    RegexOption.IGNORE_CASE,
+)
+
 internal fun vkCallsPreflightCooldownForLog(line: String): Long = when {
-    line.contains("[VKCalls] VK временно ограничил анонимный вход", true) -> 60_000L
+    vkCallsFloodLog.containsMatchIn(line) -> 60_000L
     // CAPTCHA and ordinary network failures are scoped to one join link in
     // the native client. Persisting either as an Android-wide cooldown made a
     // later native restart skip modern VKCalls for every independent hash and
@@ -112,6 +118,14 @@ internal fun vkCallsPreflightCooldownForLog(line: String): Long = when {
     // shared by the public IP and must survive a quick process restart.
     else -> 0L
 }
+
+internal fun isVkDnsUnavailableLog(line: String): Boolean =
+    line.contains("DNS до VK недоступен", ignoreCase = true) ||
+        line.contains("DNS до ВК недоступен", ignoreCase = true)
+
+internal fun isVkSmartCaptchaStartLog(line: String): Boolean =
+    line.contains("Решаю VK Smart Captcha", ignoreCase = true) ||
+        line.contains("Решаю ВК Smart Captcha", ignoreCase = true)
 
 internal data class VkCallsLogPresentation(
     val key: String,
@@ -221,14 +235,14 @@ internal data class DeploySafeRelayAvailability(
         get() = transportAvailable && targetMatch.isSameServer
 
     fun unavailableMessage(): String = when {
-        !transportAvailable -> "рабочий канал WDTT ещё не готов"
+        !transportAvailable -> "рабочий канал TARVIS ещё не готов"
         targetMatch == DeploySafeRelayTargetMatch.Different ->
-            "Адрес в «Деплое» ведёт к другому серверу, чем активный профиль WDTT. " +
+            "Адрес в «Деплое» ведёт к другому серверу, чем активный профиль TARVIS. " +
                 "Безопасный канал сейчас читает состояние только активного сервера. " +
                 "Если это один VPS, укажите в «Туннеле» и «Деплое» один и тот же IP-адрес или домен. " +
                 "Управление другим сервером через отдельный активный профиль пока не поддерживается."
         else ->
-            "Не удалось подтвердить, что адрес в «Деплое» и адрес активного профиля WDTT относятся к одному серверу. " +
+            "Не удалось подтвердить, что адрес в «Деплое» и адрес активного профиля TARVIS относятся к одному серверу. " +
                 "Укажите в «Туннеле» и «Деплое» один и тот же IP-адрес или домен."
     }
 }
@@ -249,55 +263,55 @@ internal fun transportControlRelayAvailable(
     (activeMode != TUNNEL_MODE_VPN || !vpnSlotYieldRequested)
 
 internal fun classifyVkCallsLog(line: String, isError: Boolean = false): VkCallsLogPresentation? {
-    if (!line.contains("[VKCalls]", true)) return null
-    val text = line.substringAfter("[VKCalls]", line).trim()
+    val marker = vkCallsMarker.find(line) ?: return null
+    val text = line.substring(marker.range.last + 1).trim()
     return when {
         text.contains("TURN credentials получены", true) ->
-            VkCallsLogPresentation("vkcalls_ok", "[VKCalls] Основной бескапчевый провайдер сработал ✓")
+            VkCallsLogPresentation("vkcalls_ok", "[ВКCalls] Основной бескапчевый провайдер сработал ✓")
         (text.contains("запросил", true) && text.contains("CAPTCHA", true)) ||
             text.contains("captcha required", true) ->
             VkCallsLogPresentation(
                 "vkcalls_captcha_fallback",
-                "[VKCalls] Основной провайдер запросил CAPTCHA — используем автоматический резерв",
+                "[ВКCalls] Основной провайдер запросил CAPTCHA — используем автоматический резерв",
             )
         text.contains("временно ограничил", true) || text.contains("flood", true) || text.contains("rate limit", true) ->
             VkCallsLogPresentation(
                 "vkcalls_limit_fallback",
-                "[VKCalls] VK временно ограничил анонимные запросы — используем резерв",
+                "[ВКCalls] ВК временно ограничил анонимные запросы — используем резерв",
             )
         text.contains("временно пропущен", true) ->
             VkCallsLogPresentation(
                 "vkcalls_paused_fallback",
-                "[VKCalls] Основной провайдер временно пропущен после недавнего сбоя — используем резерв",
+                "[ВКCalls] Основной провайдер временно пропущен после недавнего сбоя — используем резерв",
             )
         text.contains("preflight не сработал", true) && isVkCallsNetworkFailure(text) ->
             VkCallsLogPresentation(
                 "vkcalls_network_fallback",
-                "[VKCalls] Основной провайдер не ответил по сети — используем резерв",
+                "[ВКCalls] Основной провайдер не ответил по сети — используем резерв",
             )
         text.contains("preflight не сработал", true) && isVkCallsResponseDrift(text) ->
             VkCallsLogPresentation(
                 "vkcalls_response_fallback",
-                "[VKCalls] Ответ основного провайдера изменился — используем резерв",
+                "[ВКCalls] Ответ основного провайдера изменился — используем резерв",
             )
         text.contains("preflight не сработал", true) ||
             text.contains("продолжаем резервную legacy-цепочку", true) ->
             VkCallsLogPresentation(
                 "vkcalls_rejected_fallback",
-                "[VKCalls] Основной провайдер не принял анонимную сессию — используем резерв",
+                "[ВКCalls] Основной провайдер не принял анонимную сессию — используем резерв",
             )
         text.contains("пробуем совместимый резерв", true) ->
             VkCallsLogPresentation(
                 "vkcalls_api_fallback",
-                "[VKCalls] Основной API-домен не ответил — пробуем совместимый резерв",
+                "[ВКCalls] Основной API-домен не ответил — пробуем совместимый резерв",
             )
         text.contains(Regex("""preflight\s+\d+/\d+""")) ||
             text.equals("preflight", ignoreCase = true) ->
-            VkCallsLogPresentation("vkcalls_start", "[VKCalls] Пробуем основной бескапчевый провайдер...")
+            VkCallsLogPresentation("vkcalls_start", "[ВКCalls] Пробуем основной бескапчевый провайдер...")
         text.contains("первая анонимная сессия не принята", true) ->
             VkCallsLogPresentation(
                 "vkcalls_retry",
-                "[VKCalls] Повторяем проверку с новой анонимной сессией...",
+                "[ВКCalls] Повторяем проверку с новой анонимной сессией...",
             )
         isError ->
             VkCallsLogPresentation("vkcalls_status", "[VKCalls] $text", warning = true)
@@ -344,8 +358,10 @@ internal fun boundedVkCallsPreflightCooldownUntil(
 @Stable
 enum class ConnectionIssueKind {
     GENERAL,
+    CONNECTION_RECOVERY,
     ACCESS,
     PROXY_PORT_IN_USE,
+    VK_GUEST_AUTH_REQUIRED,
 }
 
 @Stable
@@ -376,7 +392,7 @@ internal fun proxyErrorPresentation(payload: String): ProxyErrorPresentation {
             issue = ConnectionIssue(
                 title = "Порт прокси уже занят",
                 action = endpointText +
-                    "Порт ${port ?: "прокси"} уже используется другим приложением или предыдущим процессом WDTT Plus. " +
+                    "Порт ${port ?: "прокси"} уже используется другим приложением или предыдущим процессом TARVIS. " +
                     "Выберите другой порт в настройках прокси.",
                 kind = ConnectionIssueKind.PROXY_PORT_IN_USE,
             ),
@@ -506,9 +522,10 @@ internal fun hasFreshTransportPath(
     sinceMs: Long,
     nowMs: Long,
     freshnessMs: Long = 90_000L,
+    lastServerResponseAtMs: Long = 0L,
 ): Boolean {
     if (!running || activeWorkers <= 0) return false
-    val lastResponseAtMs = maxOf(lastInboundTrafficAtMs, lastKeepaliveResponseAtMs)
+    val lastResponseAtMs = maxOf(lastInboundTrafficAtMs, lastKeepaliveResponseAtMs, lastServerResponseAtMs)
     return lastResponseAtMs >= sinceMs && nowMs - lastResponseAtMs < freshnessMs
 }
 
@@ -592,6 +609,15 @@ internal fun shouldReportProcessReaderFailure(
     observedProcessIsCurrent: Boolean,
 ): Boolean = readerJobActive && observedProcessIsCurrent
 
+internal fun shouldStopAfterUnexpectedNativeExit(
+    readerJobActive: Boolean,
+    observedProcessIsCurrent: Boolean,
+    expectedExit: Boolean,
+    hasConnectionParams: Boolean,
+    guestRejectionBeforeConnect: Boolean,
+): Boolean = readerJobActive && observedProcessIsCurrent && !expectedExit &&
+    hasConnectionParams && guestRejectionBeforeConnect
+
 internal fun localizedProcessReaderFailure(message: String): String = when {
     message.contains("stream closed", ignoreCase = true) -> "поток чтения неожиданно закрыт"
     message.contains("read interrupted by close", ignoreCase = true) ->
@@ -616,7 +642,57 @@ internal fun wakeRecoveryReferenceAt(
 internal fun shouldObserveTunnelHealth(
     deviceInteractive: Boolean,
     wakeRecoveryGraceActive: Boolean,
-): Boolean = deviceInteractive && !wakeRecoveryGraceActive
+    holdConnection: Boolean = false,
+): Boolean = (deviceInteractive || holdConnection) && !wakeRecoveryGraceActive
+
+internal fun deviceSleepTransportCommand(holdConnection: Boolean, startupRecovery: Boolean = false): String =
+    when {
+        holdConnection -> "DEVICE_SLEEP_HOLD"
+        startupRecovery -> "DEVICE_SLEEP_STARTUP"
+        else -> "DEVICE_SLEEP"
+    }
+
+internal fun screenOffStartupRecoveryActive(untilMs: Long, nowMs: Long): Boolean =
+    untilMs > 0L && nowMs < untilMs
+
+internal fun transportRestartCooldownMs(
+    minIntervalMs: Long,
+    completedAttempts: Int,
+    force: Boolean,
+): Long = when {
+    completedAttempts > 0 ->
+        (minIntervalMs.coerceAtLeast(0L) + completedAttempts.coerceAtMost(4) * 30_000L)
+            .coerceIn(60_000L, 5 * 60_000L)
+    force -> 15_000L
+    else -> minIntervalMs.coerceIn(0L, 5 * 60_000L)
+}
+
+internal class TransportRestartBudget<T> {
+    private var attempts = 0
+    private var lastRestartAtMs = 0L
+    private var replacedProcess: T? = null
+
+    @Synchronized fun reset() {
+        attempts = 0
+        lastRestartAtMs = 0L
+        replacedProcess = null
+    }
+
+    @Synchronized fun noteReady(process: T) {
+        // Buffered READY from the process being replaced is not recovery.
+        if (process !== replacedProcess) attempts = 0
+    }
+
+    @Synchronized fun canRestart(nowMs: Long, minIntervalMs: Long, force: Boolean): Boolean =
+        lastRestartAtMs == 0L ||
+            nowMs - lastRestartAtMs >= transportRestartCooldownMs(minIntervalMs, attempts, force)
+
+    @Synchronized fun noteRestart(nowMs: Long, process: T?) {
+        attempts = (attempts + 1).coerceAtMost(4)
+        lastRestartAtMs = nowMs
+        replacedProcess = process
+    }
+}
 
 internal fun shouldReloadWireGuardRouting(
     tunnelRunning: Boolean,
@@ -629,9 +705,11 @@ internal fun shouldReloadWireGuardRouting(
 
 enum class TunnelStopReason(val displayText: String) {
     User("отключено пользователем"),
+    Shortcut("отключено ярлыком"),
     ProxyCapturedByVpn("внешний VPN перехватил транспорт прокси"),
     VpnSlotTransferred("VPN-слот передан другому приложению"),
     VpnStoppedExternally("Android отключил VPN или передал слот другому приложению"),
+    VpnSlotUnavailable("Android не предоставил VPN-слот"),
     VpnInterfaceLost("системный VPN-интерфейс потерян"),
     NetworkRecoveryFailed("связь не восстановилась после ошибки сети"),
     WakeRecoveryFailed("VPN не восстановился после пробуждения"),
@@ -640,7 +718,9 @@ enum class TunnelStopReason(val displayText: String) {
     TrustedWifi("подключена доверенная сеть Wi-Fi"),
     RestoreFailed("не удалось восстановить соединение"),
     ServiceDestroyed("служба соединения остановлена системой"),
-    AccessExpired("срок доступа закончился")
+    AccessExpired("срок доступа закончился");
+
+    val isUserInitiated: Boolean get() = this == User || this == Shortcut
 }
 
 enum class TunnelTransition {
@@ -1029,14 +1109,26 @@ object TunnelManager {
     private val processLifecycleLock = Any()
     @Volatile private var connectionRecoveryNetwork: Pair<Long, String?> = 0L to null
     @Volatile private var recoveryNetworkKey: String? = null
-    @Volatile private var connectionRecoveryRestarts = 0
+    private val connectionRecoveryBudget = TransportRestartBudget<Process>()
     @Volatile private var connectionRecoveryPaused = false
     @Volatile private var connectionRecoveryOffline = false
+    @Volatile private var underlyingNetworkAvailabilityGeneration = 0L
     private var connectionRecoveryJob: Job? = null
     private var readerJob: Job? = null
     private var watchdogJob: Job? = null
     private var wireGuardReloadJob: Job? = null
     private var wgHelper: WireGuardHelper? = null
+    private data class PackageRefreshTarget(val profile: Int, val helper: WireGuardHelper)
+    private val packageRefreshQueue by lazy {
+        VpnPackageRefreshQueue<PackageRefreshTarget>(scope) { target, packages ->
+            fun isCurrent() = wgHelper === target.helper &&
+                activeMode.value == TUNNEL_MODE_VPN && !vpnSlotYieldRequested.value &&
+                shouldReloadWireGuardRouting(running.value, activeTunnelProfile.value, target.profile)
+            if (isCurrent()) {
+                target.helper.reloadTunnelAfterPackageChanges(target.profile, packages, ::isCurrent)
+            }
+        }
+    }
     private var warpApiSshRelay: WarpApiSshRelay? = null
     
     private val startStopMutex = kotlinx.coroutines.sync.Mutex()
@@ -1055,6 +1147,8 @@ object TunnelManager {
     private var lastDownstreamTrafficChangedAtMs = 0L
     private var lastUpstreamTrafficChangedAtMs = 0L
     private var lastKeepaliveResponseAtMs = 0L
+    private var lastServerResponseAtMs = 0L
+    private var lastConfigResponseAtMs = 0L
     private var lastStagnantTrafficIssueAtMs = 0L
     private var activeHashIndex = 0 // 0: primary, 1: secondary
     // Нативный процесс создаётся заново при выключении/включении туннеля. Эта
@@ -1062,7 +1156,7 @@ object TunnelManager {
     // защиту VKCalls от flood control.
     @Volatile
     private var vkCallsPreflightCooldownUntilMs = 0L
-    private var currentParams: TunnelParams? = null
+    @Volatile private var currentParams: TunnelParams? = null
     private var lastContext: Context? = null
     private var forceRegenerateUA = false // принудительная перегенерация UA при ошибках
     private var currentCaptchaMode = "wv" // режим обхода капчи: "wv" или "rjs"
@@ -1074,6 +1168,8 @@ object TunnelManager {
     private var lastRecoveryAtMs = 0L
     private var recoveryAttempts = 0
     private var softRestartCount = 0
+    @Volatile private var supportAttemptId = 0L
+    @Volatile private var supportExpectedNativeExit: Process? = null
     private var lastSoftRestartAtMs = 0L
     private var lastUnderlyingNetworkChangeAtMs = 0L
     private var networkTransitionGraceUntilMs = 0L
@@ -1109,12 +1205,18 @@ object TunnelManager {
     val wakeRecoveryReadyWorkers = MutableStateFlow(0)
     val wakeRecoveryTargetWorkers = MutableStateFlow(0)
     val wakeRecoveryHeldConnection = MutableStateFlow(false)
+    internal val channelRecoveryCause = MutableStateFlow(ChannelRecoveryCause.UNKNOWN)
+    private val channelRecoveryPresentation = ChannelRecoveryPresentation()
     val vpnInterfaceUp = MutableStateFlow(false)
     val activeMode = MutableStateFlow(TUNNEL_MODE_VPN)
     val proxyReadyAddress = MutableStateFlow<String?>(null)
     val proxyReadyAddresses = MutableStateFlow<List<String>>(emptyList())
     val connectionIssue = MutableStateFlow<ConnectionIssue?>(null)
+    val trafficStatus = MutableStateFlow<ClientTrafficStatus?>(null)
     val vpnSlotYieldRequested = MutableStateFlow(false)
+    @Volatile
+    internal var vpnSlotYieldStopReason = TunnelStopReason.VpnStoppedExternally
+        private set
     val lastStopReason = MutableStateFlow<TunnelStopReason?>(null)
     val connectionHoldDiagnostics = MutableStateFlow(ConnectionHoldDiagnostics())
     
@@ -1126,6 +1228,10 @@ object TunnelManager {
     private var completedWakeRecoveryGeneration = 0L
     @Volatile
     private var deviceSleeping = false
+    @Volatile
+    private var holdConnectionDuringSleep = false
+    @Volatile private var screenOffStartupRecoveryUntilMs = 0L
+    private var lastSleepTransportCommand: String? = null
 
     fun clearUnreadErrors() {
         unreadErrorCount.value = 0
@@ -1197,6 +1303,7 @@ object TunnelManager {
     }
 
     fun allowVpnSlotAcquisition() {
+        vpnSlotYieldStopReason = TunnelStopReason.VpnStoppedExternally
         vpnSlotYieldRequested.value = false
     }
 
@@ -1211,6 +1318,14 @@ object TunnelManager {
     fun clearConnectionIssue(kind: ConnectionIssueKind? = null) {
         if (kind == null || connectionIssue.value?.kind == kind) {
             connectionIssue.value = null
+        }
+    }
+
+    private fun noteSupportProblem(reason: SupportAttemptReason, attemptId: Long = supportAttemptId, context: Context? = lastContext) {
+        context ?: return
+        runCatching {
+            SupportConnectionHistory.problem(context, attemptId, reason, activeWorkers.value,
+                wakeRecoveryInProgress.value || recoveryAttempts > 0, connectionRecoveryOffline, connectionRecoveryPaused)
         }
     }
 
@@ -1239,14 +1354,14 @@ object TunnelManager {
 
     fun noteProxyCapturedByVpn() {
         setConnectionIssue(
-            title = "Внешний VPN перехватил WDTT Plus",
+            title = "Внешний VPN перехватил TARVIS",
             action = "Чтобы не возникала петля и лишний трафик, прокси остановлен. " +
-                "В настройках внешнего VPN исключите WDTT Plus (com.wdtt.plus) " +
-                "из VPN-маршрутизации, затем запустите WDTT Plus и внешний VPN снова.",
+                "В настройках внешнего VPN исключите TARVIS (com.wdtt.plus) " +
+                "из VPN-маршрутизации, затем запустите TARVIS и внешний VPN снова.",
         )
         updateWarningLog(
             "proxy_captured_by_vpn",
-            "[ПРОКСИ] Внешний VPN направил транспорт WDTT Plus обратно в локальный прокси. " +
+            "[ПРОКСИ] Внешний VPN направил транспорт TARVIS обратно в локальный прокси. " +
                 "Соединение остановлено до образования петли; исключите com.wdtt.plus " +
                 "из маршрутизации внешнего VPN.",
             2,
@@ -1307,10 +1422,14 @@ object TunnelManager {
         lastDownstreamTrafficChangedAtMs = 0L
         lastUpstreamTrafficChangedAtMs = 0L
         lastKeepaliveResponseAtMs = 0L
+        lastServerResponseAtMs = 0L
+        lastConfigResponseAtMs = 0L
         lastStagnantTrafficIssueAtMs = 0L
     }
 
     private fun resetWakeRecoveryState() {
+        channelRecoveryPresentation.reset()
+        channelRecoveryCause.value = ChannelRecoveryCause.UNKNOWN
         wakeRecoveryGeneration = 0L
         completedWakeRecoveryGeneration = 0L
         wakeRecoveryInProgress.value = false
@@ -1338,11 +1457,12 @@ object TunnelManager {
         hardFailure: Boolean = false,
         confirmedUserTrafficFailure: Boolean = false,
     ) {
+        if (confirmedUserTrafficFailure && trafficStatus.value?.blocked == true) return
         val now = System.currentTimeMillis()
         if (!hardFailure && now < networkTransitionGraceUntilMs && recoverableNetworkErrorAtMs == 0L) {
             updateLog(
                 "network_transition_wait",
-                "[СЕТЬ] Во время смены сети был краткий сбой. Ждём стабилизации, без нового запроса к VK.",
+                "[СЕТЬ] Во время смены сети был краткий сбой. Ждём стабилизации, без нового запроса к ВК.",
                 50,
                 false
             )
@@ -1360,6 +1480,7 @@ object TunnelManager {
             }
             if (confirmedUserTrafficFailure) {
                 if (confirmedUserTrafficFailureAtMs == 0L) {
+                    noteSupportProblem(SupportAttemptReason.TRAFFIC_FAILURE)
                     confirmedUserTrafficFailureAtMs = now
                 }
                 networkTransitionGraceUntilMs = 0L
@@ -1406,7 +1527,7 @@ object TunnelManager {
         if (isCaptchaInProgress()) {
             setConnectionIssue(
                 "Ожидается решение капчи",
-                "WDTT Plus не будет перезапускать транспорт, пока открыта VK Captcha, чтобы не плодить новые проверки VK."
+                "TARVIS не будет перезапускать транспорт, пока открыта ВК Captcha, чтобы не плодить новые проверки ВК."
             )
             return null
         }
@@ -1420,7 +1541,7 @@ object TunnelManager {
         if (recoverableNetworkErrorAtMs == 0L && stalePositiveWorkers) {
             noteRecoverableNetworkIssue(
                 "Соединение не подаёт признаков жизни",
-                "Давно нет свежей статистики от рабочих потоков. WDTT Plus попробует восстановить транспорт автоматически."
+                "Давно нет свежей статистики от рабочих потоков. TARVIS попробует восстановить транспорт автоматически."
             )
         }
         if (recoverableNetworkErrorAtMs == 0L) return null
@@ -1441,7 +1562,7 @@ object TunnelManager {
             if (now - lastRecoveryAtMs < stopDelayMs) return null
             setConnectionIssue(
                 "Соединение остановлено после сбоя",
-                "WDTT Plus несколько раз не смог восстановить связь и остановил соединение безопасно."
+                "TARVIS несколько раз не смог восстановить связь и остановил соединение безопасно."
             )
             return NetworkRecoveryAction.StopVpn
         }
@@ -1466,13 +1587,13 @@ object TunnelManager {
             }
             setConnectionIssue(
                 "Восстанавливаю транспорт",
-                "Сеть или DNS до VK долго не отвечают. Выполняется $attemptsText."
+                "Сеть или DNS до ВК долго не отвечают. Выполняется $attemptsText."
             )
             NetworkRecoveryAction.SoftRestart
         } else {
             setConnectionIssue(
                 "Соединение остановлено после сбоя",
-                "Мягкие попытки не восстановили связь. WDTT Plus безопасно остановит соединение."
+                "Мягкие попытки не восстановили связь. TARVIS безопасно остановит соединение."
             )
             NetworkRecoveryAction.StopVpn
         }
@@ -1523,7 +1644,7 @@ object TunnelManager {
             )
             NetworkRecoveryAction.StopVpn -> setConnectionIssue(
                 "Соединение остановлено после сбоя",
-                "Повторные попытки не восстановили связь. WDTT Plus безопасно остановит соединение."
+                "Повторные попытки не восстановили связь. TARVIS безопасно остановит соединение."
             )
         }
         return action
@@ -1561,6 +1682,7 @@ object TunnelManager {
         if (observersInitialized) return
         observersInitialized = true
         val appContext = context.applicationContext
+        scope.launch { SupportConnectionHistory.initialize(appContext) }
         scope.launch {
             running.collect { running ->
                 try {
@@ -1690,7 +1812,7 @@ object TunnelManager {
 
     private fun updateLog(key: String, message: String, priority: Int, isError: Boolean = false) {
         if (!isLoggingEnabled) return
-        val displayedMessage = addPhoneTimeToSleepLog(message)
+        val displayedMessage = AppBranding.display(addPhoneTimeToSleepLog(message))
         val severity = if (isError) LogSeverity.Error else LogSeverity.Info
         if (severity == LogSeverity.Error) {
             val list = logs.value
@@ -1722,7 +1844,7 @@ object TunnelManager {
 
     private fun updateWarningLog(key: String, message: String, priority: Int) {
         if (!isLoggingEnabled) return
-        val displayedMessage = addPhoneTimeToSleepLog(message)
+        val displayedMessage = AppBranding.display(addPhoneTimeToSleepLog(message))
         logs.update { currentList ->
             val current = currentList.toMutableList()
             val index = current.indexOfFirst { it.key == key }
@@ -1748,19 +1870,30 @@ object TunnelManager {
         isSwitching: Boolean = false,
         preserveLogs: Boolean = false,
         restoreSessionTraffic: Boolean = false,
+        continueStart: (() -> Boolean)? = null,
     ) {
+        if (continueStart?.invoke() == false) return
+        if (com.wdtt.plus.vk.VkAuthorizedLogout.blocks(params.profileIndex)) return
         val requestedMode = normalizeTunnelMode(params.mode)
         if (requestedMode == TUNNEL_MODE_VPN && shouldBlockVpnStart(vpnSlotYieldRequested.value)) return
         if (!isSwitching) noteStartRequested()
         scope.launch {
             startStopMutex.lock()
+            var startedSupportAttempt = 0L
             try {
+                if (continueStart?.invoke() == false) return@launch
+                if (com.wdtt.plus.vk.VkAuthorizedLogout.blocks(params.profileIndex)) return@launch
                 if (running.value && !isSwitching) {
                     clearTransition()
                     return@launch
                 }
         
                 val appContext = context.applicationContext // Защита от Memory Leak
+                val authorizedProfile = SettingsStore(appContext).localContinuationProfile(params.profileIndex)
+                val authorizedVk = com.wdtt.plus.vk.VkAuthorizedGateway.enabled(appContext, authorizedProfile)
+                SupportConnectionHistory.initialize(appContext)
+                startedSupportAttempt = SupportConnectionHistory.begin(params.profileIndex, params.rtNetwork, params.rtMasque, authorizedVk)
+                supportAttemptId = startedSupportAttempt
                 val trafficStore = sessionTrafficStore ?: TunnelSessionTrafficStore(appContext).also {
                     sessionTrafficStore = it
                 }
@@ -1812,17 +1945,22 @@ object TunnelManager {
                 
                 wgHelper = if (requestedMode == TUNNEL_MODE_VPN) WireGuardHelper(appContext) else null
 
-                val targetHash = if (activeHashIndex == 0) params.vkHashes else params.secondaryVkHash
+                currentNativeAuthorized = authorizedVk
+                updateLog("vk_mode_info", "[ВК] Режим звонков: ${vkCallModeTitle(authorizedVk)}; профиль=${params.profileIndex + 1}; быстрые звонки=${params.vkCallsPreflight && !authorizedVk}", 1)
+                val savedAuthorized = if (authorizedVk) com.wdtt.plus.vk.VkAuthorizedGateway.state(appContext, authorizedProfile) else null
+                val targetHash = (if (savedAuthorized?.optBoolean("applied_now") == true) "" else if (activeHashIndex == 0) params.vkHashes else params.secondaryVkHash).ifBlank {
+                    if (authorizedVk) com.wdtt.plus.vk.VkAuthorizedProtocol.links(savedAuthorized?.optJSONArray("profile_links")).joinToString(",") else ""
+                }
 
                 val customCredentials = CustomVkClientCredentials(
                     enabled = params.customVkCredentialsEnabled,
                     clientId = params.customVkClientId,
                     clientSecret = params.customVkClientSecret
                 )
-                customVkCredentialsError(customCredentials)?.let { error ->
-                    updateLog("custom_vk_credentials_error", "Ошибка: пользовательские реквизиты VK не заполнены", 99, true)
+                (if (authorizedVk) null else customVkCredentialsError(customCredentials))?.let { error ->
+                    updateLog("custom_vk_credentials_error", "Ошибка: пользовательские реквизиты ВК не заполнены", 99, true)
                     setConnectionIssue(
-                        "Не заполнены реквизиты VK",
+                        "Не заполнены реквизиты ВК",
                         "$error Откройте «Настройки → Клиент ID» или выключите пользовательский режим."
                     )
                     running.value = false
@@ -1838,9 +1976,9 @@ object TunnelManager {
                     .take(4)
 
                 if (hashList.isEmpty()) {
-                    val title = "VK-хеш не указан"
+                    val title = "ВК-хеш не указан"
                     updateLog("hash_error", "Ошибка: Хеш не указан", 99, true)
-                    setConnectionIssue(title, "Откройте настройку VK-хешей и добавьте ссылку VK-звонка или хеш после /join/.")
+                    setConnectionIssue(title, "Откройте настройку ВК-хешей и добавьте ссылку ВК-звонка или хеш после /join/.")
                     running.value = false
                     currentParams = null
                     return@launch
@@ -1997,16 +2135,16 @@ object TunnelManager {
                     restoreVkCallsPreflightCooldown(appContext),
                 )
                 val useVkCallsPreflight = shouldUseVkCallsPreflight(
-                    enabledByUser = params.vkCallsPreflight,
+                    enabledByUser = params.vkCallsPreflight && !authorizedVk,
                     cooldownUntilMs = vkCallsPreflightCooldownUntilMs,
                 )
                 cmd.add("-vkcalls-preflight=$useVkCallsPreflight")
-                if (params.vkCallsPreflight && !useVkCallsPreflight) {
+                if (!authorizedVk && params.vkCallsPreflight && !useVkCallsPreflight) {
                     val remainingSeconds = ((vkCallsPreflightCooldownUntilMs -
                         System.currentTimeMillis()).coerceAtLeast(0L) + 999L) / 1_000L
                     updateLog(
                         "vkcalls_restart_cooldown",
-                        "[VKCalls] До следующей проверки ждём ещё ${remainingSeconds} с; используем legacy-резерв",
+                        "[ВКCalls] До следующей проверки ждём ещё ${remainingSeconds} с; используем legacy-резерв",
                         20,
                         false,
                     )
@@ -2023,10 +2161,9 @@ object TunnelManager {
                 connectionRecoveryPaused = false
                 connectionRecoveryOffline = false
                 if (!isSwitching) {
-                    connectionRecoveryRestarts = 0
+                    connectionRecoveryBudget.reset()
                     recoveryNetworkKey = connectionRecoveryNetwork.second
                 }
-                cmd.add("-connection-udp-backoff=${ConnectionNetwork.udpBackoffSeconds(appContext, connectionRecoveryNetwork.second)}")
                 run {
                     val turnSni = normalizeRtTurnSni(params.rtTurnSni)
                     if (turnSni != null) {
@@ -2103,6 +2240,8 @@ object TunnelManager {
                 cmd.add("-captcha-mode")
                 cmd.add(params.captchaMode)
 
+                if (authorizedVk) cmd.add("-vk-authorized=true")
+                currentNativeHashes = hashList
                 val pb = ProcessBuilder(cmd)
                 pb.directory(context.filesDir)
                 pb.redirectErrorStream(true)
@@ -2138,12 +2277,14 @@ object TunnelManager {
                 if (deviceSleeping) {
                     // Service могла быть создана уже с выключенным экраном.
                     // Передаём сохранённое состояние после запуска процесса.
-                    sendTransportLifecycleCommand("DEVICE_SLEEP")
+                    updateDeviceSleepTransportPolicy(force = true)
                 }
                 startConnectionMonitor(appContext, params)
                 startWatchdog(appContext, params)
 
             } catch (e: Exception) {
+                noteSupportProblem(SupportAttemptReason.START_ERROR, startedSupportAttempt, context.applicationContext)
+                SupportConnectionHistory.end(startedSupportAttempt, SupportAttemptReason.START_ERROR, failed = true)
                 closeWarpApiSshRelay()
                 val message = e.readableMessage()
                 updateLog("critical_start_error", "Критическая ошибка запуска: $message", 99, true)
@@ -2166,17 +2307,41 @@ object TunnelManager {
                 }
                 clearTransition()
             } finally {
+                if (!running.value) {
+                    noteSupportProblem(SupportAttemptReason.SETTINGS, startedSupportAttempt, context.applicationContext)
+                    SupportConnectionHistory.end(startedSupportAttempt, SupportAttemptReason.SETTINGS, failed = true)
+                }
                 if (!isSwitching) clearTransition()
                 startStopMutex.unlock()
             }
         }
     }
 
+    private var currentNativeHashes: List<String> = emptyList()
+    @Volatile private var currentNativeAuthorized = false
+
+    fun usesAuthorizedVkProfile(profile: Int): Boolean =
+        currentParams?.profileIndex == profile && currentNativeAuthorized
+
+    internal fun nativeProfileForLogout(): Int? = currentParams?.profileIndex
+
+    fun noteAuthorizedVkEvent(code: String, affectsConnection: Boolean = true) {
+        val message = if (code == "LINKS_SAVED") "Ссылки звонков сохранены в выбранном профиле." else com.wdtt.plus.vk.VkAuthorizedProtocol.message(code)
+        updateLog("vk_authorized_$code", "[ВК Авторизация] $message", 20, code !in setOf("LINKS_SAVED", "MODE_ON", "MODE_OFF"))
+        if (affectsConnection && code !in setOf("LINKS_SAVED", "MODE_ON", "MODE_OFF")) setConnectionIssue("ВК: требуется действие", message)
+    }
+
     private fun startLogReader() {
         readerJob = scope.launch {
             val observedProcess = process ?: return@launch
+            val observedSupportAttempt = supportAttemptId
+            val observedHashes = currentNativeHashes
+            val observedProfile = currentParams?.profileIndex
+            val observedAuthorized = currentNativeAuthorized
             val reader = observedProcess.inputStream.bufferedReader()
             var collectingConfig = false
+            var guestAccessRejected = false
+            var sawActiveChannel = false
             val configBuilder = StringBuilder()
 
             try {
@@ -2186,29 +2351,58 @@ object TunnelManager {
                     // Output buffered by a process that has just been replaced must
                     // not poison the recovery state of the new transport generation.
                     if (!isActive || process !== observedProcess) return@forEachLine
+                    if (line.startsWith("VK_AUTH_REQUEST|")) {
+                        val authContext = lastContext
+                        if (authContext != null && observedProfile != null) scope.launch {
+                            val reply = com.wdtt.plus.vk.VkAuthorizedGateway.handleNativeRequest(authContext, observedProfile, observedHashes, line) {
+                                process === observedProcess && running.value
+                            }
+                            if (reply != null && process === observedProcess) synchronized(processInputLock) {
+                                if (process === observedProcess) runCatching {
+                                    observedProcess.outputStream.write((reply + "\n").toByteArray(Charsets.UTF_8))
+                                    observedProcess.outputStream.flush()
+                                }
+                            }
+                        }
+                        return@forEachLine
+                    }
+
                     if (line.contains("[CONNECTION]")) {
                         val event = line.substringAfter("[CONNECTION] ")
-                        if (event.startsWith("READY ")) {
+                        val entry = connectionEventLog(event, connectionRecoveryNetwork.first)
+                            ?: return@forEachLine
+                        SupportConnectionHistory.nativeEvent(observedSupportAttempt, event, connectionRecoveryNetwork.first)
+                        if (entry.key.startsWith("ready_")) {
                             val parts = event.split(' ')
                             val network = connectionRecoveryNetwork
                             if (parts.size == 3 && parts[1].toLongOrNull() == network.first) {
                                 lastContext?.let { ConnectionNetwork.noteReady(it, network.second, parts[2]) }
                                 connectionPath.value = connectionPathTitle(parts[2]).orEmpty()
                                 connectionRecoveryPaused = false
+                                connectionRecoveryBudget.noteReady(observedProcess)
                             }
-                        } else if (event.startsWith("UDP_BACKOFF ")) {
+                        } else if (entry.key == "udp_backoff") {
                             val epoch = event.substringAfter("UDP_BACKOFF ").toLongOrNull()
                             val network = connectionRecoveryNetwork
                             if (epoch == network.first) lastContext?.let { ConnectionNetwork.noteUdpFailure(it, network.second) }
-                        } else if (event.startsWith("PAUSED ")) {
-                            connectionRecoveryPaused = true
-                            setConnectionIssue("Попытки приостановлены", "Не удалось найти рабочий путь. Смените сеть или подключитесь заново. Ручной выбор — в разделе «Подключение».")
+                        } else if (entry.key == "paused") {
+                            val parts = event.split(' ')
+                            if (parts.size == 3 && parts[1].toLongOrNull() == connectionRecoveryNetwork.first) {
+                                connectionRecoveryPaused = true
+                                setConnectionIssue("Ожидание повторной попытки", "Рабочий путь пока не найден. Подключение продолжится автоматически после короткой паузы.",
+                                    isError = false, kind = ConnectionIssueKind.CONNECTION_RECOVERY)
+                            }
+                        } else if (entry.key == "retrying") {
+                            if (event.substringAfter("RETRYING ").toLongOrNull() == connectionRecoveryNetwork.first) {
+                                connectionRecoveryPaused = false
+                            }
                         }
-                        connectionEventLog(event, connectionRecoveryNetwork.first)?.let { entry ->
+                        connectionIssue.update { issue -> connectionIssueAfterPolicyEvent(issue, entry) }
+                        entry.let { entry ->
                             if (entry.warning) {
                                 updateWarningLog("connection_policy_${entry.key}", "[Подключение] ${entry.message}", 10)
                             } else {
-                                if (entry.key.startsWith("ready_")) {
+                                if (entry.key.startsWith("ready_") || entry.key == "retrying") {
                                     logs.update { entries -> entries.filterNot { it.key == "connection_policy_paused" } }
                                 }
                                 updateLog("connection_policy_${entry.key}", "[Подключение] ${entry.message}", 10)
@@ -2228,6 +2422,31 @@ object TunnelManager {
                     val msgPrefixReplaced = line.replace(Regex("^\\d{4}/\\d{2}/\\d{2}\\s\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?\\s"), "")
                     val lineTrim = msgPrefixReplaced.trim()
 
+                    if (anonymousVkJoinRequiresAccount(lineTrim, observedAuthorized)) {
+                        guestAccessRejected = true
+                        if (activeWorkers.value == 0) connectionIssue.value = anonymousVkAuthIssue()
+                    }
+
+                    ClientTrafficStatus.parse(lineTrim)?.let { status ->
+                        val previous = trafficStatus.value
+                        trafficStatus.value = status
+                        if (previous != status) {
+                            if (status.blocked || previous?.blocked == true) {
+                                resetNetworkRecoveryState()
+                                if (isTrafficStallIssue(connectionIssue.value)) {
+                                    clearConnectionIssue(ConnectionIssueKind.GENERAL)
+                                }
+                            }
+                            clientTrafficStatusLog(previous, status)?.let { message ->
+                                val key = "client_traffic_${status.wireValue}"
+                                if (status.blocked) updateWarningLog(key, message, -1)
+                                else updateLog(key, message, 20)
+                            }
+                            lastContext?.let(VpnWidgetProvider::updateAllWidgets)
+                        }
+                        return@forEachLine
+                    }
+
                     if (
                         handleUpdateMetadataResult(lineTrim) ||
                         handleOpaqueHttpsResult(lineTrim) ||
@@ -2244,7 +2463,7 @@ object TunnelManager {
                         }
                         noteRecoverableNetworkIssue(
                             "Не определяется адрес сервера",
-                            "DNS временно не отвечает. WDTT Plus ждёт восстановления сети и не завершает транспорт.",
+                            "DNS временно не отвечает. TARVIS ждёт восстановления сети и не завершает транспорт.",
                         )
                         setConnectionIssue(
                             "Ожидание адреса сервера",
@@ -2276,7 +2495,9 @@ object TunnelManager {
                     }
 
                     parseWakeWorkerStatus(lineTrim)?.let { status ->
-                        if (!deviceSleeping && status.generation >= wakeRecoveryGeneration) {
+                        val presentRecovery = channelRecoveryPresentation.observe(status.generation)
+                        if (channelRecoveryPresentation.acceptsCounters(status.generation) &&
+                            !deviceSleeping && status.generation >= wakeRecoveryGeneration) {
                             val progressChanged = status.generation != wakeRecoveryGeneration ||
                                 status.ready != wakeRecoveryReadyWorkers.value ||
                                 status.total != wakeRecoveryTargetWorkers.value
@@ -2284,30 +2505,19 @@ object TunnelManager {
                             wakeRecoveryReadyWorkers.value = status.ready
                             val target = maxOf(wakeRecoveryTargetWorkers.value, status.total)
                             wakeRecoveryTargetWorkers.value = target
-                            wakeRecoveryInProgress.value = target == 0 || status.ready < target
-                            if (progressChanged && target > 0 && status.ready < target) {
+                            channelRecoveryCause.value = channelRecoveryPresentation.cause
+                            wakeRecoveryInProgress.value = presentRecovery && (target == 0 || status.ready < target)
+                            if (presentRecovery && progressChanged && target > 0 && status.ready < target) {
                                 val heldConnection = wakeRecoveryHeldConnection.value
                                 updateLog(
                                     "wake_worker_progress",
-                                    if (status.ready > 0) {
-                                        if (heldConnection) {
-                                            "[СОН] Проверка удержанного соединения: подтверждено ${status.ready}/$target каналов; остальные проверяются отдельно."
-                                        } else {
-                                            "[СОН] Восстановление после сна: доступно ${status.ready}/$target каналов."
-                                        }
-                                    } else {
-                                        if (heldConnection) {
-                                            "[СОН] Проверяем $target каналов удержанного соединения; ответы ещё ожидаются."
-                                        } else {
-                                            "[СОН] Проверяем $target каналов после сна; ответы ещё ожидаются."
-                                        }
-                                    },
+                                    channelRecoveryProgressLog(channelRecoveryCause.value, status.ready, target, heldConnection),
                                     20,
                                     false,
                                 )
                             }
                             if (
-                                shouldLogWakeWorkerCompletion(
+                                presentRecovery && shouldLogWakeWorkerCompletion(
                                     progressChanged = progressChanged,
                                     readyWorkers = status.ready,
                                     targetWorkers = target,
@@ -2316,13 +2526,12 @@ object TunnelManager {
                                 )
                             ) {
                                 completedWakeRecoveryGeneration = status.generation
+                                channelRecoveryPresentation.finish()
+                                SupportConnectionHistory.event(SupportHistoryEvent.RECOVERY_CONFIRMED, observedSupportAttempt)
                                 updateLog(
                                     "wake_worker_progress",
-                                    if (wakeRecoveryHeldConnection.value) {
-                                        "[СОН] Удержание соединения подтверждено: доступны все ${status.ready}/$target каналов."
-                                    } else {
-                                        "[СОН] Восстановление после сна завершено: доступно ${status.ready}/$target каналов."
-                                    },
+                                    channelRecoveryProgressLog(channelRecoveryCause.value, status.ready, target,
+                                        wakeRecoveryHeldConnection.value, complete = true),
                                     20,
                                     false,
                                 )
@@ -2522,6 +2731,7 @@ object TunnelManager {
                         }
 
                         val accessExpired = isExpiredAccessAuthFailure(lineTrim)
+                        trafficStatus.value = null
                         val reason = when {
                             lineTrim.contains("неверный пароль") -> "Неверный пароль подключения"
                             accessExpired -> "Срок действия пароля истёк"
@@ -2539,7 +2749,7 @@ object TunnelManager {
                                         "Запросите отвязку или новый профиль у поставщика."
                                     )
                             else ->
-                                "Проверьте пароль, VK-хеш и состояние сервера, затем попробуйте подключиться снова."
+                                "Проверьте пароль, ВК-хеш и состояние сервера, затем попробуйте подключиться снова."
                         }
                         setConnectionIssue(
                             reason,
@@ -2590,7 +2800,7 @@ object TunnelManager {
                         } else {
                             noteRecoverableNetworkIssue(
                                 "Канал транспорта закрылся с ошибкой",
-                                "WDTT Plus переподключит транспорт, если связь не восстановится сама."
+                                "TARVIS переподключит транспорт, если связь не восстановится сама."
                             )
                             updateWarningLog(
                                 "transport_reader_error",
@@ -2661,7 +2871,7 @@ object TunnelManager {
                             lineTrim.contains("Flood control", true) -> {
                                 floodCount++
                                 if (floodCount >= 5) {
-                                    setConnectionIssue("VK временно ограничил запросы", "Подождите 10-20 минут, затем попробуйте снова. Если повторяется часто, смените VK-хеш или уменьшите мощность.")
+                                    setConnectionIssue("ВК временно ограничил запросы", "Подождите 10-20 минут, затем попробуйте снова. Если повторяется часто, смените ВК-хеш или уменьшите мощность.")
                                     handleCriticalError("Flood Control (ВК ограничил ваш IP). Попробуйте позже.")
                                     return@forEachLine
                                 }
@@ -2669,7 +2879,7 @@ object TunnelManager {
                             lineTrim.contains("ip mismatch", true) -> {
                                 mismatchCount++
                                 if (mismatchCount >= 5) {
-                                    setConnectionIssue("VK потерял текущий IP", "Переподключите соединение. Если сеть часто меняется между Wi-Fi/LTE, попробуйте закрепиться на одной сети.")
+                                    setConnectionIssue("ВК потерял текущий IP", "Переподключите соединение. Если сеть часто меняется между Wi-Fi/LTE, попробуйте закрепиться на одной сети.")
                                     handleCriticalError("IP Mismatch (IP утерян). Попробуйте переподключиться.")
                                     return@forEachLine
                                 }
@@ -2682,7 +2892,7 @@ object TunnelManager {
                                     refusedCount = 0
                                     noteRecoverableNetworkIssue(
                                         "Сеть временно недоступна",
-                                        "Транспорт получил много сетевых таймаутов. WDTT Plus попробует восстановить соединение автоматически; если сеть не вернётся, соединение будет безопасно остановлено позже.",
+                                        "Транспорт получил много сетевых таймаутов. TARVIS попробует восстановить соединение автоматически; если сеть не вернётся, соединение будет безопасно остановлено позже.",
                                         hardFailure = isHardNetworkFailure(lineTrim),
                                         confirmedUserTrafficFailure = true,
                                     )
@@ -2715,6 +2925,11 @@ object TunnelManager {
                         if (match != null) {
                             val active = match.groupValues[1].toIntOrNull() ?: 0
                             activeWorkers.value = active
+                            if (active > 0) {
+                                sawActiveChannel = true
+                                clearConnectionIssue(ConnectionIssueKind.VK_GUEST_AUTH_REQUIRED)
+                            }
+                            SupportConnectionHistory.channels(observedSupportAttempt, active)
 
                             val downSignature = trafficSignature(statsDownTrafficRegex, msg)
                             val upSignature = trafficSignature(statsUpTrafficRegex, msg)
@@ -2770,7 +2985,7 @@ object TunnelManager {
                                     lastStagnantTrafficIssueAtMs = now
                                     setConnectionIssue(
                                         "Трафик туннеля остановился",
-                                        "Активные воркеры есть, но счётчики трафика долго не меняются. WDTT Plus попробует восстановить транспорт автоматически."
+                                        "Активные воркеры есть, но счётчики трафика долго не меняются. TARVIS попробует восстановить транспорт автоматически."
                                     )
                                 } else if (
                                     shouldResetNetworkRecoveryFromStats(
@@ -2813,7 +3028,7 @@ object TunnelManager {
                                 when (workerRetry.first) {
                                     "worker_turn_allocate_retry" -> noteRecoverableNetworkIssue(
                                         "TURN/UDP не отвечает",
-                                        "VK API выдал TURN-данные, но TURN Allocate не получил ответ. WDTT Plus попробует другие TURN-пути и повторы; если ошибка повторяется, оператор может ограничивать UDP/TURN."
+                                        "ВК API выдал TURN-данные, но TURN Allocate не получил ответ. TARVIS попробует другие TURN-пути и повторы; если ошибка повторяется, оператор может ограничивать UDP/TURN."
                                     )
                                     "worker_dtls_retry" -> noteRecoverableNetworkIssue(
                                         "VPS не отвечает на DTLS",
@@ -2837,7 +3052,7 @@ object TunnelManager {
                                     text.contains("системный DNS", true) -> {
                                     noteRecoverableNetworkIssue(
                                         "Прямой DNS клиента недоступен",
-                                        "Оператор не ответил на прямые DNS-запросы клиента. WDTT Plus использует системный DNS устройства для этого запуска."
+                                        "Оператор не ответил на прямые DNS-запросы клиента. TARVIS использует системный DNS устройства для этого запуска."
                                     )
                                     updateWarningLog(
                                         "dns_system_fallback",
@@ -2845,12 +3060,12 @@ object TunnelManager {
                                         20
                                     )
                                 }
-                                text.contains("DNS до VK недоступен", true) -> {
+                                isVkDnsUnavailableLog(text) -> {
                                     noteRecoverableNetworkIssue(
-                                        "DNS до VK недоступен",
+                                        "DNS до ВК недоступен",
                                         "Прямой DNS клиента и системный DNS устройства не ответили. Проверьте Private DNS, сеть оператора или попробуйте другую сеть."
                                     )
-                                    updateWarningLog("dns_vk_unavailable", "[DNS] DNS до VK недоступен", 99)
+                                    updateWarningLog("dns_vk_unavailable", "[DNS] DNS до ВК недоступен", 99)
                                 }
                                 else -> updateLog("dns_status", "[DNS] $text", 2, false)
                             }
@@ -2893,7 +3108,13 @@ object TunnelManager {
                                 lineTrim.contains("legacy-built-in", true) && lineTrim.contains("не сработал", true) ->
                                     updateLog("vk_provider_builtin_fallback", "[ВК] Этот встроенный ID клиента не сработал — пробуем следующий", 20, false)
                                 lineTrim.contains("modern-vkcalls", true) && lineTrim.contains("успешно", true) ->
-                                    updateLog("vk_provider_modern", "[ВК] Используется современный VKCalls ✓", 2, false)
+                                    updateLog("vk_provider_modern", "[ВК] Используется современный ВКCalls ✓", 2, false)
+                                lineTrim.contains("web-guest", true) && lineTrim.contains("успешно", true) ->
+                                    updateLog("vk_provider_web_guest", "[ВК] Гостевой веб-протокол ВК сработал ✓", 2, false)
+                                lineTrim.contains("web-guest", true) && lineTrim.contains("ANON_BLOCKED", true) -> {
+                                    val detail = anonymousVkAuthIssue().action
+                                    updateWarningLog("vk_web_guest_rejected", "[ВК] $detail", 50)
+                                }
                                 else -> updateLog("vk_provider_status", lineTrim, 20, false)
                             }
                         }
@@ -2902,7 +3123,7 @@ object TunnelManager {
                                 lineTrim.contains("Using cached credentials", true) ->
                                     updateLog("vk_credentials_cache", "[ВК] Используются ранее полученные TURN-данные", 2, false)
                                 lineTrim.contains("Throttling", true) ->
-                                    updateLog("vk_credentials_throttle", "[ВК] Безопасная пауза между запросами к VK", 20, false)
+                                    updateLog("vk_credentials_throttle", "[ВК] Безопасная пауза между запросами к ВК", 20, false)
                                 lineTrim.contains("Credentials cache invalidated", true) ->
                                     updateLog("vk_credentials_refresh", "[ВК] TURN-данные устарели — получаем свежие", 5, false)
                                 lineTrim.contains("Multiple auth errors", true) ->
@@ -3006,7 +3227,7 @@ object TunnelManager {
                             updateLog("creds_lifetime", lineTrim, 2, false)
                         lineTrim.contains("Креды OK") || lineTrim.contains("Первые креды") ->
                             updateLog("creds_ok", "[ВК] Учетные данные проверены ✓", 2, false)
-                        lineTrim.contains("Решаю VK Smart Captcha") ->
+                        isVkSmartCaptchaStartLog(lineTrim) ->
                             updateLog("captcha_start", "[КАПЧА] Решение капчи...", 5, false)
                         lineTrim.contains("Smart Captcha решена") ->
                             updateLog("captcha_done", "[КАПЧА] Капча решена ✓", 5, false)
@@ -3030,7 +3251,7 @@ object TunnelManager {
                                 text.contains("Креды уже заменены", true) ->
                                     updateLog(
                                         "turn_creds_current",
-                                        "[TURN] Используем уже обновлённые данные без повторного запроса к VK",
+                                        "[TURN] Используем уже обновлённые данные без повторного запроса к ВК",
                                         5,
                                         false
                                     )
@@ -3041,7 +3262,7 @@ object TunnelManager {
                                 text.contains("временно ограничил новые allocation", true) ->
                                     updateWarningLog(
                                         "turn_capacity_retry",
-                                        "[TURN] Узел временно ограничил новые каналы; повторяем без обновления данных VK",
+                                        "[TURN] Узел временно ограничил новые каналы; повторяем без обновления данных ВК",
                                         20
                                     )
                                 text.contains("неполный ответ", true) ->
@@ -3058,6 +3279,12 @@ object TunnelManager {
                             val text = lineTrim.substringAfter("[HEALTH]").trim()
                             if (text.contains("сервер ответил на keepalive", true)) {
                                 lastKeepaliveResponseAtMs = now
+                                lastServerResponseAtMs = now
+                            } else if (text.contains("сервер ответил на запрос конфигурации", true)) {
+                                lastConfigResponseAtMs = now
+                                lastServerResponseAtMs = now
+                            } else if (text.contains("сервер ответил пакетом WireGuard", true)) {
+                                lastServerResponseAtMs = now
                             } else if (isTransportHealthRecovery(text)) {
                                 resetNetworkRecoveryState()
                                 clearConnectionIssue(ConnectionIssueKind.GENERAL)
@@ -3088,9 +3315,9 @@ object TunnelManager {
                                     noteRecoverableNetworkIssue(
                                         if (userTrafficStalled) "Нет ответа на пользовательский трафик" else "Транспорт потерял ответ сервера",
                                         if (userTrafficStalled) {
-                                            "Трафик уже передан в соединение, но сервер не ответил. WDTT Plus восстановит транспорт или безопасно остановит соединение."
+                                            "Трафик уже передан в соединение, но сервер не ответил. TARVIS восстановит транспорт или безопасно остановит соединение."
                                         } else {
-                                            "Keepalive от сервера не пришёл. WDTT Plus перезапустит транспорт, если связь не восстановится сама."
+                                            "Keepalive от сервера не пришёл. TARVIS перезапустит транспорт, если связь не восстановится сама."
                                         },
                                         // Нативный клиент уже выдержал собственный таймаут
                                         // неотвеченного пользовательского трафика. Keepalive
@@ -3151,38 +3378,38 @@ object TunnelManager {
                             val failedVkHost = listOf("login.vk.ru", "api.vk.ru", "api.vk.me", "calls.okcdn.ru")
                                 .firstOrNull { lineTrim.contains(it, true) }
                             val errorMessage = if (errorKey == "err_vk_dns") {
-                                "[СЕТЬ] DNS до VK недоступен: ${failedVkHost ?: "VK/OK"}"
+                                "[СЕТЬ] DNS до ВК недоступен: ${failedVkHost ?: "VK/OK"}"
                             } else if (errorKey == "err_vk_https") {
-                                "[VK] HTTPS до VK/OK не отвечает"
+                                "[ВК] HTTPS до ВК/OK не отвечает"
                             } else {
                                 lineTrim
                             }
                             if (errorKey == "err_hard_network") {
                                 noteRecoverableNetworkIssue(
                                     "Сеть телефона недоступна для транспорта",
-                                    "WDTT Plus попробует быстро восстановить транспорт. Если связь не вернётся, соединение будет безопасно остановлено.",
+                                    "TARVIS попробует быстро восстановить транспорт. Если связь не вернётся, соединение будет безопасно остановлено.",
                                     hardFailure = true
                                 )
                             } else if (errorKey == "err_local_dns_refused") {
                                 noteRecoverableNetworkIssue(
                                     "DNS телефона не отвечает",
-                                    "Локальный DNS вернул отказ. WDTT Plus попробует быстро восстановить транспорт, затем безопасно остановит соединение, если интернет не вернётся.",
+                                    "Локальный DNS вернул отказ. TARVIS попробует быстро восстановить транспорт, затем безопасно остановит соединение, если интернет не вернётся.",
                                     hardFailure = true
                                 )
                             } else if (errorKey == "err_vk_dns") {
                                 noteRecoverableNetworkIssue(
-                                    "DNS до VK недоступен",
-                                    "WDTT Plus попробует восстановить транспорт автоматически. Если не восстановится, проверьте обычный интернет и DNS на устройстве."
+                                    "DNS до ВК недоступен",
+                                    "TARVIS попробует восстановить транспорт автоматически. Если не восстановится, проверьте обычный интернет и DNS на устройстве."
                                 )
                             } else if (errorKey == "err_vk_https") {
                                 noteRecoverableNetworkIssue(
-                                    "HTTPS до VK/OK не отвечает",
-                                    "DNS сработал, но HTTPS-запрос к VK/OK не завершился. WDTT Plus попробует восстановить транспорт; если повторяется, проверьте ограничения сети оператора."
+                                    "HTTPS до ВК/OK не отвечает",
+                                    "DNS сработал, но HTTPS-запрос к ВК/OK не завершился. TARVIS попробует восстановить транспорт; если повторяется, проверьте ограничения сети оператора."
                                 )
                             } else if (errorKey == "err_timeout" || errorKey == "err_conn_refused") {
                                 noteRecoverableNetworkIssue(
                                     "Транспорт не отвечает",
-                                    "WDTT Plus попробует переподключиться. Если ошибка повторяется, проверьте сеть, VK-хеш и доступность UDP-порта сервера."
+                                    "TARVIS попробует переподключиться. Если ошибка повторяется, проверьте сеть, ВК-хеш и доступность UDP-порта сервера."
                                 )
                             }
                             val recoverableError = errorKey in setOf(
@@ -3237,14 +3464,47 @@ object TunnelManager {
                     setConnectionIssue("Системная ошибка туннеля", "Попробуйте подключиться снова. Причина: $message")
                 }
             } finally {
+                // stdout can close just before the OS publishes process exit.
+                // Wait only for this terminal guest refusal, never during a
+                // planned restart or after a previously working connection.
+                if (guestAccessRejected && !sawActiveChannel && isActive &&
+                    process === observedProcess && supportExpectedNativeExit !== observedProcess &&
+                    observedProcess.isAlive
+                ) {
+                    runCatching { observedProcess.waitFor(250L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                }
                 if (process === observedProcess && !observedProcess.isAlive) {
+                    val exitedParams = currentParams
+                    val stopAfterExit = shouldStopAfterUnexpectedNativeExit(
+                        readerJobActive = isActive,
+                        observedProcessIsCurrent = process === observedProcess,
+                        expectedExit = supportExpectedNativeExit === observedProcess,
+                        hasConnectionParams = exitedParams != null,
+                        guestRejectionBeforeConnect = guestAccessRejected && !sawActiveChannel,
+                    )
+                    SupportConnectionHistory.event(SupportHistoryEvent.NATIVE_EXIT, observedSupportAttempt)
+                    if (supportExpectedNativeExit !== observedProcess) {
+                        noteSupportProblem(SupportAttemptReason.NATIVE_EXIT, observedSupportAttempt)
+                        SupportConnectionHistory.end(observedSupportAttempt, SupportAttemptReason.NATIVE_EXIT, failed = true)
+                    }
                     process = null
                     failPendingUpdateMetadataRequests()
-                    failPendingOpaqueHttpsRequests("Соединение WDTT остановлено")
+                    failPendingOpaqueHttpsRequests("Соединение TARVIS остановлено")
                     failPendingUpdateApkRequests()
-                    failPendingDeploySafeRequests("Соединение WDTT остановлено")
+                    failPendingDeploySafeRequests("Соединение TARVIS остановлено")
                     if (currentParams == null) {
                         running.value = false
+                    } else if (stopAfterExit) {
+                        if (connectionIssue.value == null) {
+                            setConnectionIssue(
+                                "Транспорт остановлен",
+                                "Нативный клиент завершился. Проверьте результаты проверки ВК-хешей и журнал подключения.",
+                            )
+                        }
+                        updateWarningLog("native_unexpected_exit", "[СТОП] Транспорт завершился; подключение остановлено. Проверьте ВК-хеши и журнал.", 99)
+                        stop(TunnelStopReason.CriticalError) {
+                            process == null && currentParams === exitedParams
+                        }
                     }
                 }
             }
@@ -3270,14 +3530,35 @@ object TunnelManager {
         forceRegenerateUA = true
 
         if (params.secondaryVkHash.isNotEmpty() && activeHashIndex == 0) {
-            updateWarningLog("hash_switch", "Основной VK-хеш недоступен, переключаемся на запасной", 50)
+            updateWarningLog("hash_switch", "Основной ВК-хеш недоступен, переключаемся на запасной", 50)
             activeHashIndex = 1
             stopOnlyProcess()
             start(context, params, isSwitching = true)
         } else {
             val msg = if (activeHashIndex == 1) "Запасной хеш тоже мертв. Отключение." else "Хеш умер, запасного нет. Отключение."
-            setConnectionIssue("VK-звонок недоступен", "Проверьте, что групповой звонок VK ещё жив, и замените VK-хеш при необходимости.")
+            setConnectionIssue("ВК-звонок недоступен", "Проверьте, что групповой звонок ВК ещё жив, и замените ВК-хеш при необходимости.")
             handleCriticalError(msg)
+        }
+    }
+
+    @Synchronized
+    fun noteUnderlyingNetworkAvailabilityChanged(available: Boolean, recovered: Boolean = false) {
+        if (!running.value || transition.value == TunnelTransition.STOPPING) return
+        val wasOffline = connectionRecoveryOffline
+        val offline = !available
+        if (wasOffline != offline || recovered) {
+            channelRecoveryPresentation.networkChanged(if (available) ChannelRecoveryCause.NETWORK_RETURNED
+                else ChannelRecoveryCause.NETWORK_UNAVAILABLE)
+            channelRecoveryCause.value = channelRecoveryPresentation.cause
+            underlyingNetworkAvailabilityGeneration++
+            SupportConnectionHistory.event(if (available) SupportHistoryEvent.NETWORK_RETURNED else SupportHistoryEvent.NETWORK_LOST_OR_SUSPENDED)
+        }
+        connectionRecoveryOffline = offline
+        if (!available) {
+            if (!wasOffline) sendTransportLifecycleCommand("CONNECTION_OFFLINE")
+        } else if (wasOffline || recovered) {
+            connectionRecoveryPaused = false
+            sendTransportLifecycleCommand(if (recovered) "CONNECTION_RECOVERED" else "CONNECTION_ONLINE")
         }
     }
 
@@ -3289,35 +3570,52 @@ object TunnelManager {
             var lastCheck = 0L
             var baselineChecked = false
             while (isActive && process === observedProcess && observedProcess.isAlive) {
+                updateDeviceSleepTransportPolicy()
+                val availabilityGeneration = underlyingNetworkAvailabilityGeneration
                 val key = ConnectionNetwork.cacheKey(context, params)
                 if (key != connectionRecoveryNetwork.second) {
                     connectionRecoveryNetwork = (connectionRecoveryNetwork.first + 1L) to key
                     reachability = ConnectionReachability()
                     baselineChecked = false
                     connectionRecoveryPaused = false
-                    connectionRecoveryRestarts = 0
+                    connectionRecoveryBudget.reset()
                     sendTransportLifecycleCommand("CONNECTION_NETWORK")
                 }
                 val network = ConnectionNetwork.underlying(context)
                 var offline = network == null
                 val now = System.currentTimeMillis()
-                if (network != null && !deviceSleeping &&
+                if (network != null && (!deviceSleeping || holdConnectionDuringSleep ||
+                        screenOffStartupRecoveryActive(screenOffStartupRecoveryUntilMs, now)) &&
                     (!baselineChecked || activeWorkers.value == 0) && now - lastCheck >= 30_000L
                 ) {
                     lastCheck = now
                     val first = ConnectionNetwork.reachable(network, "vk.com")
                     val second = ConnectionNetwork.reachable(network, "max.ru")
-                    if (process !== observedProcess || key != ConnectionNetwork.cacheKey(context, params)) continue
+                    if (process !== observedProcess || key != ConnectionNetwork.cacheKey(context, params) ||
+                        availabilityGeneration != underlyingNetworkAvailabilityGeneration
+                    ) continue
                     baselineChecked = true
                     offline = reachability.observe(first, second)
                 } else if (network != null) {
                     offline = connectionRecoveryOffline && activeWorkers.value == 0
                 }
-                if (offline != connectionRecoveryOffline) {
-                    connectionRecoveryOffline = offline
-                    sendTransportLifecycleCommand(if (offline) "CONNECTION_OFFLINE" else "CONNECTION_ONLINE")
-                    if (offline) {
-                        setConnectionIssue("Ожидание сети", "Новые попытки приостановлены: базовое соединение недоступно. Проверка продолжится автоматически.")
+                if (key != ConnectionNetwork.cacheKey(context, params) ||
+                    availabilityGeneration != underlyingNetworkAvailabilityGeneration
+                ) continue
+                synchronized(this@TunnelManager) {
+                    if (process === observedProcess && key == ConnectionNetwork.cacheKey(context, params) &&
+                        availabilityGeneration == underlyingNetworkAvailabilityGeneration &&
+                        offline != connectionRecoveryOffline
+                    ) {
+                        underlyingNetworkAvailabilityGeneration++
+                        connectionRecoveryOffline = offline
+                        channelRecoveryPresentation.networkChanged(if (offline) ChannelRecoveryCause.NETWORK_UNAVAILABLE
+                            else ChannelRecoveryCause.NETWORK_RETURNED)
+                        channelRecoveryCause.value = channelRecoveryPresentation.cause
+                        sendTransportLifecycleCommand(if (offline) "CONNECTION_OFFLINE" else "CONNECTION_ONLINE")
+                        if (offline) {
+                            setConnectionIssue("Ожидание сети", "Новые попытки приостановлены: базовое соединение недоступно. Проверка продолжится автоматически.")
+                        }
                     }
                 }
                 delay(5_000)
@@ -3337,6 +3635,7 @@ object TunnelManager {
                     !shouldObserveTunnelHealth(
                         deviceInteractive = powerManager?.isInteractive != false,
                         wakeRecoveryGraceActive = isWakeRecoveryGraceActive(),
+                        holdConnection = deviceSleeping && holdConnectionDuringSleep,
                     )
                 ) {
                     // Сон и первые секунды после пробуждения не входят в длительность
@@ -3423,23 +3722,38 @@ object TunnelManager {
         }
     }
 
+    @Synchronized
     fun restartTransport(
         reason: String = "[СЕТЬ] Мягкий перезапуск транспорта...",
         minIntervalMs: Long = 20_000L,
         force: Boolean = false,
         resetNetworkRecovery: Boolean = false,
+        continueRestart: ((restartStarted: Boolean) -> Boolean)? = null,
     ): Boolean {
+        if (continueRestart?.invoke(false) == false) return false
         val params = currentParams ?: return false
         val context = lastContext ?: return false
+        if (transition.value == TunnelTransition.STOPPING) return false
         run {
             val key = ConnectionNetwork.cacheKey(context, params)
             if (key != recoveryNetworkKey) {
                 recoveryNetworkKey = key
-                connectionRecoveryRestarts = 0
+                connectionRecoveryBudget.reset()
                 connectionRecoveryPaused = false
                 connectionRecoveryOffline = key == null
             }
-            if (connectionRecoveryPaused || connectionRecoveryOffline || connectionRecoveryRestarts >= 1) return false
+            if (connectionRecoveryOffline || (connectionRecoveryPaused && !force)) return false
+        }
+        if (isCaptchaInProgress() || (activeMode.value == TUNNEL_MODE_VPN && vpnSlotYieldRequested.value)) return false
+        val now = System.currentTimeMillis()
+        if (!connectionRecoveryBudget.canRestart(now, minIntervalMs, force)) {
+            updateLog(
+                "network_restart_wait",
+                "[СЕТЬ] Перезапуск отложен: ждём стабилизации сети, чтобы не плодить попытки подключения к ВК.",
+                50,
+                false,
+            )
+            return false
         }
         if (resetNetworkRecovery) {
             // Wake rescue is already the decision taken for the previous
@@ -3447,20 +3761,11 @@ object TunnelManager {
             // a second full-process restart as soon as the new generation starts.
             resetNetworkRecoveryState()
         }
-        val now = System.currentTimeMillis()
-        val cooldownMs = (minIntervalMs + softRestartCount.coerceAtMost(4) * 30_000L).coerceAtMost(5 * 60_000L)
-        if (!force && now - lastSoftRestartAtMs < cooldownMs) {
-            updateLog(
-                "network_restart_wait",
-                "[СЕТЬ] Перезапуск отложен: ждём стабилизации сети, чтобы не плодить попытки подключения к VK.",
-                50,
-                false
-            )
-            return false
-        }
         lastSoftRestartAtMs = now
-        connectionRecoveryRestarts++
+        connectionRecoveryBudget.noteRestart(now, process)
         softRestartCount++
+        SupportConnectionHistory.event(SupportHistoryEvent.RECOVERY_STARTED)
+        SupportConnectionHistory.end(supportAttemptId, SupportAttemptReason.RESTART)
         updateLog("network_restart", reason, 50, false)
         activeWorkers.value = 0
         resetStatsLivenessState()
@@ -3469,10 +3774,12 @@ object TunnelManager {
             params.configFirstStart
         ).processRestartDelayMs
         scope.launch {
+            if (continueRestart?.invoke(false) == false) return@launch
             killProcess()
             delay(restartDelayMs)
-            if (currentParams === params && running.value) {
-                start(context, params, isSwitching = true)
+            if (currentParams === params && running.value && continueRestart?.invoke(true) != false) {
+                start(context, params, isSwitching = true,
+                    continueStart = continueRestart?.let { guard -> { guard(true) } })
             }
         }
         return true
@@ -3538,14 +3845,21 @@ object TunnelManager {
         return TunnelProfileRuntimeApplyResult.RESTARTED
     }
 
-    fun noteUnderlyingNetworkChanged(
+    internal fun noteUnderlyingNetworkChanged(
         reason: String,
         graceMs: Long = RECOVERABLE_NETWORK_GRACE_MS,
-        replaceGrace: Boolean = true
+        replaceGrace: Boolean = true,
+        event: ChannelRecoveryCause = ChannelRecoveryCause.NETWORK_CHANGE,
     ) {
         if (!running.value) return
         val now = System.currentTimeMillis()
         lastUnderlyingNetworkChangeAtMs = now
+        if (event != ChannelRecoveryCause.UNKNOWN) {
+            channelRecoveryPresentation.networkChanged(event)
+            channelRecoveryCause.value = channelRecoveryPresentation.cause
+        }
+        SupportConnectionHistory.event(if (event == ChannelRecoveryCause.UNKNOWN)
+            SupportHistoryEvent.NETWORK_CONFIRMED else SupportHistoryEvent.NETWORK_CHANGED)
         networkTransitionGraceUntilMs = if (replaceGrace) {
             now + graceMs
         } else {
@@ -3554,7 +3868,7 @@ object TunnelManager {
         if (recoveryAttempts == 0 && hardNetworkErrorAtMs == 0L) {
             recoverableNetworkErrorAtMs = 0L
             val issueTitle = connectionIssue.value?.title
-            if (issueTitle == "DNS до VK недоступен" ||
+            if (issueTitle == "DNS до ВК недоступен" ||
                 issueTitle == "Транспорт не отвечает" ||
                 issueTitle == "Туннель не подаёт признаков жизни"
             ) {
@@ -3575,8 +3889,33 @@ object TunnelManager {
     fun isWakeRecoveryGraceActive(now: Long = System.currentTimeMillis()): Boolean =
         now < wakeRecoveryGraceUntilMs
 
-    fun noteDeviceSleepStarted() {
+    @Synchronized
+    private fun updateDeviceSleepTransportPolicy(force: Boolean = false) {
+        if (!deviceSleeping || !running.value || transition.value == TunnelTransition.STOPPING) return
+        val command = deviceSleepTransportCommand(
+            holdConnectionDuringSleep,
+            screenOffStartupRecoveryActive(screenOffStartupRecoveryUntilMs, System.currentTimeMillis()),
+        )
+        if (force || command != lastSleepTransportCommand) {
+            sendTransportLifecycleCommand(command)
+            lastSleepTransportCommand = command
+        }
+    }
+
+    fun noteScreenOffTransportResumeStarted(nowMs: Long = System.currentTimeMillis()) {
+        if (!deviceSleeping) return
+        // A timer/user resume must bootstrap before balanced sleep suppresses
+        // discovery again. This does not turn balanced mode into permanent HOLD.
+        screenOffStartupRecoveryUntilMs = nowMs + 2 * 60_000L
+        updateDeviceSleepTransportPolicy()
+    }
+
+    fun noteDeviceSleepStarted(heldConnection: Boolean = false) {
+        val wasSleeping = deviceSleeping
+        if (!wasSleeping) SupportConnectionHistory.event(SupportHistoryEvent.SCREEN_OFF)
         deviceSleeping = true
+        channelRecoveryPresentation.finish()
+        holdConnectionDuringSleep = heldConnection
         // Ошибки, возникшие до или во время сна, нельзя переносить в решение о
         // восстановлении после пробуждения: сеть и вывод статистики в этот период
         // могут штатно приостанавливаться Android.
@@ -3586,18 +3925,27 @@ object TunnelManager {
         wakeRecoveryTargetWorkers.value = 0
         wakeRecoveryHeldConnection.value = false
         if (!running.value) return
-        sendTransportLifecycleCommand("DEVICE_SLEEP")
+        updateDeviceSleepTransportPolicy(force = !wasSleeping)
     }
 
     fun noteDeviceWakeStarted(
         now: Long = System.currentTimeMillis(),
         heldConnection: Boolean = false,
     ) {
+        val observedScreenWake = deviceSleeping
+        if (observedScreenWake) SupportConnectionHistory.event(SupportHistoryEvent.SCREEN_ON)
         deviceSleeping = false
+        screenOffStartupRecoveryUntilMs = 0L
+        lastSleepTransportCommand = null
+        holdConnectionDuringSleep = heldConnection
+        connectionRecoveryPaused = false
         if (!running.value) return
+        if (observedScreenWake) channelRecoveryPresentation.screenWake()
+        channelRecoveryCause.value = channelRecoveryPresentation.cause
         // Запоминаем границу до команды native-процессу: быстрый pong может
         // прийти раньше, чем TunnelService успеет создать rescue-задачу.
         lastDeviceWakeStartedAtMs = now
+        SupportConnectionHistory.event(SupportHistoryEvent.RECOVERY_STARTED)
         wakeRecoveryGeneration = 0L
         completedWakeRecoveryGeneration = 0L
         wakeRecoveryReadyWorkers.value = 0
@@ -3608,7 +3956,7 @@ object TunnelManager {
             )
         } ?: activeWorkers.value.coerceAtLeast(0)
         wakeRecoveryHeldConnection.value = heldConnection
-        wakeRecoveryInProgress.value = true
+        wakeRecoveryInProgress.value = observedScreenWake
         resetNetworkRecoveryState()
         sendTransportLifecycleCommand("DEVICE_WAKE")
         wakeRecoveryGraceUntilMs = now + WAKE_RECOVERY_GRACE_MS
@@ -3645,6 +3993,7 @@ object TunnelManager {
         )
 
     fun connectionIssueTitleForNotification(now: Long = System.currentTimeMillis()): String? {
+        if (running.value) trafficStatus.value?.issue?.let { return it.title }
         val issue = connectionIssue.value ?: return null
         if (!running.value) return null
         val firstGraceMs = if (hardNetworkErrorAtMs > 0L) HARD_NETWORK_GRACE_MS else RECOVERABLE_NETWORK_GRACE_MS
@@ -3674,6 +4023,26 @@ object TunnelManager {
         return true
     }
 
+    internal fun supportRuntimeSnapshot(nowMs: Long = System.currentTimeMillis()): List<String> {
+        fun age(timestamp: Long): String = when {
+            timestamp <= 0L -> "не зафиксировано в текущем процессе"
+            timestamp > nowMs -> "время изменилось, возраст недоступен"
+            else -> "${(nowMs - timestamp) / 1000} с назад"
+        }
+        return listOf(
+            "Состояние: ${transition.value}; режим=${activeMode.value}; интерфейс VPN=${vpnInterfaceUp.value}",
+            "Передача данных по ответу сервера: ${trafficStatus.value?.wireValue ?: "не сообщена"}",
+            "Нативный клиент: жив=${runCatching { process?.isAlive }.getOrNull() ?: false}; старт=${age(processStartedAtMs)}",
+            "Статистика транспорта: ${age(lastStatsAtMs)}; входящий трафик=${age(lastDownstreamTrafficChangedAtMs)}; исходящий=${age(lastUpstreamTrafficChangedAtMs)}",
+            "Ответ keepalive: ${age(lastKeepaliveResponseAtMs)}; подтверждённый сбой трафика=${age(confirmedUserTrafficFailureAtMs)}",
+            "Ответ на запрос конфигурации: ${age(lastConfigResponseAtMs)}; последний подтверждённый ответ сервера=${age(lastServerResponseAtMs)}",
+            "Сетевое событие (изменение или подтверждение сети): ${age(lastUnderlyingNetworkChangeAtMs)}; включение экрана=${age(lastDeviceWakeStartedAtMs)}",
+            "Восстановление: ${age(lastRecoveryAtMs)}; попыток=$recoveryAttempts; мягких перезапусков=$softRestartCount",
+            "Ожидание восстановления: offline=$connectionRecoveryOffline; pause=$connectionRecoveryPaused; эпоха сети=${connectionRecoveryNetwork.first}",
+            "Проверка каналов: событие=${channelRecoveryCause.value}; активно=${wakeRecoveryInProgress.value}; каналы=${wakeRecoveryReadyWorkers.value}/${wakeRecoveryTargetWorkers.value}; VPN-слот уступлен=${vpnSlotYieldRequested.value}",
+        )
+    }
+
     fun hasFreshTunnelActivitySince(sinceMs: Long, now: Long = System.currentTimeMillis()): Boolean {
         return hasFreshTransportHeartbeat(
             running = running.value,
@@ -3690,6 +4059,7 @@ object TunnelManager {
             activeWorkers = activeWorkers.value,
             lastInboundTrafficAtMs = lastDownstreamTrafficChangedAtMs,
             lastKeepaliveResponseAtMs = lastKeepaliveResponseAtMs,
+            lastServerResponseAtMs = lastServerResponseAtMs,
             sinceMs = sinceMs,
             nowMs = now,
         )
@@ -3714,13 +4084,16 @@ object TunnelManager {
     }
 
     fun noteWakeRescueHealthy() {
+        SupportConnectionHistory.event(SupportHistoryEvent.RECOVERY_CONFIRMED)
+        val held = wakeRecoveryHeldConnection.value && channelRecoveryCause.value == ChannelRecoveryCause.SCREEN_WAKE
+        val cause = channelRecoveryCause.value
         finishWakeRecoveryPresentation()
         updateLog(
             "wake_rescue_ok",
-            if (wakeRecoveryHeldConnection.value) {
+            if (held) {
                 "[СОН] Удержанное соединение отвечает после включения экрана."
             } else {
-                "[СОН] VPN подал свежие признаки жизни после пробуждения."
+                "${channelRecoveryLogPrefix(cause)} VPN подал свежие признаки жизни ${channelRecoveryContext(cause)}."
             },
             50,
             false
@@ -3728,6 +4101,9 @@ object TunnelManager {
     }
 
     fun noteWakeRescuePartial(ready: Int, total: Int) {
+        SupportConnectionHistory.event(SupportHistoryEvent.RECOVERY_PARTIAL)
+        val held = wakeRecoveryHeldConnection.value && channelRecoveryCause.value == ChannelRecoveryCause.SCREEN_WAKE
+        val cause = channelRecoveryCause.value
         // Поканальное восстановление продолжается внутри native-транспорта,
         // но через контрольные 15 секунд это уже не переходное состояние UI.
         // Дальше основной экран и уведомление показывают обычное фактическое
@@ -3735,10 +4111,10 @@ object TunnelManager {
         finishWakeRecoveryPresentation()
         updateWarningLog(
             "wake_rescue_partial",
-            if (wakeRecoveryHeldConnection.value) {
+            if (held) {
                 "[СОН] Удержанное соединение подтвердило $ready/$total каналов; используем их, остальные восстанавливаются отдельно."
             } else {
-                "[СОН] После пробуждения доступны $ready/$total каналов; используем их, остальные восстанавливаются отдельно."
+                "${channelRecoveryLogPrefix(cause)} ${channelRecoveryContext(cause).replaceFirstChar { it.uppercase() }} доступны $ready/$total каналов; используем их, остальные восстанавливаются отдельно."
             },
             50,
         )
@@ -3747,10 +4123,10 @@ object TunnelManager {
     fun noteWakeRescueDeferred() {
         updateWarningLog(
             "wake_rescue_deferred",
-            if (wakeRecoveryHeldConnection.value) {
+            if (wakeRecoveryHeldConnection.value && channelRecoveryCause.value == ChannelRecoveryCause.SCREEN_WAKE) {
                 "[СОН] Удержанное соединение ещё не подтвердило работу. VPN-интерфейс оставлен активным; продолжаем проверку без аварийного отключения."
             } else {
-                "[СОН] После пробуждения транспорт ещё не подал свежих признаков жизни. VPN-интерфейс оставлен активным; продолжаем наблюдение без аварийного отключения."
+                "${channelRecoveryLogPrefix(channelRecoveryCause.value)} Транспорт ещё не подал свежих признаков жизни ${channelRecoveryContext(channelRecoveryCause.value)}. VPN-интерфейс оставлен активным; продолжаем наблюдение без аварийного отключения."
             },
             50,
         )
@@ -3808,22 +4184,27 @@ object TunnelManager {
         )
     }
 
-    fun noteWakeRescueReconnect() {
+    internal fun noteWakeRescueReconnect(
+        cause: ChannelRecoveryCause = channelRecoveryCause.value,
+        heldConnection: Boolean = wakeRecoveryHeldConnection.value,
+    ) {
+        val held = heldConnection && cause == ChannelRecoveryCause.SCREEN_WAKE
         // После принятого решения о мягком перезапуске прежняя проверка сна
         // завершена. Новый транспорт сообщает своё обычное состояние запуска.
         finishWakeRecoveryPresentation()
         updateWarningLog(
             "wake_rescue_reconnect",
-            if (wakeRecoveryHeldConnection.value) {
+            if (held) {
                 "[СОН] Удержанный транспорт не подтвердил ни одного канала. Мягко переподключаем его без пересоздания системного VPN."
             } else {
-                "[СОН] Транспорт не ожил после пробуждения. Мягко переподключаем его без пересоздания системного VPN."
+                "${channelRecoveryLogPrefix(cause)} Транспорт не ответил ${channelRecoveryContext(cause)}. Мягко переподключаем его без пересоздания системного VPN."
             },
             50
         )
     }
 
     private fun finishWakeRecoveryPresentation() {
+        channelRecoveryPresentation.finish()
         wakeRecoveryInProgress.value = false
         wakeRecoveryHeldConnection.value = false
     }
@@ -3846,10 +4227,11 @@ object TunnelManager {
     }
 
     fun markStoppedAfterWakeRescue() {
+        SupportConnectionHistory.event(SupportHistoryEvent.RECOVERY_FAILED)
         resetNetworkRecoveryState()
         setConnectionIssue(
             "VPN остановлен, чтобы вернуть интернет",
-            "После пробуждения телефона WDTT Plus не увидел свежей активности туннеля и выключил VPN, чтобы интернет вернулся напрямую."
+            "После пробуждения телефона TARVIS не увидел свежей активности туннеля и выключил VPN, чтобы интернет вернулся напрямую."
         )
         updateLog(
             "wake_rescue_fail_open",
@@ -3868,6 +4250,8 @@ object TunnelManager {
         resetNetworkRecoveryState()
         resetStatsLivenessState()
         networkTransitionGraceUntilMs = System.currentTimeMillis() + WAKE_RECOVERY_GRACE_MS
+        SupportConnectionHistory.event(SupportHistoryEvent.RECOVERY_STARTED)
+        SupportConnectionHistory.end(supportAttemptId, SupportAttemptReason.RESTART)
         updateWarningLog("network_full_restart", reason, 50)
         scope.launch {
             withContext(Dispatchers.Main) {
@@ -3884,6 +4268,7 @@ object TunnelManager {
     }
 
     fun markStoppedAfterFailedRecovery() {
+        SupportConnectionHistory.event(SupportHistoryEvent.RECOVERY_FAILED)
         val peerDnsUnavailable = peerDnsWaitStartedAtMs > 0L
         resetNetworkRecoveryState()
         setConnectionIssue(
@@ -3891,7 +4276,7 @@ object TunnelManager {
             if (peerDnsUnavailable) {
                 "Сеть вернулась, но DNS долго не мог определить адрес сервера. Проверьте адрес профиля и DNS либо попробуйте другую сеть."
             } else {
-                "WDTT Plus несколько раз не смог восстановить транспорт после сетевой ошибки. Включите соединение снова, когда сеть стабилизируется."
+                "TARVIS несколько раз не смог восстановить транспорт после сетевой ошибки. Включите соединение снова, когда сеть стабилизируется."
             }
         )
         updateLog(
@@ -3908,6 +4293,8 @@ object TunnelManager {
 
     fun pause() {
         if (!running.value) return
+        SupportConnectionHistory.event(SupportHistoryEvent.TRANSPORT_PAUSED)
+        SupportConnectionHistory.end(supportAttemptId, SupportAttemptReason.RESTART)
         noteSessionTransportRestart()
         killProcess()
         activeWorkers.value = 0
@@ -3931,9 +4318,9 @@ object TunnelManager {
         }
         readerJob?.cancel()
         failPendingUpdateMetadataRequests()
-        failPendingOpaqueHttpsRequests("Соединение WDTT остановлено")
+        failPendingOpaqueHttpsRequests("Соединение TARVIS остановлено")
         failPendingUpdateApkRequests()
-        failPendingDeploySafeRequests("Соединение WDTT остановлено")
+        failPendingDeploySafeRequests("Соединение TARVIS остановлено")
         if (tunnelModeUsesLocalProxy(activeMode.value)) {
             proxyReadyAddress.value = null
             proxyReadyAddresses.value = emptyList()
@@ -3960,10 +4347,13 @@ object TunnelManager {
             check(process?.let(::stopNativeProcessLocked) != false) {
                 "предыдущий нативный процесс ещё завершает работу"
             }
-            builder.start().also { process = it }
+            resetWakeRecoveryState()
+            trafficStatus.value = null
+            builder.start().also { process = it; supportExpectedNativeExit = null }
         }
 
     private fun stopNativeProcessLocked(proc: Process): Boolean {
+        supportExpectedNativeExit = proc
         if (!proc.isAlive) return true
         try {
             synchronized(processInputLock) {
@@ -3997,24 +4387,43 @@ object TunnelManager {
     }
 
     private fun markLogSessionStopped(reason: TunnelStopReason, tunnelMode: String = activeMode.value) {
+        SupportConnectionHistory.end(supportAttemptId, supportStopReason(reason), failed = reason in setOf(
+            TunnelStopReason.CriticalError, TunnelStopReason.NetworkRecoveryFailed, TunnelStopReason.WakeRecoveryFailed, TunnelStopReason.RestoreFailed,
+        ))
         activeWorkers.value = 0
         val stoppedStats = buildStoppedSessionStats(stats.value, reason, tunnelMode)
         stats.value = stoppedStats
         updateLog("stats", "[СТАТИСТИКА] $stoppedStats", 3, false)
     }
 
+    fun onVpnEstablishRefused() {
+        if (!running.value || activeMode.value != TUNNEL_MODE_VPN || vpnSlotYieldRequested.value) return
+        vpnSlotYieldStopReason = TunnelStopReason.VpnSlotUnavailable
+        vpnSlotYieldRequested.value = true
+        updateWarningLog(
+            "vpn_interface_dropped",
+            "[VPN] Android не разрешил создать VPN-интерфейс. Автоматическая попытка остановлена.",
+            50,
+        )
+    }
+
     fun onWireGuardInterfaceDropped(vpnSlotTransferred: Boolean) {
         if (!running.value || activeMode.value != TUNNEL_MODE_VPN) return
         if (vpnSlotTransferred) {
             if (vpnSlotYieldRequested.value) return
+            vpnSlotYieldStopReason = TunnelStopReason.VpnSlotTransferred
+            noteSupportProblem(SupportAttemptReason.VPN_EXTERNAL)
+            SupportConnectionHistory.event(SupportHistoryEvent.VPN_SLOT_TRANSFERRED)
             vpnSlotYieldRequested.value = true
             updateWarningLog(
                 "vpn_interface_dropped",
                 "[VPN] Android передал VPN-слот другому приложению. " +
-                    "WDTT Plus уступает слот и не будет включать VPN повторно.",
+                    "TARVIS уступает слот и не будет включать VPN повторно.",
                 50,
             )
         } else if (!vpnSlotYieldRequested.value) {
+            noteSupportProblem(SupportAttemptReason.VPN_EXTERNAL)
+            SupportConnectionHistory.event(SupportHistoryEvent.VPN_INTERFACE_LOST)
             updateWarningLog(
                 "vpn_interface_dropped",
                 "[VPN] Android сообщил о потере системного VPN-интерфейса. " +
@@ -4024,12 +4433,19 @@ object TunnelManager {
         }
     }
 
-    fun stop(reason: TunnelStopReason = TunnelStopReason.User) {
+    fun stop(reason: TunnelStopReason = TunnelStopReason.User, continueStop: (() -> Boolean)? = null) {
+        if (continueStop?.invoke() == false) return
         noteStopRequested()
         scope.launch {
             startStopMutex.lock()
+            var superseded = false
             try {
+                if (continueStop?.invoke() == false) {
+                    superseded = true
+                    return@launch
+                }
                 if (!running.value && currentParams == null) return@launch
+                if (!reason.isUserInitiated && reason != TunnelStopReason.TrustedWifi) noteSupportProblem(supportStopReason(reason))
                 withContext(Dispatchers.Main) {
                     wgHelper?.stopTunnel()
                 }
@@ -4048,10 +4464,10 @@ object TunnelManager {
                 wakeRecoveryGraceUntilMs = 0L
                 ManlCaptchaWebViewManager.cancelCaptcha()
             } finally {
-                if (reason == TunnelStopReason.User) {
+                if (reason.isUserInitiated) {
                     startCooldown(1500L)
                 }
-                clearTransition()
+                if (!superseded) clearTransition()
                 startStopMutex.unlock()
             }
         }
@@ -4067,6 +4483,7 @@ object TunnelManager {
         try {
             val hadManagedSession = running.value || currentParams != null || process != null
             if (!hadManagedSession && !forceVpnRelease) return
+            if (hadManagedSession && !reason.isUserInitiated && reason != TunnelStopReason.TrustedWifi) noteSupportProblem(supportStopReason(reason))
             val stopHelper = wgHelper ?: context?.applicationContext?.let(::WireGuardHelper)
             withContext(Dispatchers.Main) {
                 stopHelper?.stopTunnel()
@@ -4090,7 +4507,7 @@ object TunnelManager {
                 ManlCaptchaWebViewManager.cancelCaptcha()
             }
         } finally {
-            if (reason == TunnelStopReason.User) {
+            if (reason.isUserInitiated) {
                 startCooldown(1500L)
             }
             clearTransition()
@@ -4108,6 +4525,9 @@ object TunnelManager {
     }
 
     fun noteVpnInterfaceState(up: Boolean) {
+        if (vpnInterfaceUp.value != up) SupportConnectionHistory.event(
+            if (up) SupportHistoryEvent.VPN_INTERFACE_UP else SupportHistoryEvent.VPN_INTERFACE_DOWN,
+        )
         vpnInterfaceUp.value = up
     }
 
@@ -4124,6 +4544,13 @@ object TunnelManager {
                 wgHelper?.reloadTunnel()
             }
         }
+    }
+
+    internal fun scheduleVpnPackageRefresh(profileIndex: Int, packageName: String) {
+        if (activeMode.value != TUNNEL_MODE_VPN || vpnSlotYieldRequested.value ||
+            !shouldReloadWireGuardRouting(running.value, activeTunnelProfile.value, profileIndex)) return
+        val helper = wgHelper ?: return
+        packageRefreshQueue.schedule(PackageRefreshTarget(profileIndex, helper), packageName)
     }
 
     private suspend fun handleCaptchaSolve(
@@ -4314,13 +4741,13 @@ object TunnelManager {
         payload: ByteArray,
     ): OpaqueHttpsRelayResult {
         if (!isUpdateRelayAvailable()) {
-            return OpaqueHttpsRelayResult.Unavailable("рабочий канал WDTT ещё не готов")
+            return OpaqueHttpsRelayResult.Unavailable("рабочий канал TARVIS ещё не готов")
         }
         if (url.length !in 12..2048 || payload.size !in 1..768) {
             return OpaqueHttpsRelayResult.Unavailable("служебный HTTPS-запрос имеет недопустимый размер")
         }
         val expectedProcess = process?.takeIf { it.isAlive }
-            ?: return OpaqueHttpsRelayResult.Unavailable("рабочий канал WDTT ещё не готов")
+            ?: return OpaqueHttpsRelayResult.Unavailable("рабочий канал TARVIS ещё не готов")
         val requestId = UUID.randomUUID().toString()
         val encodedUrl = Base64.encodeToString(
             url.toByteArray(Charsets.UTF_8),
@@ -4335,7 +4762,7 @@ object TunnelManager {
         try {
             synchronized(processInputLock) {
                 if (process !== expectedProcess || !expectedProcess.isAlive) {
-                    return OpaqueHttpsRelayResult.Unavailable("соединение WDTT изменилось")
+                    return OpaqueHttpsRelayResult.Unavailable("соединение TARVIS изменилось")
                 }
                 expectedProcess.outputStream.write(
                     "OPAQUE_HTTPS_POST|$requestId|$encodedUrl|$encodedPayload\n"
@@ -4344,10 +4771,10 @@ object TunnelManager {
                 expectedProcess.outputStream.flush()
             }
             return withTimeoutOrNull(10_500L) { deferred.await() }
-                ?: OpaqueHttpsRelayResult.Unavailable("сервер WDTT не ответил вовремя")
+                ?: OpaqueHttpsRelayResult.Unavailable("сервер TARVIS не ответил вовремя")
         } catch (error: Exception) {
             return OpaqueHttpsRelayResult.Unavailable(
-                error.message ?: "не удалось отправить HTTPS-запрос через WDTT",
+                error.message ?: "не удалось отправить HTTPS-запрос через TARVIS",
             )
         } finally {
             opaqueHttpsRequests.remove(requestId, deferred)
@@ -4369,7 +4796,7 @@ object TunnelManager {
                     }.getOrNull()
                 }
                 .orEmpty()
-                .ifBlank { "сервер WDTT не выполнил HTTPS-запрос" }
+                .ifBlank { "сервер TARVIS не выполнил HTTPS-запрос" }
             deferred.complete(OpaqueHttpsRelayResult.Unavailable(reason))
             return true
         }
@@ -4386,7 +4813,7 @@ object TunnelManager {
             require(status in 100..599 && body.length <= 32 * 1024)
             OpaqueHttpsRelayResult.Success(status, body, codeHint)
         }.getOrElse {
-            OpaqueHttpsRelayResult.Unavailable("сервер WDTT вернул повреждённый HTTPS-ответ")
+            OpaqueHttpsRelayResult.Unavailable("сервер TARVIS вернул повреждённый HTTPS-ответ")
         }
         deferred.complete(result)
         return true
@@ -4525,7 +4952,7 @@ object TunnelManager {
             return DeploySafeRelayResult.Unavailable("безопасный запрос имеет недопустимый размер")
         }
         val expectedProcess = process?.takeIf { it.isAlive }
-            ?: return DeploySafeRelayResult.Unavailable("рабочий канал WDTT ещё не готов")
+            ?: return DeploySafeRelayResult.Unavailable("рабочий канал TARVIS ещё не готов")
         val context = lastContext
             ?: return DeploySafeRelayResult.Unavailable("контекст приложения недоступен")
         val requestId = UUID.randomUUID().toString()
@@ -4548,7 +4975,7 @@ object TunnelManager {
         try {
             synchronized(processInputLock) {
                 if (process !== expectedProcess || !expectedProcess.isAlive) {
-                    return DeploySafeRelayResult.Unavailable("соединение WDTT изменилось")
+                    return DeploySafeRelayResult.Unavailable("соединение TARVIS изменилось")
                 }
                 expectedProcess.outputStream.write(
                     "DEPLOY_SAFE|$requestId|$digest|$encodedRequest|$encodedPath\n"

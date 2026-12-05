@@ -33,7 +33,7 @@ class NativeVkBrokerService : Service() {
                     val diagnostic = NativeVkFeedback.diagnostic("BROKER", error)
                     TunnelManager.noteSystemLifecycleEvent("native_vk_broker_${SystemClock.elapsedRealtime()}",
                         "[ВК] ${NativeVkFeedback.presentation(diagnostic)}")
-                    JSONObject().put("error", "Не удалось связаться с WDTT Plus. Уже созданные ссылки сохранены; повтор передачи не создаст новые звонки.")
+                    JSONObject().put("error", "Не удалось связаться с TARVIS. Уже созданные ссылки сохранены; повтор передачи не создаст новые звонки.")
                 }
                 runCatching { reply.send(Message.obtain().apply {
                     what = 1; arg1 = id; data = Bundle().apply { putString("body", answer.toString()) }

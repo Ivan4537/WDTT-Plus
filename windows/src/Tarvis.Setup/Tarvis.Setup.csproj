@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>Tarvis.Setup</AssemblyName>
+    <Title>Установка TARVIS</Title>
+    <Description>Установка, восстановление и удаление TARVIS для Windows.</Description>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <ApplicationIcon>$(InstallerIcon)</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="$(InstallerPackage)" LogicalName="Tarvis.Setup.Package.msi" />
+    <EmbeddedResource Include="$(WebView2Installer)" LogicalName="Tarvis.Setup.WebView2.exe" Condition="'$(OfflineWebView2)' == 'true'" />
+    <EmbeddedResource Include="../../installer/webview2-artifact.json" LogicalName="Tarvis.Setup.WebView2.json" />
+    <EmbeddedResource Include="../Tarvis.App/Assets/Brand/Desktop.png" LogicalName="Tarvis.Setup.Logo.png" />
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>PackageSha256</_Parameter1><_Parameter2>$(InstallerHash)</_Parameter2>
+    </AssemblyAttribute>
+    <AssemblyMetadata Include="WintunSha256" Value="$(WintunHash)" />
+    <AssemblyMetadata Include="PackageProductCode" Value="$(InstallerProductCode)" />
+  </ItemGroup>
+  <Target Name="ValidateInstallerInputs" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(InstallerPackage)') Or !Exists('$(InstallerIcon)')" Text="Укажите проверенный MSI и значок InstallerPackage/InstallerIcon." />
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(InstallerHash)', '^[a-f0-9]{64}$')) != 'True'" Text="Укажите SHA-256 MSI в InstallerHash." />
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(InstallerProductCode)', '^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$')) != 'True'" Text="Укажите проверенный ProductCode MSI в InstallerProductCode." />
+    <Error Condition="'$(OfflineWebView2)' == 'true' And !Exists('$(WebView2Installer)')" Text="Нужен проверенный офлайн-пакет WebView2Installer." />
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(WintunHash)', '^[a-f0-9]{64}$')) != 'True'" Text="Укажите закреплённый SHA-256 Wintun." />
+  </Target>
+</Project>

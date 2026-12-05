@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -108,6 +109,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wdtt.plus.BuildConfig
+import com.wdtt.plus.AppBranding
 import com.wdtt.plus.DeviceCheckAction
 import com.wdtt.plus.DeviceCompatibility
 import com.wdtt.plus.R
@@ -322,7 +324,7 @@ fun InfoTab(
                 Toast.makeText(context, updateDownloadStatus, Toast.LENGTH_LONG).show()
             }
         } else if (apkFile != null) {
-            updateDownloadStatus = "Разрешение на установку из WDTT Plus не выдано."
+            updateDownloadStatus = "Разрешение на установку из TARVIS не выдано."
             Toast.makeText(context, updateDownloadStatus, Toast.LENGTH_LONG).show()
         }
     }
@@ -358,7 +360,7 @@ fun InfoTab(
     fun requestDownloadedUpdateInstall(apkFile: File) {
         pendingUpdateApkPath = apkFile.absolutePath
         if (!canRequestApkInstall(context)) {
-            updateDownloadStatus = "Разрешите установку из WDTT Plus в настройках Android."
+            updateDownloadStatus = "Разрешите установку из TARVIS в настройках Android."
             updateInstallPermissionLauncher.launch(
                 Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -379,15 +381,21 @@ fun InfoTab(
         }
     }
 
-    suspend fun buildDeviceCheckReportWithVersion(): com.wdtt.plus.DeviceCompatibilityReport {
+    suspend fun buildDeviceCheckReportWithVersion(includeNetwork: Boolean = false): com.wdtt.plus.DeviceCompatibilityReport =
+        com.wdtt.plus.withSupportReportConsistency(context.applicationContext, settingsStore.activeProfile) {
         val latestCheckedAt = System.currentTimeMillis()
-        val latestRelease = fetchLatestReleaseInfo(context, currentVersion)
-        settingsStore.saveUpdateState(
+        val latestRelease = if (includeNetwork) fetchLatestReleaseInfo(context, currentVersion) else null
+        if (includeNetwork) settingsStore.saveUpdateState(
             lastCheckAt = latestCheckedAt,
             latestVersion = latestRelease?.versionTag ?: "",
             error = if (latestRelease == null) "Не удалось проверить" else ""
         )
-        val versionItem = DeviceCompatibility.appVersionItem(
+        val versionItem = if (!includeNetwork) com.wdtt.plus.DeviceCheckItem(
+            title = DeviceCompatibility.APP_VERSION_ITEM_TITLE,
+            status = "$currentVersion от $releaseDate",
+            details = "Установленная версия. Проверка обновлений не выполнялась.",
+            severity = com.wdtt.plus.DeviceCheckSeverity.Info,
+        ) else DeviceCompatibility.appVersionItem(
             currentVersion = currentVersion,
             releaseDate = releaseDate,
             latestRelease = latestRelease
@@ -463,10 +471,11 @@ fun InfoTab(
                 context.applicationContext,
                 settingsStore,
                 diagnosticTunnelMode,
+                diagnosticProfile,
             )
         }
-        val clientNetworkDiagnostics = try {
-            collectClientNetworkDiagnostics(context.applicationContext)
+        val clientNetworkDiagnostics = if (!includeNetwork) ClientNetworkDiagnosticsReport(emptyList(), emptyList()) else try {
+            collectClientNetworkDiagnostics(context.applicationContext, includeMasque = tunnelProfile?.rtMasque == true)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
@@ -484,7 +493,7 @@ fun InfoTab(
                 )
             )
         }
-        val vpnDnsRuntimeItem = vpnDnsSnapshot?.takeIf { systemVpnMode }?.let { settings ->
+        val vpnDnsRuntimeItem = vpnDnsSnapshot?.takeIf { systemVpnMode && includeNetwork }?.let { settings ->
             try {
                 com.wdtt.plus.collectVpnDnsRuntimeDiagnostic(
                     context = context.applicationContext,
@@ -517,16 +526,17 @@ fun InfoTab(
             !systemVpnMode && line.contains("DNS внутри VPN", ignoreCase = true)
         }
         val relevantNetworkItems = clientNetworkDiagnostics.items.filterNot { item ->
-            !systemVpnMode && item.title.contains("DNS внутри VPN", ignoreCase = true)
+            (!systemVpnMode && item.title.contains("DNS внутри VPN", ignoreCase = true)) ||
+                item.title == "Последние сетевые события туннеля"
         }
-        return report.copy(
+        report.copy(
             summaryLines = diagnosticsSummary + relevantNetworkSummary +
                 listOfNotNull(vpnDnsRuntimeItem?.let { "DNS внутри VPN: ${it.status}" }),
             items = listOf(versionItem) +
                 report.items.filterNot {
                     it.title == DeviceCompatibility.APP_VERSION_ITEM_TITLE ||
                         it.title == "Сеть Android"
-                } + listOfNotNull(
+                } + com.wdtt.plus.collectSupportRuntimeDiagnostics(context.applicationContext) + listOfNotNull(
                     tunnelProfile?.let {
                         com.wdtt.plus.connectionModeDiagnostic(it.rtNetwork)
                     },
@@ -568,7 +578,12 @@ fun InfoTab(
                     },
                     vpnDnsRuntimeItem,
                 ) +
-                relevantNetworkItems
+                relevantNetworkItems,
+            supportJournal = if (includeNetwork) com.wdtt.plus.supportJournalForReport(
+                TunnelManager.logs.value,
+                settingsStore.loggingEnabled.first(),
+            ) else "",
+            networkChecks = includeNetwork,
         )
     }
 
@@ -651,26 +666,27 @@ fun InfoTab(
             WideActionTile(
                 title = "Проверить устройство",
                 subtitle = if (isCheckingDevice) {
-                    "Проверяем Android, ABI, 16 КиБ, WireGuard, подключение и сеть..."
+                    "Собираем сведения о приложении и устройстве..."
                 } else {
-                    "Проверка совместимости и полный отчёт для диагностики"
+                    "Для ошибок приложения: устройство, настройки и сбои; без сетевых проб"
                 },
                 onClick = {
                     if (isCheckingDevice) return@WideActionTile
                     isCheckingDevice = true
                     scope.launch {
-                        runCatching {
-                            buildDeviceCheckReportWithVersion()
-                        }.onSuccess { report ->
-                            deviceCheckReport = report
-                        }.onFailure { error ->
+                        try {
+                            deviceCheckReport = buildDeviceCheckReportWithVersion()
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Throwable) {
                             Toast.makeText(
                                 context,
                                 error.message ?: "Не удалось проверить устройство",
                                 Toast.LENGTH_LONG
                             ).show()
+                        } finally {
+                            isCheckingDevice = false
                         }
-                        isCheckingDevice = false
                     }
                 },
                 icon = {
@@ -680,6 +696,31 @@ fun InfoTab(
                         modifier = Modifier.size(20.dp),
                         tint = MaterialTheme.colorScheme.onPrimaryContainer
                     )
+                }
+            )
+
+            WideActionTile(
+                title = "Проверить подключение",
+                subtitle = if (isCheckingDevice) "Идёт сбор диагностического отчёта..." else
+                    "Для ошибок VPN и прокси: сетевые пробы, параметры подключения и журнал",
+                onClick = {
+                    if (isCheckingDevice) return@WideActionTile
+                    isCheckingDevice = true
+                    scope.launch {
+                        try {
+                            deviceCheckReport = buildDeviceCheckReportWithVersion(includeNetwork = true)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Throwable) {
+                            Toast.makeText(context, error.message ?: "Не удалось проверить подключение", Toast.LENGTH_LONG).show()
+                        } finally {
+                            isCheckingDevice = false
+                        }
+                    }
+                },
+                icon = {
+                    Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(20.dp),
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer)
                 }
             )
 
@@ -783,7 +824,7 @@ fun InfoTab(
                         val now = System.currentTimeMillis()
                         settingsStore.saveUpdatePostpone(
                             version = candidate.postponeKey,
-                            until = now + 24L * 60L * 60L * 1000L
+                            until = now + com.wdtt.plus.UPDATE_POSTPONE_DURATION_MS
                         )
                         settingsStore.saveUpdateDialogAction(
                             version = candidate.postponeKey,
@@ -878,7 +919,7 @@ fun InfoTab(
 			)
 
 			ProjectLinkRow(
-				title = "Репозиторий WDTT Plus",
+				title = "Репозиторий TARVIS",
 				subtitle = "Исходники и релизы приложения",
 				onClick = { openUrlInBrowser(context, RepositoryUrl) },
 				icon = {
@@ -907,7 +948,7 @@ fun InfoTab(
 
             ProjectLinkRow(
                 title = "История изменений",
-                subtitle = "Что менялось в версиях WDTT Plus",
+                subtitle = "Что менялось в версиях TARVIS",
                 onClick = { openUrlInBrowser(context, ChangelogUrl) },
                 icon = {
                     Icon(
@@ -952,22 +993,15 @@ fun InfoTab(
     deviceCheckReport?.let { report ->
         DeviceCompatibilityDialog(
             report = report,
-            title = "Проверка устройства",
-            subtitle = "Расширенная проверка не запускает соединение, но безопасно проверяет системный DNS, сетевой путь клиента и доступность узлов VK/OK.",
-            note = "Кнопка «Скопировать отчёт» повторит сетевые пробы и добавит их результат без VK-хешей, паролей, токенов и локальных IP-адресов телефона.",
+            title = if (report.networkChecks) "Отчёт о подключении" else "Отчёт о приложении и устройстве",
+            subtitle = if (report.networkChecks) "Сетевые пробы и доступный журнал подключения. Соединение и свой сервер проверка не запускает." else
+                "Сведения о приложении, устройстве, настройках и сбоях. Сетевые пробы и проверка своего сервера не выполнялись.",
+            note = "Копирование сохраняет результат этой проверки. Перед публичной отправкой проверьте текст и скройте личные данные.",
             onDismiss = { deviceCheckReport = null },
             onCopy = {
-                scope.launch {
-                    val freshReport = runCatching {
-                        buildDeviceCheckReportWithVersion()
-                    }.getOrElse {
-                        report
-                    }
-                    deviceCheckReport = freshReport
-                    val clipboard = context.getSystemService(ClipboardManager::class.java)
-                    clipboard?.setPrimaryClip(ClipData.newPlainText("WDTT Device Check", freshReport.toPlainText()))
-                    Toast.makeText(context, "Отчёт проверки скопирован", Toast.LENGTH_SHORT).show()
-                }
+                val clipboard = context.getSystemService(ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(ClipData.newPlainText("TARVIS Device Check", report.toPlainText()))
+                Toast.makeText(context, "Отчёт проверки скопирован", Toast.LENGTH_SHORT).show()
             },
             onAction = { action -> openDeviceCheckAction(context, action) }
         )
@@ -1245,7 +1279,7 @@ private fun AdditionalActionsDialog(
                         )
                     } else {
                         ExternalSupportBlock(
-                            title = "WDTT Plus",
+                            title = "TARVIS",
                             body = (
                                 "Поддержка помогает развивать приложение, серверную "
                                     + "часть и Telegram-бота."
@@ -1816,42 +1850,31 @@ private fun InfoHeroCard(
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    HeroMetaPill(
-                        text = "WDTT Plus",
+                    HeroBrandPill(
                         containerColor = glassColor,
                         borderColor = glassBorder,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).fillMaxHeight()
                     )
                     HeroVersionPill(
                         version = currentVersion,
                         releaseDate = releaseDate,
                         containerColor = colors.primary.copy(alpha = if (isDark) 0.18f else 0.10f),
                         borderColor = colors.primary.copy(alpha = if (isDark) 0.22f else 0.14f),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).fillMaxHeight()
                     )
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "WDTT Plus",
-                        style = MaterialTheme.typography.headlineSmall.copy(
-                            fontWeight = FontWeight.Black,
-                            fontSize = 30.sp,
-                            lineHeight = 34.sp
-                        ),
-                        color = colors.onSurface
-                    )
 				Text(
-					text = "Android-клиент для TURN/ВК-туннеля с WireGuard, капчей, управлением сервером и удобными сценариями подключения.",
+					text = "VPN и прокси через TURN/ВК. Раздача подключения и управление своим Linux-сервером.\n\n" +
+						AppBranding.COMPATIBILITY_MESSAGE,
 					style = MaterialTheme.typography.bodyMedium,
 					color = colors.onSurfaceVariant,
 					lineHeight = 21.sp
 				)
-			}
 
 			Button(
 				onClick = onSupportClick,
@@ -1874,8 +1897,7 @@ private fun InfoHeroCard(
 }
 
 @Composable
-private fun HeroMetaPill(
-    text: String,
+private fun HeroBrandPill(
     containerColor: Color,
     borderColor: Color,
     modifier: Modifier = Modifier
@@ -1884,15 +1906,24 @@ private fun HeroMetaPill(
         shape = RoundedCornerShape(18.dp),
         color = containerColor,
         border = BorderStroke(1.dp, borderColor),
-        modifier = modifier.height(52.dp)
+        modifier = modifier.heightIn(min = 68.dp)
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
             Text(
-                text = text,
-                modifier = Modifier.padding(horizontal = 12.dp),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold,
+                text = AppBranding.NAME,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Black,
                 color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = AppBranding.PREVIOUS_NAME,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
         }
@@ -1911,12 +1942,11 @@ private fun HeroVersionPill(
         shape = RoundedCornerShape(18.dp),
         color = containerColor,
         border = BorderStroke(1.dp, borderColor),
-        modifier = modifier.height(52.dp)
+        modifier = modifier.heightIn(min = 68.dp)
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
@@ -2215,6 +2245,7 @@ private suspend fun buildSupportReportSummary(
     context: Context,
     settingsStore: SettingsStore,
     tunnelMode: String,
+    profileIndex: Int,
 ): List<String> {
     val systemVpnMode = tunnelModeNeedsVpnPermission(tunnelMode)
     val androidVersion = Build.VERSION.RELEASE ?: "?"
@@ -2348,33 +2379,25 @@ private suspend fun buildSupportReportSummary(
     val savedTunnelProfileIndex = runCatching { settingsStore.activeTunnelProfile.first() }.getOrNull()
     val trustedWifiWaiting = TrustedWifiManager.state.value.waiting ||
         runCatching { settingsStore.trustedWifiWaiting.first() }.getOrDefault(false)
-    val diagnosticProfileIndex = selectedProfileIndex?.let { selected ->
-        displayedTunnelProfile(
-            selectedProfile = selected,
-            activeTunnelProfile = TunnelManager.activeTunnelProfile.value ?: savedTunnelProfileIndex,
-            running = TunnelManager.running.value,
-            trustedWifiWaiting = trustedWifiWaiting,
-        )
-    }
-    val diagnosticConnectionProfile = diagnosticProfileIndex?.let {
-        runCatching { settingsStore.tunnelProfileSnapshot(it) }.getOrNull()
-    }
-    val activeProfile = diagnosticProfileIndex?.plus(1)
-    val routingSettings = diagnosticProfileIndex?.let { profile ->
-        runCatching { settingsStore.vpnRoutingSettingsForProfile(profile) }.getOrNull()
-    }
-    val vpnDnsSettings = diagnosticProfileIndex?.let { profile ->
-        runCatching { settingsStore.vpnDnsSettingsForProfile(profile) }.getOrNull()
-    }
+    val diagnosticProfileIndex = profileIndex
+    val diagnosticConnectionProfile = runCatching { settingsStore.tunnelProfileSnapshot(diagnosticProfileIndex) }.getOrNull()
+    val activeProfile = diagnosticProfileIndex + 1
+    val routingSettings = runCatching { settingsStore.vpnRoutingSettingsForProfile(diagnosticProfileIndex) }.getOrNull()
+    val vpnDnsSettings = runCatching { settingsStore.vpnDnsSettingsForProfile(diagnosticProfileIndex) }.getOrNull()
     val routingPackages = routingSettings?.let { decodeStoredVpnPackages(it.appPackages) }.orEmpty()
     val routingDomains = routingSettings?.addressRules?.count { it.type == com.wdtt.plus.VpnAddressType.DOMAIN }
-    val workers = runCatching { settingsStore.workersPerHash.first() }.getOrNull()
-    val vkHashes = runCatching { settingsStore.vkHashes.first() }.getOrDefault("")
+    val workers = diagnosticConnectionProfile?.workersPerHash
+    val vkHashes = diagnosticConnectionProfile?.vkHashes.orEmpty()
     val hashCount = vkHashes
         .split(Regex("[,\\s\\n]+"))
         .count { it.isNotBlank() }
         .coerceAtMost(4)
-    val vkCallsEnabled = runCatching { settingsStore.vkCallsPreflight.first() }.getOrNull()
+    val vkCallsEnabled = diagnosticConnectionProfile?.vkCallsPreflight
+    val vkAuthorized = runCatching {
+        settingsStore.existingLocalContinuationProfile(diagnosticProfileIndex)?.let {
+            com.wdtt.plus.vk.VkAuthorizedGateway.enabled(context.applicationContext, it)
+        } ?: false
+    }.getOrNull()
     val rtNetworkEnabled = diagnosticConnectionProfile?.rtNetwork
     val rtMasqueEnabled = diagnosticConnectionProfile?.rtMasque
     val rtMasqueServerBootstrap = diagnosticConnectionProfile?.rtMasqueServerBootstrap
@@ -2386,14 +2409,14 @@ private suspend fun buildSupportReportSummary(
             RtMasqueEnrollmentState.Invalid -> "повреждена"
         }
     }.getOrDefault("недоступно")
-    val customVkCredentialsEnabled = runCatching { settingsStore.customVkCredentialsEnabled.first() }.getOrNull()
-    val customVkCredentialsComplete = runCatching { settingsStore.customVkCredentialsComplete.first() }.getOrNull()
-    val builtInVkClientCount = runCatching {
-        settingsStore.activeClientIds.first().split(',').count { it.trim().isNotEmpty() }
-    }.getOrNull()
-    val captchaMode = runCatching { settingsStore.captchaMode.first() }.getOrNull()
-    val fingerprint = runCatching { settingsStore.selectedFingerprint.first() }.getOrNull()
-    val linkMode = runCatching { settingsStore.wdttLinkMode.first() }.getOrNull()
+    val customVkCredentialsEnabled = diagnosticConnectionProfile?.customVkCredentialsEnabled
+    val customVkCredentialsComplete = diagnosticConnectionProfile?.let {
+        it.customVkClientId.isNotBlank() && it.customVkClientSecret.isNotBlank()
+    }
+    val builtInVkClientCount = diagnosticConnectionProfile?.clientIds?.split(',')?.count { it.trim().isNotEmpty() }
+    val captchaMode = diagnosticConnectionProfile?.captchaMode
+    val fingerprint = diagnosticConnectionProfile?.fingerprint
+    val linkMode = diagnosticConnectionProfile?.linkMode
     val interfaceRole = runCatching { settingsStore.interfaceRole.first() }.getOrNull()
     val themeMode = runCatching { settingsStore.themeMode.first() }.getOrNull()
     val dynamicColor = runCatching { settingsStore.isDynamicColor.first() }.getOrNull()
@@ -2499,7 +2522,16 @@ private suspend fun buildSupportReportSummary(
             "Последняя остановка соединения: " +
                 (TunnelManager.lastStopReason.value?.displayText ?: "не зафиксирована в текущем процессе")
         )
-        appendLine("Профиль: ${activeProfile ?: "недоступно"}")
+        appendLine("Профиль: $activeProfile")
+        runCatching { settingsStore.supportProfileSummaryForProfile(diagnosticProfileIndex) }.getOrDefault(emptyList())
+            .forEach { appendLine(it) }
+        diagnosticConnectionProfile?.let { profile ->
+            appendLine("Лимит потоков профиля: ${profile.profileMaxWorkers.takeIf { it > 0 } ?: "общий лимит приложения"}")
+            fun sniLabel(value: String): String = if (value.isBlank()) "не задан" else
+                value.takeIf { it.length <= 253 && it.matches(Regex("[A-Za-z0-9.-]+")) } ?: "задан, нестандартное значение скрыто"
+            appendLine("SNI профиля: ${sniLabel(profile.sni)}; внешний TURN SNI: ${sniLabel(profile.rtTurnSni)}")
+        }
+        appendLine("Выбранный профиль: ${selectedProfileIndex?.plus(1) ?: "недоступно"}; сохранённый работающий профиль: ${savedTunnelProfileIndex?.plus(1) ?: "не сохранён"}")
         if (systemVpnMode) {
             appendLine(
                 "Маршрутизация профиля: режим=${routingSettings?.let { if (it.isWhitelist) "БС" else "ЧС" } ?: "недоступно"}, " +
@@ -2518,7 +2550,13 @@ private suspend fun buildSupportReportSummary(
             "ВК-хеши: заполнено $hashCount, " +
                 "автоматический резерв между хешами=${if (hashCount > 1) "включён" else "недоступен"}"
         )
-        appendLine("Быстрые ВК Звонки: ${vkCallsEnabled ?: "недоступно"}")
+        appendLine("Режим ВК (настройка профиля): ${com.wdtt.plus.vkCallModeTitle(vkAuthorized)}")
+        appendLine("Быстрые ВК-звонки (настройка для этого режима): " + when {
+            vkAuthorized == true -> "не используются в режиме «С аккаунтом»"
+            vkAuthorized == null || vkCallsEnabled == null -> "недоступно"
+            vkCallsEnabled -> "включены"
+            else -> "выключены"
+        })
         appendLine("Подключение: " + if (rtNetworkEnabled != null) {
             com.wdtt.plus.connectionModeTitle(rtNetworkEnabled)
         } else "недоступно")

@@ -9,6 +9,16 @@ import org.junit.Test
 
 class ProxyNetworkBindingTest {
     @Test
+    fun `proxy name survives link escaping for importing applications`() {
+        val name = "Чехия #1 & дом"
+        val link = proxyImportUri(TUNNEL_MODE_SOCKS5, "192.168.50.1:1080", true, "wdttplus", "fixture-password", name)!!
+        val uri = java.net.URI(link)
+        assertEquals("TARVIS · $name · SOCKS5", uri.fragment)
+        assertEquals("wdttplus:fixture-password", uri.userInfo)
+        assertEquals("192.168.50.1", uri.host)
+        assertFalse(link.contains(" "))
+    }
+    @Test
     fun `LAN binding selects a real private local interface`() {
         val binding = selectProxyLanBinding(
             listOf(
@@ -61,7 +71,7 @@ class ProxyNetworkBindingTest {
     @Test
     fun `SOCKS import URI contains endpoint credentials and recognizable title`() {
         assertEquals(
-            "socks5://wdtt:p%40ss%20word@127.0.0.1:1080#WDTT-Plus%20SOCKS5",
+            "socks5://wdtt:p%40ss%20word@127.0.0.1:1080#TARVIS%20SOCKS5",
             proxyImportUri(
                 mode = TUNNEL_MODE_SOCKS5,
                 readyAddress = "127.0.0.1:1080",
@@ -75,7 +85,7 @@ class ProxyNetworkBindingTest {
     @Test
     fun `HTTP import URI supports LAN endpoint without credentials`() {
         assertEquals(
-            "http://192.168.1.113:8080#WDTT-Plus%20HTTP",
+            "http://192.168.1.113:8080#TARVIS%20HTTP",
             proxyImportUri(
                 mode = TUNNEL_MODE_HTTP,
                 readyAddress = "192.168.1.113:8080",

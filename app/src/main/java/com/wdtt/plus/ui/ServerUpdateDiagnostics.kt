@@ -12,6 +12,11 @@ internal data class ServerUpdateDiagnosticSnapshot(
     val wgKeysExist: Boolean,
     val serviceActive: Boolean,
     val inspectionSucceeded: Boolean,
+    val interfaceExists: Boolean = false,
+    val installerStateExists: Boolean = false,
+    val alternateServiceExists: Boolean = false,
+    val runtimeSocketExists: Boolean = false,
+    val sysctlExists: Boolean = false,
 )
 
 private val knownRollbackDiagnostics = setOf(
@@ -48,7 +53,7 @@ internal fun buildServerUpdateDiagnosticReport(
     }
     fun flag(value: Boolean) = if (value) "yes" else "no"
     return buildString {
-        appendLine("WDTT Plus — диагностика обновления сервера")
+        appendLine("TARVIS — диагностика обновления сервера")
         appendLine("Создано: $generatedAt")
         appendLine("Версия приложения: $appVersion")
         appendLine("Данные: только результат последней проверки, без адреса сервера и секретов")
@@ -61,6 +66,11 @@ internal fun buildServerUpdateDiagnosticReport(
         appendLine("Каталог конфигурации обнаружен: ${flag(snapshot.configDirExists)}")
         appendLine("База доступа обнаружена: ${flag(snapshot.accessDbExists)}")
         appendLine("Ключи WireGuard обнаружены: ${flag(snapshot.wgKeysExist)}")
+        if (snapshot.interfaceExists) appendLine("VPN-интерфейс wdtt0 обнаружен: yes")
+        if (snapshot.installerStateExists) appendLine("Данные отдельного установщика обнаружены: yes")
+        if (snapshot.alternateServiceExists) appendLine("Другой unit-файл TARVIS обнаружен: yes")
+        if (snapshot.runtimeSocketExists) appendLine("Сокет управления TARVIS обнаружен: yes")
+        if (snapshot.sysctlExists) appendLine("Сетевые настройки TARVIS обнаружены: yes")
         if (snapshot.rollbackState is ServerUpdateRollbackState.PreparedValid) {
             val markers = snapshot.rollbackState.markers
             appendLine("Копия конфигурации: ${flag(markers.hadConfig)}")

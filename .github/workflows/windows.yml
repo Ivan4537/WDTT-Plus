@@ -1,0 +1,82 @@
+name: Контракты и сборка Windows-клиента
+on:
+  workflow_dispatch:
+  push:
+    paths: ['windows/**', 'go_client/**', 'pathprobe/**', '*.go', 'app/**', 'server-installer/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['windows/**', 'go_client/**', 'pathprobe/**', '*.go', 'app/**', 'server-installer/**', '.github/workflows/windows.yml']
+permissions:
+  contents: read
+jobs:
+  linux-contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            go_client/go.sum
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: windows/global.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: OpenSSH для изолированных проверок на loopback
+        run: sudo apt-get update && sudo apt-get install -y openssh-server && sudo mkdir -p /run/sshd
+      - run: python3 -m unittest discover -s windows/installer -p 'test_*.py'
+      - run: python3 -m unittest discover -s windows/scripts -p 'test_*.py'
+      - run: python3 windows/scripts/verify-contracts.py
+      - run: bash server-installer/tests/version_sync_test.sh
+      - run: bash server-installer/tests/compatibility_test.sh
+      - run: go test -timeout 180s ./...
+      - run: go test -timeout 120s ./...
+        working-directory: go_client
+      - run: ./gradlew :app:testDebugUnitTest --no-daemon
+      - run: dotnet restore windows/tests/Tarvis.Protocol.Tests/Tarvis.Protocol.Tests.csproj --locked-mode
+      - run: dotnet test windows/tests/Tarvis.Protocol.Tests/Tarvis.Protocol.Tests.csproj -c Release --no-restore
+      - run: dotnet restore windows/tests/Tarvis.Core.Tests/Tarvis.Core.Tests.csproj --locked-mode
+      - run: dotnet test windows/tests/Tarvis.Core.Tests/Tarvis.Core.Tests.csproj -c Release --no-restore
+  windows-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go_client/go.mod
+          cache-dependency-path: go_client/go.sum
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: windows/global.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - run: python -m unittest discover -s windows/installer -p 'test_*.py'
+      - run: python -m unittest discover -s windows/scripts -p 'test_*.py'
+      - run: ./windows/scripts/build.ps1 -IncludeApp
+        shell: pwsh
+      - name: Проверка упаковки неподписанного MSI
+        shell: pwsh
+        run: |
+          dotnet tool install wix --version 5.0.2 --tool-path windows/artifacts/wix
+          if ($LASTEXITCODE -ne 0) { throw 'WiX не установлен' }
+          $env:DOTNET_ROLL_FORWARD = 'Major'
+          ./windows/installer/build.ps1 -PayloadDirectory windows/artifacts/x64 -OutputDirectory windows/artifacts/msi -Wix windows/artifacts/wix/wix.exe
+      - name: Проверка единого установочного EXE
+        shell: pwsh
+        run: |
+          dotnet restore windows/src/Tarvis.Setup/Tarvis.Setup.csproj --locked-mode
+          if ($LASTEXITCODE -ne 0) { throw 'Зависимости установщика не восстановлены' }
+          $packages = @(Get-ChildItem windows/artifacts/msi -File -Filter '*.msi')
+          if ($packages.Count -ne 1) { throw 'Ожидается один проверенный MSI.' }
+          ./windows/installer/build-setup.ps1 -Package $packages[0].FullName -Icon windows/artifacts/x64/app/Tarvis.ico -OutputDirectory windows/artifacts/setup
+      # Результаты не публикуются до прохождения контрактов Linux/Android.
+      # Этот workflow проверяет сборку; он не создаёт релизы и не загружает файлы.

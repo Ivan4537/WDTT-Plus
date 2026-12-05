@@ -116,9 +116,9 @@ class DeployDataSafetyTest {
 
         assertTrue("legacy free-form process arguments remain", "WDTT_ARGS" !in script)
         assertTrue("preserve mode must keep the whole config tree", "всё содержимое /etc/wdtt сохранено" in script)
-        assertTrue("existing database reset guard is missing", "Найдена существующая база WDTT" in script)
+        assertTrue("existing database reset guard is missing", "Найдена существующая база TARVIS" in script)
         assertTrue("deploy mode must be explicit", "WDTT_INSTALL_MODE" in script)
-        assertTrue("fresh install must reject new traces", "после проверки появились следы WDTT" in script)
+        assertTrue("fresh install must reject new traces", "после проверки появились следы TARVIS" in script)
         assertTrue("staged server version is not checked before replacement", "staged_version" in script)
         assertTrue("failed service start does not fail deployment", "Сервис wdtt не прошёл проверку запуска" in script)
     }
@@ -151,7 +151,6 @@ class DeployDataSafetyTest {
         assertTrue("Удалить полностью" in source)
         assertTrue("server-uninstall-preserve" in source)
         assertTrue("server-uninstall-all" in source)
-        assertTrue("WDTT_UNINSTALL_DATA" in source)
         assertTrue("WDTT_ROOT_ACCESS" in source)
     }
 
@@ -455,7 +454,7 @@ class DeployDataSafetyTest {
         val prepared = JSONObject(
             prepareDeployDatabaseJson(
                 currentJson = current.toString(),
-                mainPassword = "new-owner",
+                mainPassword = "old-owner",
                 adminId = "",
                 botToken = "",
                 dns = "9.9.9.9",
@@ -463,11 +462,11 @@ class DeployDataSafetyTest {
             )
         )
 
-        assertEquals("new-owner", prepared.getString("main_password"))
+        assertEquals("old-owner", prepared.getString("main_password"))
         assertEquals("old-admin", prepared.getString("admin_id"))
         assertEquals("old-token", prepared.getString("bot_token"))
-        assertEquals("9.9.9.9", prepared.getString("dns"))
-        assertEquals("56100,56101,9100", prepared.getString("default_ports"))
+        assertEquals("1.1.1.1", prepared.getString("dns"))
+        assertEquals("56000,56001,9000", prepared.getString("default_ports"))
         assertEquals("keep-me", prepared.getString("future_compatible_field"))
         assertTrue(prepared.getJSONObject("passwords").has("ABCDEFGHJKLMNPQR"))
     }

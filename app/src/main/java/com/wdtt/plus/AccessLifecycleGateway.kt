@@ -262,7 +262,7 @@ object AccessLifecycleGateway {
             structured?.optString("message")
                 ?: (detail as? String)
                 ?: ""
-            ).trim().take(300)
+            ).trim().take(300).let(AppBranding::display)
         val kind = when {
             status == 410 || code == "expired" -> AccessLifecycleFailureKind.REJECTED
             code in setOf("unbound", "device_mismatch") -> AccessLifecycleFailureKind.UNBOUND
@@ -291,16 +291,16 @@ object AccessLifecycleGateway {
     internal fun parseStatus(body: String): AccessLifecycleStatus {
         val root = parseRoot(body)
         require(root.optInt("version", 0) == 1) {
-            "Для проверки доступа нужна более новая версия WDTT Plus."
+            "Для проверки доступа нужна более новая версия TARVIS."
         }
         require(root.has("allow_connect")) {
-            "WDTT Plus вернул неполное решение по профилю."
+            "TARVIS вернул неполное решение по профилю."
         }
         val allowConnect = root.optBoolean("allow_connect", false)
         val action = root.optJSONObject("action")
         val actionAvailable = action?.optBoolean("available", false) == true
-        val actionLabel = action?.optString("label").orEmpty().trim().take(80)
-        val actionMessage = action?.optString("message").orEmpty().trim().take(240)
+        val actionLabel = action?.optString("label").orEmpty().trim().take(80).let(AppBranding::display)
+        val actionMessage = action?.optString("message").orEmpty().trim().take(240).let(AppBranding::display)
         val actionIcon = action?.optString("icon").orEmpty().trim().take(32)
             .takeIf { it == "update" }
             .orEmpty()
@@ -314,11 +314,11 @@ object AccessLifecycleGateway {
         val dismissible = root
             .takeIf { it.has("dismissible") }
             ?.optBoolean("dismissible", false)
-        val dismissedMessage = root.optString("dismissed_message").trim().take(400)
-        val title = root.optString("title").trim().take(120)
-        val message = root.optString("message").trim().take(400)
+        val dismissedMessage = root.optString("dismissed_message").trim().take(400).let(AppBranding::display)
+        val title = root.optString("title").trim().take(120).let(AppBranding::display)
+        val message = root.optString("message").trim().take(400).let(AppBranding::display)
         val detail = root.optJSONObject("detail")
-        val detailLabel = detail?.optString("label").orEmpty().trim().take(80)
+        val detailLabel = detail?.optString("label").orEmpty().trim().take(80).let(AppBranding::display)
         val detailValue = detail?.optString("value").orEmpty().trim().take(120)
         val severity = AccessLifecycleSeverity.parse(
             root.optString("severity"),
@@ -329,8 +329,8 @@ object AccessLifecycleGateway {
         val revision = profile?.optLong("revision", 0)?.coerceAtLeast(0) ?: 0
         val update = if (profile?.optBoolean("update_available", false) == true) {
             val link = RemoteDocumentGateway.extractLink(profile.optString("document"))
-                ?: throw IllegalStateException("WDTT Plus вернул повреждённое обновление профиля.")
-            require(revision > 0) { "WDTT Plus вернул неполное обновление профиля." }
+                ?: throw IllegalStateException("TARVIS вернул повреждённое обновление профиля.")
+            require(revision > 0) { "TARVIS вернул неполное обновление профиля." }
             AccessProfileUpdate(revision = revision, link = link)
         } else {
             null
@@ -366,9 +366,9 @@ object AccessLifecycleGateway {
     internal fun parseProfileAction(source: JSONObject): RemoteProfileAction? = runCatching {
         val binding = source.optString("binding").trim()
         val expires = source.optLong("expires", 0)
-        val title = source.optString("title").trim().take(120)
-        val message = source.optString("message").trim().take(2400)
-        val label = source.optString("label").trim().take(80)
+        val title = source.optString("title").trim().take(120).let(AppBranding::display)
+        val message = source.optString("message").trim().take(2400).let(AppBranding::display)
+        val label = source.optString("label").trim().take(80).let(AppBranding::display)
         require(binding.isNotBlank() && binding.length <= 256 && expires > 0)
         require(title.isNotBlank() && message.isNotBlank() && label.isNotBlank())
         RemoteProfileAction(
@@ -394,16 +394,16 @@ object AccessLifecycleGateway {
             }
         } ?: if (root.has("alternate_handlers")) null else emptyList()
         require(safeExternalUrl(primary)) {
-            "WDTT Plus вернул повреждённый адрес продолжения."
+            "TARVIS вернул повреждённый адрес продолжения."
         }
         require(fallback.isBlank() || safeExternalUrl(fallback)) {
-            "WDTT Plus вернул повреждённый резервный адрес."
+            "TARVIS вернул повреждённый резервный адрес."
         }
         require(handler.isBlank() || safePackageName(handler)) {
-            "WDTT Plus вернул повреждённый обработчик продолжения."
+            "TARVIS вернул повреждённый обработчик продолжения."
         }
         require(alternateHandlers != null) {
-            "WDTT Plus вернул повреждённые резервные обработчики."
+            "TARVIS вернул повреждённые резервные обработчики."
         }
         return RemoteLaunchTarget(
             primaryUrl = primary,
@@ -416,26 +416,26 @@ object AccessLifecycleGateway {
     internal fun parseActionDocument(body: String): RemoteDocumentLink {
         val root = parseRoot(body)
         require(root.optInt("version", 0) == 1) {
-            "Для действия нужна более новая версия WDTT Plus."
+            "Для действия нужна более новая версия TARVIS."
         }
         return RemoteDocumentGateway.extractLink(root.optString("document"))
-            ?: throw IllegalStateException("WDTT Plus вернул повреждённое обновление профиля.")
+            ?: throw IllegalStateException("TARVIS вернул повреждённое обновление профиля.")
     }
 
     internal fun parseExchangeResult(body: String): RemoteProfileExchange {
         val root = parseRoot(body)
         require(root.optInt("version", 0) == 1) {
-            "WDTT Plus не подтвердил обновление данных профиля."
+            "TARVIS не подтвердил обновление данных профиля."
         }
         val source = root.optJSONObject("exchange")
-            ?: throw IllegalStateException("WDTT Plus вернул неполный ответ.")
+            ?: throw IllegalStateException("TARVIS вернул неполный ответ.")
         return RemoteDocumentGateway.parseProfileExchange(source)
     }
 
     private fun parseRoot(body: String): JSONObject {
-        require(body.length <= MAX_RESPONSE_CHARS) { "Ответ WDTT Plus слишком большой." }
+        require(body.length <= MAX_RESPONSE_CHARS) { "Ответ TARVIS слишком большой." }
         return runCatching { JSONObject(body) }
-            .getOrElse { throw IllegalStateException("WDTT Plus вернул неполные данные.") }
+            .getOrElse { throw IllegalStateException("TARVIS вернул неполные данные.") }
     }
 
     private fun safeServiceUrl(value: String): Boolean {

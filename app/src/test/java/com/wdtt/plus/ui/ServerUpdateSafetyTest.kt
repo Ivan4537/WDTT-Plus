@@ -7,6 +7,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ServerUpdateSafetyTest {
+    companion object {
+        private const val OLD_BINARY = "#!/bin/sh\necho 19\n"
+        private const val OLD_UNIT = "# Managed by WDTT Plus Android deploy\n# WDTT deploy compatibility: 1\nExecStart=/usr/local/bin/wdtt-server -config-dir /etc/wdtt\n"
+    }
     private class Host : AutoCloseable {
         val root = Files.createTempDirectory("wdtt-update-safety-").toFile()
         private val tools = File(root, "tools").apply { mkdir() }
@@ -16,6 +20,8 @@ class ServerUpdateSafetyTest {
             binary = File(root, "server").path,
             unit = File(root, "service").path,
             lock = File(root, "update.lock").path,
+            ownership = File(root, "ownership").path,
+            manualTransaction = File(root, "transaction").path,
         )
         val active = File(root, "active")
         val events = File(root, "events")
@@ -26,8 +32,9 @@ class ServerUpdateSafetyTest {
             File(paths.config, "server.log").writeText("old-stats")
             File(paths.config, "nested").mkdir()
             File(paths.config, "nested/settings with spaces").writeText("kept")
-            File(paths.binary).apply { writeText("old-server"); setExecutable(true) }
-            File(paths.unit).writeText("old-unit")
+            File(paths.config, "wg-keys.dat").writeText("synthetic-key")
+            File(paths.binary).apply { writeText(OLD_BINARY); setExecutable(true) }
+            File(paths.unit).writeText(OLD_UNIT)
             active.writeText("active")
             events.writeText("")
             executable("systemctl", """
@@ -35,7 +42,9 @@ class ServerUpdateSafetyTest {
                 printf '%s\n' "${'$'}1" >> '${events.path}'
                 case "${'$'}1" in
                   is-active) [ -f '${active.path}' ] ;;
-                  is-enabled) exit 0 ;;
+                  is-enabled) [ -f '${paths.unit}' ] ;;
+                  show) if [ -f '${paths.unit}' ]; then echo loaded; else echo not-found; fi ;;
+                  disable) touch '${root.path}/disabled' ;;
                   stop) rm -f '${active.path}'; if [ -d '${paths.config}' ]; then printf 'flushed-stats' > '${paths.config}/server.log'; fi ;;
                   start|restart) [ "${'$'}{FAIL_START:-0}" = 0 ] || exit 1; touch '${active.path}' ;;
                   *) exit 0 ;;
@@ -85,6 +94,13 @@ class ServerUpdateSafetyTest {
         override fun close() { root.deleteRecursively() }
     }
 
+    @Test fun `another clients owner and outbound forms are never uploaded after update or restore`() {
+        assertFalse(shouldInitializeServerProfilesAfterDeploy(DeployMode.PreserveData, false))
+        for (mode in DeployMode.entries) assertFalse(shouldInitializeServerProfilesAfterDeploy(mode, true))
+        assertTrue(shouldInitializeServerProfilesAfterDeploy(DeployMode.FreshInstall, false))
+        assertTrue(shouldInitializeServerProfilesAfterDeploy(DeployMode.ResetAll, false))
+    }
+
     @Test fun `stable preparation stops daemon and includes its last flushed data`() = Host().use { host ->
         val result = host.prepare()
         assertEquals(result.second, 0, result.first)
@@ -95,6 +111,58 @@ class ServerUpdateSafetyTest {
         assertTrue(File(host.paths.backup, "checksums").isFile)
     }
 
+    @Test fun `verified update of deliberately stopped service can finalize without starting it`() = Host().use { host ->
+        host.active.delete()
+        assertEquals(0, host.prepare().first)
+        File(host.paths.binary).writeText("#!/bin/sh\necho $SERVER_UPDATE_TARGET_VERSION\n")
+        val result = host.run(cleanupServerUpdateBackupScript(host.paths, host.attempt, allowStopped = true))
+        assertEquals(result.second, 0, result.first)
+        assertFalse(host.active.exists())
+        assertFalse(File(host.paths.backup).exists())
+    }
+
+    @Test fun `manual owner introduced after inspection prevents any service stop`() = Host().use { host ->
+        File(host.paths.manualTransaction).writeText("pending")
+        val result = host.prepare()
+        assertNotEquals(0, result.first)
+        assertTrue(host.active.exists())
+        assertFalse(File(host.paths.backup).exists())
+        assertFalse(host.events.readText().lineSequence().any { it == "stop" })
+    }
+
+    @Test fun `newer server and future ownership contract cannot be silently downgraded`() = Host().use { host ->
+        File(host.paths.binary).writeText("#!/bin/sh\necho ${SERVER_UPDATE_TARGET_VERSION + 1}\n")
+        assertNotEquals(0, host.prepare().first)
+        assertTrue(host.active.exists())
+        File(host.paths.binary).writeText(OLD_BINARY)
+        File(host.paths.unit).writeText(OLD_UNIT.replace("compatibility: 1", "compatibility: 2") + "# wdtt0\n")
+        assertNotEquals(0, host.prepare().first)
+        assertTrue(host.active.exists())
+        assertFalse(File(host.paths.backup).exists())
+    }
+
+    @Test fun `marked handoff unit needs no incidental interface name to allow update`() = Host().use { host ->
+        assertFalse(OLD_UNIT.contains("wdtt0"))
+        assertEquals(0, host.prepare().first)
+    }
+
+    @Test fun `explicit incomplete recovery still rejects a newly foreign unit`() = Host().use { host ->
+        File(host.paths.unit).writeText("[Service]\nExecStart=/usr/bin/foreign\n")
+        val result = host.run(prepareServerUpdateRollbackScript(host.paths, host.attempt, allowIncomplete = true))
+        assertNotEquals(0, result.first)
+        assertTrue(host.active.exists())
+        assertFalse(File(host.paths.backup).exists())
+    }
+
+    @Test fun `explicit incomplete recovery can prepare its marked partial installation`() = Host().use { host ->
+        File(host.paths.binary).delete()
+        File(host.paths.unit).writeText("# Managed by WDTT Plus Android deploy\n# WDTT deploy compatibility: 1\n")
+        val result = host.run(prepareServerUpdateRollbackScript(host.paths, host.attempt, allowIncomplete = true))
+        assertEquals(result.second, 0, result.first)
+        assertTrue(host.probe() is ServerUpdateRollbackState.PreparedValid)
+        assertEquals("synthetic-key", File(host.paths.backup, "config/wg-keys.dat").readText())
+    }
+
     @Test fun `copy failure resumes old service and preserves partial copy away from active path`() = Host().use { host ->
         val result = host.prepare("FAIL_CP" to "1")
         assertNotEquals(0, result.first)
@@ -103,7 +171,7 @@ class ServerUpdateSafetyTest {
         assertFalse(File(host.paths.backup).exists())
         val archive = host.root.listFiles()!!.single { it.name.startsWith("backup.incomplete.") }
         assertEquals("preparation_failed\n", File(archive, "copy/state").readText())
-        assertEquals("old-server", File(host.paths.binary).readText())
+        assertEquals(OLD_BINARY, File(host.paths.binary).readText())
         assertEquals(0, host.prepare().first)
     }
 
@@ -171,7 +239,7 @@ class ServerUpdateSafetyTest {
         val result = host.run(archiveLegacyUpdatePreparationScript(host.paths))
         assertEquals(result.second, 0, result.first)
         assertTrue(host.active.exists())
-        assertEquals("old-server", File(host.paths.binary).readText())
+        assertEquals(OLD_BINARY, File(host.paths.binary).readText())
         assertEquals(ServerUpdateRollbackState.None, host.probe())
         val archive = host.root.listFiles()!!.single { it.name.startsWith("backup.incomplete.") }
         assertEquals("evidence", File(archive, "copy/config/partial").readText())
@@ -198,8 +266,8 @@ class ServerUpdateSafetyTest {
         val result = host.run(rollbackServerUpdateScript(host.paths, host.attempt))
         assertEquals(result.second, 0, result.first)
         assertTrue(host.active.exists())
-        assertEquals("old-server", File(host.paths.binary).readText())
-        assertEquals("old-unit", File(host.paths.unit).readText())
+        assertEquals(OLD_BINARY, File(host.paths.binary).readText())
+        assertEquals(OLD_UNIT, File(host.paths.unit).readText())
         assertEquals("kept", File(host.paths.config, "nested/settings with spaces").readText())
         assertFalse(File(host.paths.config, "added-by-install").exists())
         assertEquals(ServerUpdateRollbackState.None, host.probe())
@@ -233,7 +301,7 @@ class ServerUpdateSafetyTest {
         host.active.writeText("active")
         File(host.paths.binary).writeText("new-server")
         val result = host.run(cleanupServerUpdateBackupScript(host.paths, host.attempt), "FAIL_CLEANUP" to "1")
-        assertNotEquals(0, result.first)
+        assertEquals(result.second, 0, result.first)
         assertTrue(host.active.exists())
         assertEquals("new-server", File(host.paths.binary).readText())
         assertEquals(ServerUpdateRollbackState.None, host.probe())

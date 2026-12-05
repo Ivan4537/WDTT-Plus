@@ -37,6 +37,7 @@ type adminResponse struct {
 }
 
 type adminClientState struct {
+	Limits         ClientLimits             `json:"limits"`
 	Version        int                      `json:"version"`
 	Password       string                   `json:"password"`
 	DownBytes      int64                    `json:"down_bytes"`
@@ -86,6 +87,7 @@ type adminLiveSnapshot struct {
 }
 
 type adminServerInfo struct {
+	ClientLimitsVersion    int                `json:"client_limits_version"`
 	WDTTPlusVersion        string             `json:"wdtt_plus_version"`
 	BinarySHA256           string             `json:"binary_sha256,omitempty"`
 	WGBackend              string             `json:"wg_backend,omitempty"`
@@ -93,6 +95,7 @@ type adminServerInfo struct {
 	PublicIP               string             `json:"public_ip,omitempty"`
 	EffectivePublic        string             `json:"effective_public_ip,omitempty"`
 	DNS                    string             `json:"dns,omitempty"`
+	SettingsRevision       string             `json:"settings_revision,omitempty"`
 	DefaultPorts           string             `json:"default_ports"`
 	MaxPasswords           int                `json:"max_passwords"`
 	MaxWorkersPerAccess    int                `json:"max_workers_per_access"`
@@ -183,6 +186,8 @@ type adminDeviceInfo struct {
 }
 
 type adminPasswordInfo struct {
+	Limits          ClientLimits       `json:"limits"`
+	Revision        string             `json:"revision,omitempty"`
 	Password        string             `json:"password"`
 	Label           string             `json:"label,omitempty"`
 	VkHash          string             `json:"vk_hash,omitempty"`
@@ -269,6 +274,26 @@ func runAdminCLI(args []string) int {
 		return 0
 	}
 
+	unlock, err := guardAdminCommand(*configDir, rest)
+	if err != nil {
+		writeAdminError(err)
+		return 1
+	}
+	defer unlock()
+	if !adminCommandReadOnly(rest) {
+		unlockDatabase, err := lockDatabaseWriter(*configDir)
+		if err != nil {
+			writeAdminError(err)
+			return 1
+		}
+		defer unlockDatabase()
+		conn, err := net.DialTimeout("unix", adminSocketPath(*configDir), time.Second)
+		if err == nil {
+			conn.Close()
+			writeAdminError(newAdminCommandError("server_running", "Изменение базы через --offline запрещено при работающей службе. Используйте обычную команду управления."))
+			return 1
+		}
+	}
 	loaded, err := readAdminDB(*configDir)
 	if err != nil {
 		writeAdminError(err)
@@ -278,7 +303,7 @@ func runAdminCLI(args []string) int {
 		writeAdminError(errors.New("главный пароль администратора не совпадает"))
 		return 1
 	}
-	response, err := executeAdminCommand(*configDir, loaded, rest, nil, false)
+	response, err := executeAdminCommandGuarded(*configDir, loaded, rest, nil, false)
 	if err != nil {
 		writeAdminError(err)
 		return 1
@@ -322,6 +347,15 @@ func readAdminPasswordLine(reader io.Reader) (string, error) {
 }
 
 func executeAdminCommand(configDir string, loaded *Database, rest []string, wgDev wgDevice, live bool) (adminResponse, error) {
+	unlock, err := guardAdminCommand(configDir, rest)
+	if err != nil {
+		return adminResponse{}, err
+	}
+	defer unlock()
+	return executeAdminCommandGuarded(configDir, loaded, rest, wgDev, live)
+}
+
+func executeAdminCommandGuarded(configDir string, loaded *Database, rest []string, wgDev wgDevice, live bool) (adminResponse, error) {
 	var response adminResponse
 	var err error
 	snapshot := captureAdminLiveSnapshot(loaded, rest)
@@ -363,6 +397,8 @@ func executeAdminCommand(configDir string, loaded *Database, rest []string, wgDe
 		response, err = adminSetPasswordPorts(configDir, loaded, rest[1:])
 	case "set-password":
 		response, err = adminSetPassword(configDir, loaded, rest[1:])
+	case "set-client-limits":
+		response, err = adminSetClientLimits(configDir, loaded, rest[1:])
 	case "update-client":
 		response, err = adminUpdateClient(configDir, loaded, rest[1:])
 	case "set-dns":
@@ -1002,6 +1038,7 @@ func buildAdminServerInfo(configDir string, loaded *Database) *adminServerInfo {
 	maxWorkersPerAccess, maxClientMbps := configuredAccessRuntimeLimits()
 	udpWriteStats := currentOpportunisticUDPWriteStats()
 	return &adminServerInfo{
+		ClientLimitsVersion:    2,
 		WDTTPlusVersion:        wdttServerVersion,
 		BinarySHA256:           runningBinarySHA256(),
 		WGBackend:              activeWGBackend.Load(),
@@ -1009,6 +1046,7 @@ func buildAdminServerInfo(configDir string, loaded *Database) *adminServerInfo {
 		PublicIP:               loaded.PublicIP,
 		EffectivePublic:        effectivePublic,
 		DNS:                    loaded.DNS,
+		SettingsRevision:       adminSettingsRevision(loaded),
 		DefaultPorts:           loaded.DefaultPorts,
 		MaxPasswords:           loaded.MaxPasswords,
 		MaxWorkersPerAccess:    maxWorkersPerAccess,
@@ -1095,7 +1133,8 @@ func adminExportClientState(configDir string, loaded *Database, args []string) (
 		return adminResponse{}, err
 	}
 	state := &adminClientState{
-		Version:        1,
+		Limits:         entry.Limits,
+		Version:        clientStateVersion(entry.Limits),
 		Password:       password,
 		DownBytes:      entry.DownBytes,
 		UpBytes:        entry.UpBytes,
@@ -1150,19 +1189,23 @@ func adminImportClientState(configDir string, loaded *Database, args []string) (
 	if err := validateAdminClientState(&state, strings.TrimSpace(*password)); err != nil {
 		return adminResponse{}, err
 	}
-	if entry.DeviceID != "" || entry.DownBytes != 0 || entry.UpBytes != 0 ||
+	if entry.DeviceID != "" || entry.DownBytes != 0 || entry.UpBytes != 0 || entry.Limits.UsedBytes > state.Limits.UsedBytes ||
 		len(entry.Traffic) != 0 || len(entry.BindHistory) != 0 {
 		return adminResponse{}, newAdminCommandError(
 			"target_not_empty",
 			"целевой клиент уже содержит устройство или статистику",
 		)
 	}
+	previousLimits := entry.Limits
 	previousDown := entry.DownBytes
 	previousUp := entry.UpBytes
 	previousTraffic := append([]TrafficBucket(nil), entry.Traffic...)
 	previousImports := cloneTrafficImports(entry.TrafficImports)
 	previousHistory := append([]BindHistoryEntry(nil), entry.BindHistory...)
 
+	entry.Limits = state.Limits
+	entry.Limits.QuotaHeld = false
+	entry.Limits.checkpoint()
 	entry.DownBytes = state.DownBytes
 	entry.UpBytes = state.UpBytes
 	entry.Traffic = append([]TrafficBucket(nil), state.Traffic...)
@@ -1173,12 +1216,16 @@ func adminImportClientState(configDir string, loaded *Database, args []string) (
 	entry.TrafficImports[key] = TrafficImport{AppliedAt: time.Now().Unix()}
 	entry.BindHistory = append([]BindHistoryEntry(nil), state.BindHistory...)
 	if err := saveAdminDB(configDir, loaded); err != nil {
+		entry.Limits = previousLimits
 		entry.DownBytes = previousDown
 		entry.UpBytes = previousUp
 		entry.Traffic = previousTraffic
 		entry.TrafficImports = previousImports
 		entry.BindHistory = previousHistory
 		return adminResponse{}, err
+	}
+	if loaded == db {
+		syncClientLimitsLocked(strings.TrimSpace(*password), entry)
 	}
 	return adminResponse{
 		OK:       true,
@@ -1189,8 +1236,14 @@ func adminImportClientState(configDir string, loaded *Database, args []string) (
 }
 
 func validateAdminClientState(state *adminClientState, password string) error {
-	if state == nil || state.Version != 1 || state.Password != password {
+	if state == nil || (state.Version != 1 && state.Version != 2) || state.Password != password {
 		return errors.New("состояние клиента относится к другому паролю или версии")
+	}
+	if state.Version < clientStateVersion(state.Limits) {
+		return errors.New("направленные квоты требуют версию состояния 2")
+	}
+	if err := state.Limits.validate(); err != nil {
+		return err
 	}
 	if state.DownBytes < 0 || state.UpBytes < 0 {
 		return errors.New("счётчики состояния клиента не могут быть отрицательными")
@@ -1209,7 +1262,7 @@ func validateAdminClientState(state *adminClientState, password string) error {
 	}
 	for key, imported := range state.TrafficImports {
 		if strings.TrimSpace(key) == "" || len(key) > 160 ||
-			imported.DownBytes < 0 || imported.UpBytes < 0 || imported.AppliedAt < 0 {
+			imported.DownBytes < 0 || imported.UpBytes < 0 || imported.QuotaBytes < 0 || imported.QuotaBytes > maxClientCounterBytes || imported.DownloadQuotaBytes < 0 || imported.UploadQuotaBytes < 0 || imported.DownloadQuotaBytes > imported.QuotaBytes || imported.UploadQuotaBytes > imported.QuotaBytes-imported.DownloadQuotaBytes || imported.AppliedAt < 0 {
 			return errors.New("история учёта перенесённого трафика повреждена")
 		}
 	}
@@ -1240,6 +1293,8 @@ func buildAdminPasswordInfo(loaded *Database, password string, entry *PasswordEn
 	if strings.TrimSpace(entry.Ports) != "" {
 		info.Ports = entry.Ports
 	}
+	info.Limits = adminClientLimits(entry.Limits)
+	info.Revision = adminClientRevision(entry)
 	info.Label = entry.Label
 	info.VkHash = entry.VkHash
 	info.ExpiresAt = entry.ExpiresAt
@@ -1333,8 +1388,16 @@ func adminCreatePassword(configDir string, loaded *Database, args []string) (adm
 	purgeAfter := fs.Int64(
 		"purge-after",
 		0,
-		"не удалять истёкшую запись до unix timestamp",
+		"дата автоматического удаления unix, 0 = хранить до ручного удаления",
 	)
+	quota, down, up := clientLimitsCreateFlags(fs)
+	mode := fs.String("quota-mode", "total", "total или split")
+	dq := fs.Int64("download-quota-bytes", 0, "квота скачивания")
+	uq := fs.Int64("upload-quota-bytes", 0, "квота отдачи")
+	du := fs.Int64("download-used-bytes", 0, "расход скачивания")
+	uu := fs.Int64("upload-used-bytes", 0, "расход отдачи")
+	quotaUsed := fs.Int64("quota-used-bytes", 0, "расход квоты переносимого клиента")
+	quotaHeld := fs.Bool("quota-hold", false, "приостановить расход на время переноса")
 	deactivated := fs.Bool("deactivated", false, "создать клиента отключённым")
 	if err := fs.Parse(args); err != nil {
 		return adminResponse{}, err
@@ -1342,6 +1405,11 @@ func adminCreatePassword(configDir string, loaded *Database, args []string) (adm
 	if *days < 0 || *days > 365 {
 		return adminResponse{}, errors.New("days должен быть 0..365")
 	}
+	limits := ClientLimits{QuotaMode: *mode, DownloadQuotaBytes: *dq, UploadQuotaBytes: *uq, DownloadUsedBytes: *du, UploadUsedBytes: *uu, DownloadReservedBytes: *du, UploadReservedBytes: *uu, QuotaBytes: *quota, DownloadKbps: *down, UploadKbps: *up, UsedBytes: *quotaUsed, ReservedBytes: *quotaUsed, QuotaHeld: *quotaHeld}
+	if err := limits.validate(); err != nil {
+		return adminResponse{}, err
+	}
+	limits.recordCreation()
 	cleanupExpiredPasswordsAdmin(loaded)
 	if len(loaded.Passwords) >= loaded.MaxPasswords {
 		return adminResponse{}, newAdminCommandError("capacity_full", fmt.Sprintf("лимит клиентов: максимум %d", loaded.MaxPasswords))
@@ -1391,6 +1459,7 @@ func adminCreatePassword(configDir string, loaded *Database, args []string) (adm
 		return adminResponse{}, errors.New("не удалось создать уникальный пароль")
 	}
 	entry := &PasswordEntry{
+		Limits:        limits,
 		Label:         normalizePasswordLabel(*label),
 		VkHash:        normalizedHash,
 		Ports:         normalizedPorts,
@@ -1650,7 +1719,7 @@ func adminSetPasswordExpiry(configDir string, loaded *Database, args []string) (
 		newPurgeAfter = *purgeAfter
 	} else {
 		oldRetentionDuration := entry.PurgeAfter - entry.ExpiresAt
-		if newExpiresAt > 0 && entry.ExpiresAt > 0 && oldRetentionDuration > 0 {
+		if newExpiresAt > 0 && entry.ExpiresAt > 0 && entry.PurgeAfter > 0 && oldRetentionDuration >= 0 {
 			newPurgeAfter = newExpiresAt + oldRetentionDuration
 			if newPurgeAfter < newExpiresAt {
 				return adminResponse{}, errors.New("срок хранения выходит за допустимый диапазон")
@@ -1770,6 +1839,11 @@ func adminSetPasswordPorts(configDir string, loaded *Database, args []string) (a
 	return adminResponse{OK: true, Message: "Порты ссылки обновлены", Server: buildAdminServerInfo(configDir, loaded), Password: ptrAdminPasswordInfo(buildAdminPasswordInfo(loaded, *password, entry))}, nil
 }
 
+func adminClientRevision(entry *PasswordEntry) string {
+	data, _ := json.Marshal([]any{entry.Label, entry.VkHash, entry.Ports})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 func adminUpdateClient(configDir string, loaded *Database, args []string) (adminResponse, error) {
 	fs := flag.NewFlagSet("update-client", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -1777,12 +1851,16 @@ func adminUpdateClient(configDir string, loaded *Database, args []string) (admin
 	label := fs.String("label", "", "название")
 	hash := fs.String("vk-hash", "", "VK-хеш или ссылка")
 	ports := fs.String("ports", "", "DTLS,WG,TUN")
+	expected := fs.String("expected-client", "", "редакция данных из предыдущего чтения")
 	if err := fs.Parse(args); err != nil {
 		return adminResponse{}, err
 	}
 	entry, err := requireAdminPassword(loaded, *password)
 	if err != nil {
 		return adminResponse{}, err
+	}
+	if *expected != "" && *expected != adminClientRevision(entry) {
+		return adminResponse{}, newAdminCommandError("state_conflict", "Данные клиента уже изменены в другом приложении. Откройте карточку заново. Эта команда данные не меняла.")
 	}
 	normalizedHash := ""
 	if strings.TrimSpace(*hash) != "" {
@@ -1879,6 +1957,13 @@ func adminSetPublicIP(configDir string, loaded *Database, args []string) (adminR
 	return adminResponse{OK: true, Message: message, Server: buildAdminServerInfo(configDir, loaded)}, nil
 }
 
+// Check an opaque settings token under dbMutex. Telemetry and client-list
+// changes do not invalidate a settings form opened on another device.
+func adminSettingsRevision(loaded *Database) string {
+	data, _ := json.Marshal([]any{loaded.DNS, loaded.MaxPasswords, loaded.DefaultPorts, loaded.PublicIP})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 func adminUpdateSettings(configDir string, loaded *Database, args []string) (adminResponse, error) {
 	fs := flag.NewFlagSet("update-settings", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -1886,8 +1971,12 @@ func adminUpdateSettings(configDir string, loaded *Database, args []string) (adm
 	limit := fs.Int("limit", 0, "лимит клиентов")
 	ports := fs.String("ports", "", "стандартные порты ссылок")
 	publicHost := fs.String("public-ip", "auto", "домен, IP или автоматическое определение (`auto`)")
+	expected := fs.String("expected-settings", "", "редакция настроек из предыдущего чтения")
 	if err := fs.Parse(args); err != nil {
 		return adminResponse{}, err
+	}
+	if *expected != "" && *expected != adminSettingsRevision(loaded) {
+		return adminResponse{}, newAdminCommandError("state_conflict", "Настройки уже изменены в другом приложении или установщике. Откройте их заново и повторите нужные изменения. Эта команда данные не меняла.")
 	}
 	normalizedDNS, err := normalizeDNSInput(*dns)
 	if err != nil {
@@ -2039,9 +2128,9 @@ func adminRefreshPublicIP(configDir string, loaded *Database, live bool) (adminR
 func adminCleanupExpired(configDir string, loaded *Database, wgDev wgDevice, live bool) (adminResponse, error) {
 	removed := 0
 	if live {
-		removed = cleanupExpiredPasswordsLocked(wgDev)
+		removed = cleanupExpiredPasswordsManuallyLocked(wgDev)
 	} else {
-		removed = cleanupExpiredPasswordsAdmin(loaded)
+		removed = cleanupExpiredPasswordsManuallyAdminAt(loaded, time.Now().Unix())
 	}
 	if removed > 0 {
 		if err := saveAdminDB(configDir, loaded); err != nil {
@@ -2105,6 +2194,9 @@ func adminMergeClientTraffic(configDir string, loaded *Database, args []string) 
 	operationID := fs.String("operation-id", "", "уникальный идентификатор переноса")
 	downBytes := fs.Int64("down-bytes", 0, "скачано на другом сервере")
 	upBytes := fs.Int64("up-bytes", 0, "отдано на другом сервере")
+	quotaBytes := fs.Int64("quota-used-bytes", 0, "дополнительный расход квоты")
+	quotaDown := fs.Int64("download-used-bytes", 0, "дополнительный расход скачивания")
+	quotaUp := fs.Int64("upload-used-bytes", 0, "дополнительный расход отдачи")
 	if err := fs.Parse(args); err != nil {
 		return adminResponse{}, err
 	}
@@ -2112,7 +2204,7 @@ func adminMergeClientTraffic(configDir string, loaded *Database, args []string) 
 	if key == "" || len(key) > 160 {
 		return adminResponse{}, errors.New("operation-id должен содержать 1..160 символов")
 	}
-	if *downBytes < 0 || *upBytes < 0 {
+	if *downBytes < 0 || *upBytes < 0 || *quotaBytes < 0 || *quotaBytes > maxClientCounterBytes || *quotaDown < 0 || *quotaUp < 0 || *quotaDown > *quotaBytes || *quotaUp > *quotaBytes-*quotaDown {
 		return adminResponse{}, errors.New("счётчики трафика не могут быть отрицательными")
 	}
 	entry, err := requireAdminPassword(loaded, strings.TrimSpace(*password))
@@ -2123,7 +2215,7 @@ func adminMergeClientTraffic(configDir string, loaded *Database, args []string) 
 		entry.TrafficImports = make(map[string]TrafficImport)
 	}
 	if previous, exists := entry.TrafficImports[key]; exists {
-		if previous.DownBytes != *downBytes || previous.UpBytes != *upBytes {
+		if previous.DownBytes != *downBytes || previous.UpBytes != *upBytes || previous.QuotaBytes != *quotaBytes || previous.DownloadQuotaBytes != *quotaDown || previous.UploadQuotaBytes != *quotaUp {
 			return adminResponse{}, errors.New("этот operation-id уже применён с другими значениями")
 		}
 		return adminResponse{
@@ -2135,6 +2227,19 @@ func adminMergeClientTraffic(configDir string, loaded *Database, args []string) 
 			),
 		}, nil
 	}
+	previous := *entry
+	previous.TrafficImports = cloneTrafficImports(entry.TrafficImports)
+	previous.Traffic = append([]TrafficBucket(nil), entry.Traffic...)
+	if *quotaBytes > maxClientCounterBytes-entry.Limits.UsedBytes {
+		return adminResponse{}, errors.New("переполнение расхода квоты")
+	}
+	entry.Limits.UsedBytes += *quotaBytes
+	entry.Limits.DownloadUsedBytes += *quotaDown
+	entry.Limits.UploadUsedBytes += *quotaUp
+	entry.Limits.checkpoint()
+	if entry.Limits.exhausted() && !previous.Limits.exhausted() {
+		entry.Limits.event("quota_exhausted", "warning")
+	}
 	entry.DownBytes += *downBytes
 	entry.UpBytes += *upBytes
 	entry.Traffic = addTrafficBucket(
@@ -2144,11 +2249,14 @@ func adminMergeClientTraffic(configDir string, loaded *Database, args []string) 
 		*upBytes,
 	)
 	entry.TrafficImports[key] = TrafficImport{
+		QuotaBytes:         *quotaBytes,
+		DownloadQuotaBytes: *quotaDown, UploadQuotaBytes: *quotaUp,
 		DownBytes: *downBytes,
 		UpBytes:   *upBytes,
 		AppliedAt: time.Now().Unix(),
 	}
 	if err := saveAdminDB(configDir, loaded); err != nil {
+		*entry = previous
 		return adminResponse{}, err
 	}
 	return adminResponse{
@@ -2192,10 +2300,18 @@ func cleanupExpiredPasswordsAdmin(loaded *Database) int {
 }
 
 func cleanupExpiredPasswordsAdminAt(loaded *Database, nowUnix int64) int {
+	return cleanupPasswordsAdminAt(loaded, nowUnix, isPasswordPurgeableAt)
+}
+
+func cleanupExpiredPasswordsManuallyAdminAt(loaded *Database, nowUnix int64) int {
+	return cleanupPasswordsAdminAt(loaded, nowUnix, isPasswordManuallyCleanableAt)
+}
+
+func cleanupPasswordsAdminAt(loaded *Database, nowUnix int64, shouldRemove func(*PasswordEntry, int64) bool) int {
 	removed := 0
 	deviceCandidates := make(map[string]struct{})
 	for password, entry := range loaded.Passwords {
-		if isPasswordPurgeableAt(entry, nowUnix) {
+		if shouldRemove(entry, nowUnix) {
 			if entry != nil && entry.DeviceID != "" {
 				markActiveBindUnbound(entry, entry.DeviceID, nowUnix)
 				deviceCandidates[entry.DeviceID] = struct{}{}

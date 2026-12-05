@@ -33,6 +33,7 @@ import android.os.Build
 import java.util.UUID
 
 internal const val DEFAULT_SLEEP_PAUSE_DELAY_MINUTES = 5
+internal const val VPN_PROFILE_COUNT = 3
 internal const val MIN_SLEEP_PAUSE_DELAY_MINUTES = 0
 internal const val MAX_SLEEP_PAUSE_DELAY_MINUTES = 24 * 60
 
@@ -144,7 +145,7 @@ data class WdttDeepLinkValidation(
                 if (parts.hashes.isBlank()) {
                     append("Ссылка wdtt:// распознана. Добавьте свой VK-хеш перед запуском соединения.")
                 } else {
-                    append("Ссылка wdtt:// корректна. WDTT Plus сможет использовать эти данные для подключения.")
+                    append("Ссылка wdtt:// корректна. TARVIS сможет использовать эти данные для подключения.")
                 }
                 parts?.profileName?.takeIf { it.isNotBlank() }?.let {
                     append("\nНазвание профиля: «")
@@ -375,6 +376,7 @@ data class ActiveTunnelProfileUiSnapshot(
     val proxyAuthEnabled: Boolean = false,
     val proxyUsername: String = "",
     val proxyPassword: String = "",
+    val uiSettingRevision: Long = 0L,
 )
 
 data class ActiveTunnelAccessUiSnapshot(
@@ -429,7 +431,7 @@ object WdttDeepLink {
         if (clean.isBlank()) {
             return WdttDeepLinkValidation(
                 parts = null,
-                errors = listOf("Ссылка пустая. Вставьте ссылку WDTT нового или старого формата.")
+                errors = listOf("Ссылка пустая. Вставьте ссылку TARVIS нового или старого формата.")
             )
         }
 
@@ -492,7 +494,7 @@ object WdttDeepLink {
             if (invalidHashesProvided) {
                 errors += "VK-хеш содержит недопустимые символы. Используйте латинские буквы, цифры, _ и - либо ссылку VK-звонка."
             } else if (allowMissingHashes) {
-                warnings += "VK-хеши ещё не заполнены. Добавьте их в WDTT Plus перед запуском соединения."
+                warnings += "VK-хеши ещё не заполнены. Добавьте их в TARVIS перед запуском соединения."
             } else {
                 errors += "Нет рабочего VK-хеша. Нужен хеш из латинских букв, цифр, _ или - либо ссылка VK-звонка."
             }
@@ -600,12 +602,28 @@ class SettingsStore(context: Context) {
     private val appContext = context.applicationContext
     private val sharedPreferences = obtainSharedPreferences(appContext)
     private val storeScope = sharedPreferences.scope
+    internal val uiSettingWriteScope = CoroutineScope(storeScope.coroutineContext + Dispatchers.Main.immediate)
     private val preferencesState: StateFlow<Preferences?> = sharedPreferences.state
     private val preferencesFlow: Flow<Preferences> = preferencesState.filterNotNull()
     private val _settingsReady = MutableStateFlow(false)
     val settingsReady: StateFlow<Boolean> = _settingsReady.asStateFlow()
 
     companion object {
+        internal fun requireBoundRemoteUpdate(
+            prefs: Preferences,
+            profile: Int,
+            delivery: RemoteDocumentDelivery,
+        ) {
+            val binding = prefs[getProfileKey(ACCESS_LIFECYCLE_BINDING, profile)].orEmpty()
+            require(
+                delivery.kind == RemoteDocumentKind.UPDATE && delivery.binding.isNotBlank() &&
+                    delivery.binding in setOf(
+                        binding, prefs[getProfileKey(REMOTE_DOCUMENT_BINDING, profile)].orEmpty(),
+                    ) &&
+                    (!delivery.access.available || delivery.access.binding == binding)
+            ) { "Профиль изменился. Обновление относится к другому подключению." }
+        }
+
         private val Context.dataStore by preferencesDataStore(
             name = "settings",
         )
@@ -633,6 +651,10 @@ class SettingsStore(context: Context) {
             }
         private val ACTIVE_PROFILE = intPreferencesKey("active_profile")
         private val ACTIVE_TUNNEL_PROFILE = intPreferencesKey("active_tunnel_profile")
+        private val RESTORE_AFTER_BOOT = booleanPreferencesKey("restore_after_boot")
+        private val BOOT_RESTORE_MODE = intPreferencesKey("boot_restore_mode")
+        private val PERIODIC_RESTART_MINUTES = intPreferencesKey("periodic_restart_minutes")
+        private val PERIODIC_RESTART_ENABLED = booleanPreferencesKey("periodic_restart_enabled")
         private val PROFILE_NAME = stringPreferencesKey("profile_name")
         private val SHOW_SYSTEM_APPS = booleanPreferencesKey("show_system_apps")
         private val LOGGING_ENABLED = booleanPreferencesKey("logging_enabled")
@@ -688,6 +710,8 @@ class SettingsStore(context: Context) {
             stringPreferencesKey("profile_exchange_action_label")
         private val PROFILE_EXCHANGE_ACTION_MESSAGE =
             stringPreferencesKey("profile_exchange_action_message")
+        private val PROFILE_EXCHANGE_ACTION_HELP =
+            stringPreferencesKey("profile_exchange_action_help")
         private val PROFILE_EXCHANGE_ACTION_AVAILABLE =
             booleanPreferencesKey("profile_exchange_action_available")
         private val CACHED_ACTION_PAYLOAD_ENCRYPTED =
@@ -735,6 +759,8 @@ class SettingsStore(context: Context) {
             longPreferencesKey("access_action_launched_at")
         private val PROFILE_MAX_WORKERS = intPreferencesKey("profile_max_workers")
         private val PROFILE_WORKER_LIMIT_SEEN = intPreferencesKey("profile_worker_limit_seen")
+        // Legacy once-per-profile marker: keep only so profile reset removes old versions' data.
+        private val VK_ACCOUNT_POWER_WARNING_SEEN = booleanPreferencesKey("vk_account_power_warning_seen")
         private val VK_HASH_NEXT_SLOT = intPreferencesKey("vk_hash_next_slot")
         private val WORKERS_PER_HASH = intPreferencesKey("workers_per_hash")
         private val PROTOCOL = stringPreferencesKey("protocol")
@@ -865,7 +891,6 @@ class SettingsStore(context: Context) {
         private val INTERFACE_ROLE_BEFORE_REMOTE_PROFILE =
             stringPreferencesKey("interface_role_before_remote_profile")
         private val PERMISSION_ONBOARDING_COMPLETE = booleanPreferencesKey("permission_onboarding_complete")
-        private const val VPN_PROFILE_COUNT = 3
 
         private val PROFILE_STRING_KEYS: List<Preferences.Key<String>> = listOf(
             TRANSPORT_EXPERIMENT,
@@ -884,6 +909,7 @@ class SettingsStore(context: Context) {
             PROFILE_EXCHANGE_ACTION_TOKEN_ENCRYPTED,
             PROFILE_EXCHANGE_ACTION_LABEL,
             PROFILE_EXCHANGE_ACTION_MESSAGE,
+            PROFILE_EXCHANGE_ACTION_HELP,
             CACHED_ACTION_PAYLOAD_ENCRYPTED,
             CACHED_ACTION_URL,
             CACHED_ACTION_FALLBACK,
@@ -988,6 +1014,7 @@ class SettingsStore(context: Context) {
             ACCESS_CONTINUATION_EXPIRES_AT,
         )
         private val PROFILE_BOOLEAN_KEYS: List<Preferences.Key<Boolean>> = listOf(
+            VK_ACCOUNT_POWER_WARNING_SEEN,
             MANUAL_PORTS_ENABLED,
             NO_DTLS,
             NO_DNS,
@@ -1030,6 +1057,30 @@ class SettingsStore(context: Context) {
             profilePreferenceKeys(profile).forEach { prefs.remove(it) }
         }
 
+        internal fun applyVkHashesToProfilePreferences(
+            prefs: MutablePreferences,
+            profile: Int,
+            hashes: List<String>,
+            expectedProfile: LocalContinuationProfile? = null,
+        ): Boolean {
+            require(profile in 0 until VPN_PROFILE_COUNT)
+            require(hashes.size in 1..4 && hashes.all(VkJoinLink::isValidHash))
+            if (expectedProfile != null &&
+                (expectedProfile.index != profile || resolveLocalContinuationProfile(prefs, profile) != expectedProfile)) return false
+            if (prefs[getProfileKey(WDTT_LINK_MODE, profile)] == true) {
+                val parts = requireNotNull(WdttDeepLink.parse(
+                    prefs[getProfileKey(WDTT_LINK, profile)].orEmpty(), allowMissingHashes = true,
+                )) { "Не удалось прочитать ссылку профиля. ВК-хеши не изменены." }
+                prefs[getProfileKey(WDTT_LINK, profile)] = WdttTransferCodec.buildConnectionLink(
+                    parts.copy(hashes = hashes.joinToString(",")),
+                )
+            }
+            prefs[getProfileKey(VK_HASHES, profile)] = hashes.joinToString(",")
+            prefs[getProfileKey(SECONDARY_VK_HASH, profile)] = ""
+            prefs[getProfileKey(PROFILE_VALUES_SYNC_PENDING, profile)] = true
+            return true
+        }
+
         private fun <T> getProfileKey(baseKey: Preferences.Key<T>, profile: Int): Preferences.Key<T> {
             require(profile in 0 until VPN_PROFILE_COUNT)
             if (profile == 0) return baseKey
@@ -1067,6 +1118,26 @@ class SettingsStore(context: Context) {
     // Keep the selected profile responsive while the DataStore write is being flushed. The
     // snapshot still falls back to the persisted value for every other caller.
     private val activeProfileOverride = MutableStateFlow<Int?>(null)
+    private val UI_SETTING_REVISION = longPreferencesKey("ui_setting_revision")
+
+    private suspend fun <T> editUiSetting(change: (androidx.datastore.preferences.core.MutablePreferences) -> T): SavedUiSetting<T> {
+        var saved: SavedUiSetting<T>? = null
+        dataStore.edit { prefs ->
+            val value = change(prefs)
+            val revision = (prefs[UI_SETTING_REVISION] ?: 0L) + 1L
+            prefs[UI_SETTING_REVISION] = revision
+            saved = SavedUiSetting(value, revision)
+        }
+        return checkNotNull(saved)
+    }
+
+    private fun booleanUiSetting(key: Preferences.Key<Boolean>, default: Boolean): StateFlow<SavedUiSetting<Boolean>?> {
+        fun snapshot(prefs: Preferences?) = prefs?.let {
+            SavedUiSetting(it[key] ?: default, it[UI_SETTING_REVISION] ?: 0L)
+        }
+        return preferencesState.map(::snapshot).distinctUntilChanged()
+            .stateIn(storeScope, SharingStarted.Eagerly, snapshot(preferencesState.value))
+    }
 
     val activeProfile: Flow<Int> = preferencesFlow.map { it[ACTIVE_PROFILE] ?: 0 }
     val activeTunnelProfileUiSnapshot: StateFlow<ActiveTunnelProfileUiSnapshot?> =
@@ -1083,6 +1154,7 @@ class SettingsStore(context: Context) {
                     (requestedProfile ?: persistedProfile)
                         .coerceIn(0, VPN_PROFILE_COUNT - 1)
                 ActiveTunnelProfileUiSnapshot(
+                    uiSettingRevision = it[UI_SETTING_REVISION] ?: 0L,
                     profileIndex = profile,
                     profileNames = (0 until VPN_PROFILE_COUNT).map { index ->
                         it[getProfileKey(PROFILE_NAME, index)].orEmpty()
@@ -1272,6 +1344,34 @@ class SettingsStore(context: Context) {
     }
     val showSystemApps: Flow<Boolean> = preferencesFlow.map { it[SHOW_SYSTEM_APPS] ?: false }
     val loggingEnabled: Flow<Boolean> = preferencesFlow.map { it[LOGGING_ENABLED] ?: true }
+    val loggingUiSetting = booleanUiSetting(LOGGING_ENABLED, true)
+    val showSystemAppsUiSetting = booleanUiSetting(SHOW_SYSTEM_APPS, false)
+    val trustedWifiUiSetting = booleanUiSetting(TRUSTED_WIFI_ENABLED, false)
+    private fun bootRestoreMode(prefs: Preferences): BootRestoreMode =
+        resolveBootRestoreMode(prefs[BOOT_RESTORE_MODE], prefs[RESTORE_AFTER_BOOT] ?: false)
+
+    internal val bootRestoreMode: Flow<BootRestoreMode> = preferencesFlow.map(::bootRestoreMode).distinctUntilChanged()
+
+    internal val bootRestoreUiSetting: StateFlow<SavedUiSetting<BootRestoreMode>?> = preferencesState.map { prefs ->
+        prefs?.let { SavedUiSetting(bootRestoreMode(it), it[UI_SETTING_REVISION] ?: 0L) }
+    }.stateIn(storeScope, SharingStarted.Eagerly, preferencesState.value?.let {
+        SavedUiSetting(bootRestoreMode(it), it[UI_SETTING_REVISION] ?: 0L)
+    })
+    val periodicRestartMinutes: Flow<Int> = preferencesFlow.map {
+        periodicRestartSetting(it).effectiveMinutes
+    }.distinctUntilChanged()
+    private fun periodicRestartSetting(prefs: Preferences): PeriodicRestartSetting =
+        resolvePeriodicRestartSetting(prefs[PERIODIC_RESTART_ENABLED], prefs[PERIODIC_RESTART_MINUTES] ?: 0)
+
+    internal val periodicRestartUiSetting: StateFlow<SavedUiSetting<PeriodicRestartSetting>?> = preferencesState.map { prefs ->
+        prefs?.let {
+            SavedUiSetting(periodicRestartSetting(it),
+                it[UI_SETTING_REVISION] ?: 0L)
+        }
+    }.stateIn(storeScope, SharingStarted.Eagerly, preferencesState.value?.let {
+        SavedUiSetting(periodicRestartSetting(it),
+            it[UI_SETTING_REVISION] ?: 0L)
+    })
     val floatingToolbarYFraction: Flow<Float> = preferencesFlow.map { prefs ->
         prefs[FLOATING_TOOLBAR_Y_FRACTION]?.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: -1f
     }
@@ -1723,6 +1823,7 @@ class SettingsStore(context: Context) {
     // ═══ Theme Mode ═══
     val themeMode: Flow<String> = preferencesFlow.map { it[THEME_MODE] ?: "system" }
     val isDynamicColor: Flow<Boolean> = preferencesFlow.map { it[IS_DYNAMIC_COLOR] ?: (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) }
+    val dynamicColorUiSetting = booleanUiSetting(IS_DYNAMIC_COLOR, Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
     val themePalette: Flow<String> = preferencesFlow.map { it[THEME_PALETTE] ?: "indigo" }
 
     // ═══ Fingerprint & Client IDs ═══
@@ -1772,6 +1873,26 @@ class SettingsStore(context: Context) {
     val updateCheckIntervalMinutes: Flow<Int> = preferencesFlow.map {
         normalizeUpdateCheckIntervalMinutes(it[UPDATE_CHECK_INTERVAL_MINUTES] ?: DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES)
     }
+    private fun automaticUpdateSettings(prefs: Preferences) = AutomaticUpdateSettings(
+        intervalMinutes = normalizeUpdateCheckIntervalMinutes(
+            prefs[UPDATE_CHECK_INTERVAL_MINUTES] ?: DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES,
+        ),
+        postponedUntil = prefs[UPDATE_POSTPONE_UNTIL] ?: 0L,
+    )
+    internal val automaticUpdateSettings: StateFlow<AutomaticUpdateSettings?> = preferencesState.map { prefs ->
+        prefs?.let(::automaticUpdateSettings)
+    }.distinctUntilChanged().stateIn(
+        storeScope, SharingStarted.Eagerly, preferencesState.value?.let(::automaticUpdateSettings),
+    )
+    internal val automaticUpdateUiSetting: StateFlow<SavedUiSetting<Boolean>?> = preferencesState.map { prefs ->
+        prefs?.let { SavedUiSetting(automaticUpdateSettings(it).enabled, it[UI_SETTING_REVISION] ?: 0L) }
+    }.stateIn(
+        storeScope, SharingStarted.Eagerly,
+        preferencesState.value?.let { SavedUiSetting(automaticUpdateSettings(it).enabled, it[UI_SETTING_REVISION] ?: 0L) },
+    )
+    internal suspend fun currentAutomaticUpdateSettings(): AutomaticUpdateSettings =
+        automaticUpdateSettings(dataStore.data.first())
+
     val updatePostponeUntil: Flow<Long> = preferencesFlow.map { it[UPDATE_POSTPONE_UNTIL] ?: 0L }
     val updatePostponeVersion: Flow<String> = preferencesFlow.map { it[UPDATE_POSTPONE_VERSION] ?: "" }
     val updateDialogLastShownVersion: Flow<String> = preferencesFlow.map { it[UPDATE_DIALOG_LAST_SHOWN_VERSION] ?: "" }
@@ -1867,10 +1988,9 @@ class SettingsStore(context: Context) {
         }
     }
 
-    suspend fun saveDynamicColor(enabled: Boolean) {
-        dataStore.edit { prefs ->
-            prefs[IS_DYNAMIC_COLOR] = enabled
-        }
+    suspend fun saveDynamicColor(enabled: Boolean): SavedUiSetting<Boolean> = editUiSetting { prefs ->
+        prefs[IS_DYNAMIC_COLOR] = enabled
+        enabled
     }
 
     suspend fun saveThemePalette(palette: String) {
@@ -1893,12 +2013,12 @@ class SettingsStore(context: Context) {
         }
     }
 
-    suspend fun saveCustomVkCredentialsEnabled(enabled: Boolean) {
-        dataStore.edit { prefs ->
-            val profile = prefs[ACTIVE_PROFILE] ?: 0
+    suspend fun saveCustomVkCredentialsEnabled(enabled: Boolean, profileIndex: Int? = null): SavedUiSetting<Boolean> =
+        editUiSetting { prefs ->
+            val profile = (profileIndex ?: prefs[ACTIVE_PROFILE] ?: 0).coerceIn(0, VPN_PROFILE_COUNT - 1)
             prefs[getProfileKey(CUSTOM_VK_CREDENTIALS_ENABLED, profile)] = enabled
+            enabled
         }
-    }
 
     suspend fun saveCustomVkCredentials(clientId: String, clientSecret: String) {
         val normalizedId = normalizeVkClientId(clientId)
@@ -1943,6 +2063,18 @@ class SettingsStore(context: Context) {
             prefs[UPDATE_POSTPONE_UNTIL] = until
         }
     }
+
+    internal suspend fun saveAutomaticUpdatesEnabled(enabled: Boolean): SavedUiSetting<Boolean> =
+        editUiSetting { prefs ->
+            val current = automaticUpdateSettings(prefs)
+            prefs[UPDATE_CHECK_INTERVAL_MINUTES] = if (enabled) {
+                current.intervalMinutes.takeIf { current.enabled } ?: DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES
+            } else {
+                UPDATE_CHECK_NEVER
+            }
+            // Keep the independent 24-hour postponement when switching off or back on.
+            enabled
+        }
 
     suspend fun saveUpdateDialogShown(version: String, shownAt: Long) {
         dataStore.edit { prefs ->
@@ -2069,6 +2201,35 @@ class SettingsStore(context: Context) {
         }
     }
 
+    internal suspend fun saveBootRestoreMode(mode: BootRestoreMode): SavedUiSetting<BootRestoreMode> {
+        val saved = editUiSetting { prefs ->
+            prefs[BOOT_RESTORE_MODE] = mode.storedValue
+            prefs.remove(RESTORE_AFTER_BOOT)
+            mode
+        }
+        if (mode == BootRestoreMode.OFF) TunnelAutomationRuntime.journal(appContext).cancelPendingBootRestore()
+        return saved
+    }
+
+    internal suspend fun savePeriodicRestartSetting(setting: PeriodicRestartSetting): SavedUiSetting<PeriodicRestartSetting> {
+        val saved = editUiSetting { prefs ->
+            resolvePeriodicRestartSetting(setting.enabled, setting.minutes).also {
+                prefs[PERIODIC_RESTART_ENABLED] = it.enabled
+                prefs[PERIODIC_RESTART_MINUTES] = it.minutes
+            }
+        }
+        TunnelAutomationRuntime.journal(appContext).observeInterval(saved.value.effectiveMinutes, android.os.SystemClock.elapsedRealtime())
+        if (saved.value.effectiveMinutes == 0) TunnelAutomationRuntime.cancelRestart(appContext)
+        return saved
+    }
+
+    // Automatic actions must read the current DataStore value, even before the
+    // shared UI StateFlow has observed the latest completed settings write.
+    suspend fun readPeriodicRestartMinutes(): Int =
+        periodicRestartSetting(dataStore.data.first()).effectiveMinutes
+
+    internal suspend fun readBootRestoreMode(): BootRestoreMode = bootRestoreMode(dataStore.data.first())
+
     suspend fun saveProfileName(profile: Int, name: String) {
         dataStore.edit { prefs ->
             val index = profile.coerceIn(0, VPN_PROFILE_COUNT - 1)
@@ -2112,25 +2273,34 @@ class SettingsStore(context: Context) {
 
     suspend fun resetProfile(profile: Int) {
         val index = profile.coerceIn(0, VPN_PROFILE_COUNT - 1)
+        com.wdtt.plus.vk.VkAuthorizedGateway.eraseProfileAccount(appContext, localContinuationProfile(index))
         dataStore.edit { prefs ->
             resetProfilePreferences(prefs, index)
         }
     }
 
-    suspend fun saveShowSystemApps(enabled: Boolean) {
-        dataStore.edit { prefs ->
-            prefs[SHOW_SYSTEM_APPS] = enabled
-        }
+    internal fun vkHashesForProfile(profileIndex: Int): Flow<List<String>> {
+        require(profileIndex in 0 until VPN_PROFILE_COUNT)
+        return preferencesFlow.map { prefs ->
+            val raw = if (prefs[getProfileKey(WDTT_LINK_MODE, profileIndex)] == true)
+                WdttDeepLink.parse(prefs[getProfileKey(WDTT_LINK, profileIndex)].orEmpty(), allowMissingHashes = true)?.hashes.orEmpty()
+            else prefs[getProfileKey(VK_HASHES, profileIndex)].orEmpty()
+            raw.split(Regex("[,\\s]+" )).map(VkJoinLink::extractHash).filter(VkJoinLink::isValidHash).distinct().take(4)
+        }.distinctUntilChanged()
     }
 
-    suspend fun saveLoggingEnabled(enabled: Boolean) {
-        dataStore.edit { prefs ->
-            prefs[LOGGING_ENABLED] = enabled
-        }
+    suspend fun saveShowSystemApps(enabled: Boolean): SavedUiSetting<Boolean> = editUiSetting { prefs ->
+        prefs[SHOW_SYSTEM_APPS] = enabled
+        enabled
     }
 
-    suspend fun saveTrustedWifiEnabled(enabled: Boolean) {
-        dataStore.edit { prefs ->
+    suspend fun saveLoggingEnabled(enabled: Boolean): SavedUiSetting<Boolean> = editUiSetting { prefs ->
+        prefs[LOGGING_ENABLED] = enabled
+        enabled
+    }
+
+    suspend fun saveTrustedWifiEnabled(enabled: Boolean): SavedUiSetting<Boolean> =
+        editUiSetting { prefs ->
             val hasConfiguredNetworks =
                 parseTrustedWifiSsids(prefs[TRUSTED_WIFI_SSIDS].orEmpty()).isNotEmpty()
             val effectiveEnabled = enabled && hasConfiguredNetworks
@@ -2139,8 +2309,8 @@ class SettingsStore(context: Context) {
                 prefs.remove(TRUSTED_WIFI_WAITING)
                 prefs.remove(TRUSTED_WIFI_WAITING_SSID)
             }
+            effectiveEnabled
         }
-    }
 
     suspend fun addTrustedWifiSsid(ssid: String): Boolean {
         val clean = sanitizeTrustedWifiSsid(ssid)
@@ -2288,6 +2458,23 @@ class SettingsStore(context: Context) {
             )
         }.first()
     }
+
+    internal suspend fun supportProfileSummaryForProfile(profileIndex: Int): List<String> =
+        preferencesFlow.map { prefs ->
+            val profile = profileIndex.coerceIn(0, VPN_PROFILE_COUNT - 1)
+            val managed = prefs[getProfileKey(REMOTE_MANAGED_PROFILE, profile)] == true
+            val method = when (prefs[getProfileKey(CONNECTION_INPUT_METHOD, profile)]) {
+                "link" -> "ссылка"
+                "manual" -> "вручную"
+                else -> "не сохранён"
+            }
+            val lifecycle = readAccessLifecycleUiState(prefs, profile)
+            listOf(
+                "Тип профиля: ${if (managed) "удалённо управляемый" else "обычный"}; способ ввода: $method. Принадлежность сервера по настройкам не определяется.",
+                "Настроенные порты профиля: ручные=${prefs[getProfileKey(MANUAL_PORTS_ENABLED, profile)] ?: false}; DTLS=${prefs[getProfileKey(SERVER_DTLS_PORT, profile)] ?: 56000}; WG=${prefs[getProfileKey(SERVER_WG_PORT, profile)] ?: 56001}; локальный client=${prefs[getProfileKey(LISTEN_PORT, profile)] ?: 9000}. Это сохранённые настройки, а не результат проверки прослушивания портов.",
+                "Состояние управляемого доступа (сохранённое): managed=${lifecycle.managed}, подключение разрешено=${lifecycle.allowConnect}, severity=${lifecycle.severity}, проверено=${lifecycle.checkedAtMillis}. Состояние не обновляется сетевым запросом при сборе этой строки.",
+            )
+        }.first()
 
     suspend fun tunnelProfileSnapshot(profileIndex: Int? = null): TunnelProfileSnapshot =
         preferencesFlow.map { prefs ->
@@ -2916,6 +3103,7 @@ class SettingsStore(context: Context) {
         delivery: RemoteDocumentDelivery,
         isBoundUpdate: Boolean,
         existingProfileRedelivery: Boolean = false,
+        clearValuesSyncPending: Boolean = false,
     ): WdttDeepLinkApplyResult? {
         val parts = WdttDeepLink.parse(
             plan.link,
@@ -2925,6 +3113,11 @@ class SettingsStore(context: Context) {
         val profile = plan.targetProfile.coerceIn(0, VPN_PROFILE_COUNT - 1)
         var alreadyApplied = false
         dataStore.edit { prefs ->
+            if (isBoundUpdate) {
+                // Check inside the same transaction as the write. A profile may
+                // have been removed/replaced while its document was in flight.
+                requireBoundRemoteUpdate(prefs, profile, delivery)
+            }
             if (
                 !isBoundUpdate &&
                 !existingProfileRedelivery &&
@@ -3023,6 +3216,9 @@ class SettingsStore(context: Context) {
             ) {
                 prefs[getProfileKey(ACCESS_PROFILE_REVISION, profile)] =
                     delivery.profileRevision
+            }
+            if (clearValuesSyncPending) {
+                prefs[getProfileKey(PROFILE_VALUES_SYNC_PENDING, profile)] = false
             }
         }
         return WdttDeepLinkApplyResult(
@@ -3392,12 +3588,29 @@ class SettingsStore(context: Context) {
     suspend fun saveRemoteAccessCapability(
         capability: RemoteAccessCapability,
         profileIndex: Int,
-    ) {
-        if (!capability.available) return
+        expectedCapability: RemoteAccessCapability,
+        syncedValues: List<String>? = null,
+    ): Boolean {
+        if (!capability.available) return false
         val profile = profileIndex.coerceIn(0, VPN_PROFILE_COUNT - 1)
+        var saved = false
         dataStore.edit { prefs ->
+            if (readStoredAccessLifecycle(prefs, profile).capability != expectedCapability) {
+                return@edit
+            }
             prefs.putRemoteAccessCapability(capability, profile)
+            if (syncedValues != null) {
+                val localValues = existingProfileValuesForRemoteAttachment(
+                    linkMode = prefs[getProfileKey(WDTT_LINK_MODE, profile)] == true,
+                    storedLink = prefs[getProfileKey(WDTT_LINK, profile)].orEmpty(),
+                    manualValues = prefs[getProfileKey(VK_HASHES, profile)].orEmpty(),
+                ).split(",").map(VkJoinLink::extractHash).filter(VkJoinLink::isValidHash).distinct().take(4)
+                // A newer manual edit still needs synchronizing after this reply.
+                prefs[getProfileKey(PROFILE_VALUES_SYNC_PENDING, profile)] = localValues != syncedValues
+            }
+            saved = true
         }
+        return saved
     }
 
     fun profileTransferState(profile: Int): Flow<ProfileTransferState> {
@@ -3520,6 +3733,15 @@ class SettingsStore(context: Context) {
     }
 
     /** Local-only identity, stable across edits but different after reset or binding replacement. */
+    suspend fun existingLocalContinuationProfile(profileIndex: Int): LocalContinuationProfile? {
+        require(profileIndex in 0 until VPN_PROFILE_COUNT)
+        val prefs = preferencesFlow.first()
+        if (prefs[getProfileKey(LOCAL_CONTINUATION_ID, profileIndex)].isNullOrBlank()) return null
+        // Diagnostic reads must not create an identity or write profile settings.
+        return resolveLocalContinuationProfile(prefs.toMutablePreferences(), profileIndex)
+    }
+
+    /** Creates the local identity only for an explicit profile workflow. */
     suspend fun localContinuationProfile(profileIndex: Int): LocalContinuationProfile {
         require(profileIndex in 0 until VPN_PROFILE_COUNT)
         lateinit var profile: LocalContinuationProfile
@@ -3618,18 +3840,22 @@ class SettingsStore(context: Context) {
         }.first()
     }
 
-    suspend fun saveVkHashesForProfile(profile: Int, hashes: List<String>) {
+    suspend fun saveVkHashesForProfile(
+        profile: Int,
+        hashes: List<String>,
+        expectedProfile: LocalContinuationProfile? = null,
+    ): Boolean {
         val cleaned = hashes
             .map(VkJoinLink::extractHash)
             .filter(VkJoinLink::isValidHash)
             .distinct()
         require(cleaned.size in 1..4) { "Добавьте от 1 до 4 корректных VK-хешей." }
+        var applied = false
         dataStore.edit { prefs ->
             val safeProfile = profile.coerceIn(0, VPN_PROFILE_COUNT - 1)
-            prefs[getProfileKey(VK_HASHES, safeProfile)] = cleaned.joinToString(",")
-            prefs[getProfileKey(SECONDARY_VK_HASH, safeProfile)] = ""
-            prefs[getProfileKey(PROFILE_VALUES_SYNC_PENDING, safeProfile)] = true
+            applied = applyVkHashesToProfilePreferences(prefs, safeProfile, cleaned, expectedProfile)
         }
+        return applied
     }
 
     suspend fun markProfileValuesSyncPending(profileIndex: Int) {
@@ -4220,12 +4446,12 @@ class SettingsStore(context: Context) {
     }
 
     // ═══ Сохранение режима обхода капчи ═══
-    suspend fun saveVkCallsPreflight(enabled: Boolean) {
-        dataStore.edit { prefs ->
-            val profile = prefs[ACTIVE_PROFILE] ?: 0
+    suspend fun saveVkCallsPreflight(enabled: Boolean, profileIndex: Int? = null): SavedUiSetting<Boolean> =
+        editUiSetting { prefs ->
+            val profile = (profileIndex ?: prefs[ACTIVE_PROFILE] ?: 0).coerceIn(0, VPN_PROFILE_COUNT - 1)
             prefs[getProfileKey(VKCALLS_PREFLIGHT, profile)] = enabled
+            enabled
         }
-    }
 
     suspend fun saveTransportExperiment(value: String, profileIndex: Int) {
         val profile = profileIndex.coerceIn(0, VPN_PROFILE_COUNT - 1)
@@ -4234,12 +4460,12 @@ class SettingsStore(context: Context) {
         }
     }
 
-    suspend fun saveConnectionMode(streamOnly: Boolean) {
-        dataStore.edit { prefs ->
-            val profile = prefs[ACTIVE_PROFILE] ?: 0
+    suspend fun saveConnectionMode(streamOnly: Boolean, profileIndex: Int? = null): SavedUiSetting<Boolean> =
+        editUiSetting { prefs ->
+            val profile = (profileIndex ?: prefs[ACTIVE_PROFILE] ?: 0).coerceIn(0, VPN_PROFILE_COUNT - 1)
             prefs[getProfileKey(RT_NETWORK, profile)] = streamOnly
+            streamOnly
         }
-    }
 
     suspend fun saveConnectionSni(turnSni: String, profileIndex: Int) {
         val profile = profileIndex.coerceIn(0, VPN_PROFILE_COUNT - 1)
@@ -4258,20 +4484,20 @@ class SettingsStore(context: Context) {
         }
     }
 
-    suspend fun saveRtMasque(enabled: Boolean) {
-        dataStore.edit { prefs ->
-            val profile = prefs[ACTIVE_PROFILE] ?: 0
+    suspend fun saveRtMasque(enabled: Boolean, profileIndex: Int? = null): SavedUiSetting<Boolean> =
+        editUiSetting { prefs ->
+            val profile = (profileIndex ?: prefs[ACTIVE_PROFILE] ?: 0).coerceIn(0, VPN_PROFILE_COUNT - 1)
             prefs[getProfileKey(RT_MASQUE, profile)] = enabled
+            enabled
         }
-    }
 
-    suspend fun saveRtMasqueServerBootstrap(enabled: Boolean) {
-        dataStore.edit { prefs ->
-            val profile = prefs[ACTIVE_PROFILE] ?: 0
-            prefs[getProfileKey(RT_MASQUE_SERVER_BOOTSTRAP, profile)] =
-                enabled && deploySshAccessStatus(prefs, profile).available
+    suspend fun saveRtMasqueServerBootstrap(enabled: Boolean, profileIndex: Int? = null): SavedUiSetting<Boolean> =
+        editUiSetting { prefs ->
+            val profile = (profileIndex ?: prefs[ACTIVE_PROFILE] ?: 0).coerceIn(0, VPN_PROFILE_COUNT - 1)
+            val effectiveEnabled = enabled && deploySshAccessStatus(prefs, profile).available
+            prefs[getProfileKey(RT_MASQUE_SERVER_BOOTSTRAP, profile)] = effectiveEnabled
+            effectiveEnabled
         }
-    }
 
     internal suspend fun sshConnectionForProfile(profileIndex: Int): SshProfileConnection? {
         val profile = profileIndex.coerceIn(0, VPN_PROFILE_COUNT - 1)
@@ -4336,9 +4562,9 @@ class SettingsStore(context: Context) {
         }
     }
 
-    suspend fun saveCaptchaPreference(autoEnabled: Boolean) {
-        dataStore.edit { prefs ->
-            val profile = prefs[ACTIVE_PROFILE] ?: 0
+    suspend fun saveCaptchaPreference(autoEnabled: Boolean, profileIndex: Int? = null): SavedUiSetting<Boolean> =
+        editUiSetting { prefs ->
+            val profile = (profileIndex ?: prefs[ACTIVE_PROFILE] ?: 0).coerceIn(0, VPN_PROFILE_COUNT - 1)
             if (autoEnabled) {
                 prefs[getProfileKey(CAPTCHA_MODE, profile)] = "auto"
                 prefs[getProfileKey(CAPTCHA_SOLVE_METHOD, profile)] = "auto"
@@ -4347,8 +4573,8 @@ class SettingsStore(context: Context) {
                 prefs[getProfileKey(CAPTCHA_SOLVE_METHOD, profile)] = "manual"
                 prefs[getProfileKey(CAPTCHA_WBV_SOLVE_METHOD, profile)] = "manual"
             }
+            autoEnabled
         }
-    }
 
     suspend fun saveCaptchaSolveMethod(method: String) {
         dataStore.edit { prefs ->
@@ -4597,6 +4823,7 @@ class SettingsStore(context: Context) {
             exchange.actionAvailable
         this[getProfileKey(PROFILE_EXCHANGE_ACTION_LABEL, profile)] = exchange.label
         this[getProfileKey(PROFILE_EXCHANGE_ACTION_MESSAGE, profile)] = exchange.message
+        this[getProfileKey(PROFILE_EXCHANGE_ACTION_HELP, profile)] = exchange.helpText
     }
 
     private fun MutablePreferences.putAccessLifecycleStatus(
@@ -4661,12 +4888,12 @@ class SettingsStore(context: Context) {
                 allowConnect = allowConnect,
                 actionAvailable =
                     prefs[getProfileKey(ACCESS_ACTION_AVAILABLE, profile)] ?: false,
-                actionLabel = prefs[getProfileKey(ACCESS_ACTION_LABEL, profile)].orEmpty(),
-                actionMessage = prefs[getProfileKey(ACCESS_ACTION_MESSAGE, profile)].orEmpty(),
-                title = prefs[getProfileKey(ACCESS_TITLE, profile)].orEmpty(),
-                message = prefs[getProfileKey(ACCESS_MESSAGE, profile)].orEmpty(),
+                actionLabel = prefs[getProfileKey(ACCESS_ACTION_LABEL, profile)].orEmpty().let(AppBranding::display),
+                actionMessage = prefs[getProfileKey(ACCESS_ACTION_MESSAGE, profile)].orEmpty().let(AppBranding::display),
+                title = prefs[getProfileKey(ACCESS_TITLE, profile)].orEmpty().let(AppBranding::display),
+                message = prefs[getProfileKey(ACCESS_MESSAGE, profile)].orEmpty().let(AppBranding::display),
                 detailLabel =
-                    prefs[getProfileKey(ACCESS_DETAIL_LABEL, profile)].orEmpty(),
+                    prefs[getProfileKey(ACCESS_DETAIL_LABEL, profile)].orEmpty().let(AppBranding::display),
                 detailValue =
                     prefs[getProfileKey(ACCESS_DETAIL_VALUE, profile)].orEmpty(),
                 actionIcon =
@@ -4683,7 +4910,7 @@ class SettingsStore(context: Context) {
                     prefs[key].takeIf { prefs.contains(key) }
                 },
                 dismissedMessage =
-                    prefs[getProfileKey(ACCESS_DISMISSED_MESSAGE, profile)].orEmpty(),
+                    prefs[getProfileKey(ACCESS_DISMISSED_MESSAGE, profile)].orEmpty().let(AppBranding::display),
                 severity = AccessLifecycleSeverity.parse(
                     prefs[getProfileKey(ACCESS_SEVERITY, profile)].orEmpty(),
                     allowConnect,
@@ -4721,18 +4948,18 @@ class SettingsStore(context: Context) {
                 fallbackUrl = prefs[getProfileKey(CACHED_ACTION_FALLBACK, profile)].orEmpty(),
                 preferredHandler = prefs[getProfileKey(CACHED_ACTION_HANDLER, profile)].orEmpty(),
             ),
-            title = prefs[getProfileKey(CACHED_ACTION_TITLE, profile)].orEmpty(),
-            message = prefs[getProfileKey(CACHED_ACTION_MESSAGE, profile)].orEmpty(),
-            label = prefs[getProfileKey(CACHED_ACTION_LABEL, profile)].orEmpty(),
+            title = prefs[getProfileKey(CACHED_ACTION_TITLE, profile)].orEmpty().let(AppBranding::display),
+            message = prefs[getProfileKey(CACHED_ACTION_MESSAGE, profile)].orEmpty().let(AppBranding::display),
+            label = prefs[getProfileKey(CACHED_ACTION_LABEL, profile)].orEmpty().let(AppBranding::display),
             clipboardLabel =
-                prefs[getProfileKey(CACHED_ACTION_CLIPBOARD_LABEL, profile)].orEmpty(),
+                prefs[getProfileKey(CACHED_ACTION_CLIPBOARD_LABEL, profile)].orEmpty().let(AppBranding::display),
             copiedMessage =
-                prefs[getProfileKey(CACHED_ACTION_COPIED_MESSAGE, profile)].orEmpty(),
+                prefs[getProfileKey(CACHED_ACTION_COPIED_MESSAGE, profile)].orEmpty().let(AppBranding::display),
             failedMessage =
-                prefs[getProfileKey(CACHED_ACTION_FAILED_MESSAGE, profile)].orEmpty(),
-            helpTitle = prefs[getProfileKey(CACHED_ACTION_HELP_TITLE, profile)].orEmpty(),
-            helpIntro = prefs[getProfileKey(CACHED_ACTION_HELP_INTRO, profile)].orEmpty(),
-            helpSteps = prefs[getProfileKey(CACHED_ACTION_HELP_STEPS, profile)].orEmpty(),
+                prefs[getProfileKey(CACHED_ACTION_FAILED_MESSAGE, profile)].orEmpty().let(AppBranding::display),
+            helpTitle = prefs[getProfileKey(CACHED_ACTION_HELP_TITLE, profile)].orEmpty().let(AppBranding::display),
+            helpIntro = prefs[getProfileKey(CACHED_ACTION_HELP_INTRO, profile)].orEmpty().let(AppBranding::display),
+            helpSteps = prefs[getProfileKey(CACHED_ACTION_HELP_STEPS, profile)].orEmpty().let(AppBranding::display),
         )
     }
 
@@ -4759,9 +4986,11 @@ class SettingsStore(context: Context) {
                         actionToken.isNotBlank(),
                 actionToken = actionToken,
                 label =
-                    prefs[getProfileKey(PROFILE_EXCHANGE_ACTION_LABEL, profile)].orEmpty(),
+                    prefs[getProfileKey(PROFILE_EXCHANGE_ACTION_LABEL, profile)].orEmpty().let(AppBranding::display),
                 message =
-                    prefs[getProfileKey(PROFILE_EXCHANGE_ACTION_MESSAGE, profile)].orEmpty(),
+                    prefs[getProfileKey(PROFILE_EXCHANGE_ACTION_MESSAGE, profile)].orEmpty().let(AppBranding::display),
+                helpText =
+                    prefs[getProfileKey(PROFILE_EXCHANGE_ACTION_HELP, profile)].orEmpty().let(AppBranding::display),
             )
         } else {
             RemoteProfileExchange.Unavailable

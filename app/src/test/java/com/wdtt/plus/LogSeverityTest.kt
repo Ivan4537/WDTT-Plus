@@ -8,6 +8,25 @@ import org.junit.Test
 
 class LogSeverityTest {
     @Test
+    fun nativeVkMessagesAreRecognizedWithoutTranslatingTransportOutput() {
+        for (provider in listOf("VK", "ВК")) {
+            assertTrue(isVkDnsUnavailableLog("[DNS] DNS до $provider недоступен: прямой DNS клиента и системный DNS устройства не ответили"))
+            assertTrue(isVkSmartCaptchaStartLog("[КАПЧА] Решаю $provider Smart Captcha автоматически (v2, попыток=3)..."))
+        }
+        assertFalse(isVkDnsUnavailableLog("[DNS] Адрес сервера снова определяется"))
+        assertFalse(isVkSmartCaptchaStartLog("[КАПЧА] Smart Captcha решена"))
+    }
+
+    @Test
+    fun vkCallsMarkerIsRecognizedBeforeAndAfterDisplayLocalization() {
+        for (marker in listOf("[VKCalls]", "[ВКCalls]", "[vkcalls]")) {
+            assertEquals("vkcalls_start", classifyVkCallsLog("[STREAM 100] $marker preflight 1/2")?.key)
+            assertEquals("vkcalls_limit_fallback", classifyVkCallsLog("$marker ВК временно ограничил анонимный вход")?.key)
+        }
+        assertNull(classifyVkCallsLog("preflight 1/2"))
+    }
+
+    @Test
     fun wrapHandshakeRetryMessage_doesNotBlameThePassword() {
         assertEquals(
             "[WRAP] Отдельные каналы не ответили, выполняется повтор",
@@ -61,7 +80,7 @@ class LogSeverityTest {
         for (streamId in listOf(100, 200, 300, 400)) {
             val start = classifyVkCallsLog("[STREAM $streamId] [VKCalls] preflight 1/2")
             assertEquals("vkcalls_start", start?.key)
-            assertEquals("[VKCalls] Пробуем основной бескапчевый провайдер...", start?.message)
+            assertEquals("[ВКCalls] Пробуем основной бескапчевый провайдер...", start?.message)
             assertEquals(false, start?.warning)
         }
 
@@ -74,10 +93,10 @@ class LogSeverityTest {
         )
 
         assertEquals("vkcalls_retry", retry?.key)
-        assertEquals("[VKCalls] Повторяем проверку с новой анонимной сессией...", retry?.message)
+        assertEquals("[ВКCalls] Повторяем проверку с новой анонимной сессией...", retry?.message)
         assertEquals(false, retry?.warning)
         assertEquals("vkcalls_network_fallback", fallback?.key)
-        assertEquals("[VKCalls] Основной провайдер не ответил по сети — используем резерв", fallback?.message)
+        assertEquals("[ВКCalls] Основной провайдер не ответил по сети — используем резерв", fallback?.message)
         assertEquals(false, fallback?.warning)
     }
 
@@ -101,13 +120,13 @@ class LogSeverityTest {
         )
 
         assertEquals("vkcalls_captcha_fallback", captcha?.key)
-        assertEquals("[VKCalls] Основной провайдер запросил CAPTCHA — используем автоматический резерв", captcha?.message)
+        assertEquals("[ВКCalls] Основной провайдер запросил CAPTCHA — используем автоматический резерв", captcha?.message)
         assertEquals("vkcalls_limit_fallback", limit?.key)
-        assertEquals("[VKCalls] VK временно ограничил анонимные запросы — используем резерв", limit?.message)
+        assertEquals("[ВКCalls] ВК временно ограничил анонимные запросы — используем резерв", limit?.message)
         assertEquals("vkcalls_response_fallback", response?.key)
-        assertEquals("[VKCalls] Ответ основного провайдера изменился — используем резерв", response?.message)
+        assertEquals("[ВКCalls] Ответ основного провайдера изменился — используем резерв", response?.message)
         assertEquals("vkcalls_rejected_fallback", rejected?.key)
-        assertEquals("[VKCalls] Основной провайдер не принял анонимную сессию — используем резерв", rejected?.message)
+        assertEquals("[ВКCalls] Основной провайдер не принял анонимную сессию — используем резерв", rejected?.message)
         assertEquals(false, captcha?.warning)
         assertEquals(false, limit?.warning)
         assertEquals(false, response?.warning)

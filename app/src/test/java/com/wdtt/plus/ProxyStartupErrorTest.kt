@@ -18,7 +18,7 @@ class ProxyStartupErrorTest {
         assertTrue("process = startNativeProcess(pb)" in source)
         assertTrue("process?.let(::stopNativeProcessLocked)" in source)
         assertTrue("check(process?.let(::stopNativeProcessLocked) != false)" in source)
-        assertTrue("builder.start().also { process = it }" in source)
+        assertTrue(Regex("builder\\.start\\(\\)\\.also\\s*\\{\\s*process\\s*=\\s*it\\b").containsMatchIn(source))
         assertTrue(
             "proxy ready state must be cleared while an old process is stopping",
             "if (tunnelModeUsesLocalProxy(activeMode.value))" in source &&

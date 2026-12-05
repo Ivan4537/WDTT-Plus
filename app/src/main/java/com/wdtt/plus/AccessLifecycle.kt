@@ -32,6 +32,12 @@ data class RemoteAccessCapability(
     val cachedAction: CachedRemoteAction = CachedRemoteAction.Unavailable,
     val exchange: RemoteProfileExchange = RemoteProfileExchange.Unavailable,
 ) {
+    internal fun permitsSameAction(expected: RemoteAccessCapability): Boolean =
+        available && expected.available && key == expected.key && url == expected.url &&
+            binding.isNotBlank() && binding == expected.binding && exchange.actionAvailable &&
+            expected.exchange.actionAvailable && exchange.actionToken.isNotBlank() &&
+            exchange.actionToken == expected.exchange.actionToken
+
     companion object {
         val Unavailable = RemoteAccessCapability(available = false)
     }
@@ -51,6 +57,7 @@ data class RemoteProfileExchange(
     val actionToken: String = "",
     val label: String = "",
     val message: String = "",
+    val helpText: String = "",
 ) {
     companion object {
         val Unavailable = RemoteProfileExchange(submitAvailable = false)

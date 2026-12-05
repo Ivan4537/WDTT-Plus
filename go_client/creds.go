@@ -359,11 +359,16 @@ func classifyTerminalVKJoinError(raw map[string]interface{}) error {
 	code := vkStringField(raw, "error_code")
 	msg := strings.ToLower(vkStringField(raw, "error_msg"))
 	switch {
+	case code == "960" || code == "9005" || strings.Contains(msg, "call requires auth") ||
+		strings.Contains(msg, "anonymous join is disabled") || strings.Contains(msg, "anonymous calls are disabled"):
+		return fmt.Errorf("ANON_BLOCKED")
+	case code == "1114" || code == "1116":
+		// An expired/invalid guest token is not a disabled room or a dead link.
+		return nil
 	case code == "9000" || code == "9008" ||
+		code == "951" || code == "954" || code == "961" ||
 		strings.Contains(msg, "not valid") || strings.Contains(msg, "not found"):
 		return fmt.Errorf("INVALID_JOIN_LINK")
-	case strings.Contains(msg, "anonym"):
-		return fmt.Errorf("ANON_BLOCKED")
 	case strings.Contains(msg, "full"):
 		return fmt.Errorf("CALL_FULL")
 	default:
@@ -433,8 +438,18 @@ var (
 )
 
 func fetchVkCredsSerialized(ctx context.Context, link string, streamID int) (fetchedTurnCredentials, error) {
+	return fetchVkCredsSerializedWithFetcher(ctx, link, streamID, fetchVkCreds)
+}
+
+func fetchVkCredsSerializedWithFetcher(ctx context.Context, link string, streamID int, fetch func(context.Context, string, int) (fetchedTurnCredentials, error)) (fetchedTurnCredentials, error) {
 	vkRequestMu.Lock()
 	defer vkRequestMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return fetchedTurnCredentials{}, err
+	}
+	if err := anonymousVKRefusals.get(link, time.Now()); err != nil {
+		return fetchedTurnCredentials{}, err
+	}
 
 	// Throttle: 3-6 seconds between requests
 	minInterval := 3*time.Second + time.Duration(rand.Intn(3000))*time.Millisecond
@@ -454,12 +469,33 @@ func fetchVkCredsSerialized(ctx context.Context, link string, streamID int) (fet
 		globalLastVkFetchTime = time.Now()
 	}()
 
-	return fetchVkCreds(ctx, link, streamID)
+	fetched, err := fetch(ctx, link, streamID)
+	anonymousVKRefusals.put(link, err, time.Now())
+	return fetched, err
 }
 
 // ─── Main credential fetcher (rotates through stable credential sets) ───
 
 func fetchVkCreds(ctx context.Context, link string, streamID int) (fetchedTurnCredentials, error) {
+	if authorizedVKEnabled.Load() {
+		return fetchAuthorizedVK(ctx, link, streamID)
+	}
+	return fetchVkCredsWithProviders(ctx, link, streamID, vkCredentialProviders{
+		modern: getVKCredsViaVKCalls,
+		web: func(ctx context.Context, link string, streamID int, jar tlsclient.CookieJar) (string, string, []string, error) {
+			return getTokenChainForProfile(ctx, link, streamID, currentVKWebGuestCredentials, jar, currentVKWebGuestProfile)
+		},
+		legacy: getTokenChain,
+	})
+}
+
+type vkCredentialProviders struct {
+	modern func(context.Context, string, int) (string, string, []string, time.Duration, error)
+	web    func(context.Context, string, int, tlsclient.CookieJar) (string, string, []string, error)
+	legacy func(context.Context, string, int, VKCredentials, tlsclient.CookieJar) (string, string, []string, error)
+}
+
+func fetchVkCredsWithProviders(ctx context.Context, link string, streamID int, providers vkCredentialProviders) (fetchedTurnCredentials, error) {
 	if vkCallsPreflightEnabled.Load() {
 		if pause := vkCallsPreflightPauseRemaining(link, time.Now()); pause > 0 {
 			log.Printf("[STREAM %d] [VKCalls] preflight временно пропущен для этого хеша после предыдущего сбоя (%v); продолжаем резервную legacy-цепочку", streamID, pause.Truncate(time.Second))
@@ -467,7 +503,7 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (fetchedTurnCr
 			var modernErr error
 			for attempt := 1; attempt <= 2; attempt++ {
 				log.Printf("[STREAM %d] [VKCalls] preflight %d/2", streamID, attempt)
-				user, pass, addrs, lifetime, err := getVKCredsViaVKCalls(ctx, link, streamID)
+				user, pass, addrs, lifetime, err := providers.modern(ctx, link, streamID)
 				if err == nil {
 					log.Printf("[STREAM %d] [VK Provider] modern-vkcalls: успешно", streamID)
 					return fetchedTurnCredentials{
@@ -498,10 +534,12 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (fetchedTurnCr
 				} else {
 					startVKCallsLinkPause(link, time.Now(), pause)
 				}
-				if isHashFallbackCredentialError(modernErr) {
+				if isHashFallbackCredentialError(modernErr) && !isVKAnonymousDenied(modernErr) {
 					return fetchedTurnCredentials{}, modernErr
 				}
 				switch {
+				case isVKAnonymousDenied(modernErr):
+					log.Printf("[STREAM %d] [VKCalls] гостевой вход отклонён: %v; проверяем текущий веб-гостевой протокол VK один раз", streamID, modernErr)
 				case isVKCallsFloodError(modernErr):
 					log.Printf("[STREAM %d] [VKCalls] VK временно ограничил анонимный вход; продолжаем резервную legacy-цепочку", streamID)
 				case pause == vkCallsCaptchaPause:
@@ -519,6 +557,25 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (fetchedTurnCr
 		return fetchedTurnCredentials{}, fmt.Errorf("CAPTCHA_WAIT_REQUIRED: global lockout active")
 	}
 
+	// This is an anonymous web session for the supplied call link. It neither
+	// authenticates a VK account nor creates/updates calls or invitation links.
+	jar := tlsclient.NewCookieJar()
+	log.Printf("[STREAM %d] [VK Provider] web-guest: текущий протокол calls.vk.ru", streamID)
+	user, pass, addrs, webErr := providers.web(ctx, link, streamID, jar)
+	if webErr == nil {
+		log.Printf("[STREAM %d] [VK Provider] web-guest: успешно", streamID)
+		return fetchedTurnCredentials{Username: user, Password: pass, ServerAddrs: addrs, Provider: "web-guest"}, nil
+	}
+	log.Printf("[STREAM %d] [VK Provider] web-guest: %v", streamID, webErr)
+	if isHashFallbackCredentialError(webErr) || isVKCallsFloodError(webErr) ||
+		strings.Contains(webErr.Error(), "CAPTCHA_WAIT_REQUIRED") {
+		return fetchedTurnCredentials{}, webErr
+	}
+	var webCaptcha *VkCaptchaError
+	if errors.As(webErr, &webCaptcha) {
+		return fetchedTurnCredentials{}, webErr
+	}
+
 	candidates := legacyVKCredentialCandidates()
 	if len(candidates) == 0 {
 		return fetchedTurnCredentials{}, errors.New("no legacy VK credentials configured")
@@ -528,7 +585,6 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (fetchedTurnCr
 		attemptLimit = len(candidates)
 	}
 	var lastErr error
-	jar := tlsclient.NewCookieJar()
 
 	for attempt := 0; attempt < attemptLimit; attempt++ {
 		candidate := candidates[attempt%len(candidates)]
@@ -536,7 +592,7 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (fetchedTurnCr
 		provider := string(candidate.Provider)
 		log.Printf("[STREAM %d] [VK Provider] %s: пробуем client_id=%s (попытка %d/%d)", streamID, provider, creds.ClientID, attempt+1, attemptLimit)
 
-		user, pass, addrs, err := getTokenChain(ctx, link, streamID, creds, jar)
+		user, pass, addrs, err := providers.legacy(ctx, link, streamID, creds, jar)
 
 		if err == nil {
 			log.Printf("[STREAM %d] [VK Provider] %s: успешно", streamID, provider)
@@ -579,6 +635,10 @@ func fetchVkCreds(ctx context.Context, link string, streamID int) (fetchedTurnCr
 // ─── Token chain: anon_token → getCallPreview → getAnonymousToken → OK session → joinConversation → TURN creds ───
 
 func getTokenChain(ctx context.Context, link string, streamID int, creds VKCredentials, jar tlsclient.CookieJar) (string, string, []string, error) {
+	return getTokenChainForProfile(ctx, link, streamID, creds, jar, legacyVKWebProfile)
+}
+
+func getTokenChainForProfile(ctx context.Context, link string, streamID int, creds VKCredentials, jar tlsclient.CookieJar, wire vkWebWireProfile) (string, string, []string, error) {
 	profile := getRandomProfile()
 
 	tlsProfile := profiles.Chrome_146
@@ -586,18 +646,14 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		tlsProfile = profiles.Firefox_147
 	}
 	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(),
-		tlsclient.WithTimeoutSeconds(20),
-		tlsclient.WithClientProfile(tlsProfile),
-		tlsclient.WithCookieJar(jar),
-	)
+		externalTLSOptions(tlsclient.WithTimeoutSeconds(20),
+			tlsclient.WithClientProfile(tlsProfile),
+			tlsclient.WithCookieJar(jar),
+			tlsclient.WithNotFollowRedirects(),
+		)...)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("failed to initialize tls_client: %w", err)
 	}
-
-	name := generateName()
-	escapedName := neturl.QueryEscape(name)
-
-	log.Printf("[STREAM %d] [VK Auth] Identity - Name: %s | UA: %s", streamID, name, profile.UserAgent)
 
 	doRequest := func(data string, url string) (resp map[string]interface{}, err error) {
 		parsedURL, err := neturl.Parse(url)
@@ -617,6 +673,10 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		req.Header.Set("Accept", "*/*")
 		req.Header.Set("Origin", "https://vk.ru")
 		req.Header.Set("Referer", "https://vk.ru/")
+		if wire.strictPreview {
+			req.Header.Set("Origin", "https://calls.vk.ru")
+			req.Header.Set("Referer", "https://calls.vk.ru/")
+		}
 		req.Header.Set("Sec-Fetch-Site", "same-site")
 		req.Header.Set("Sec-Fetch-Mode", "cors")
 		req.Header.Set("Sec-Fetch-Dest", "empty")
@@ -624,7 +684,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 
 		httpResp, err := client.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("VK HTTPS %s: %w", domain, err)
+			return nil, vkWebTransportError(domain, err)
 		}
 		defer func() {
 			if closeErr := httpResp.Body.Close(); closeErr != nil {
@@ -632,11 +692,17 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 			}
 		}()
 
-		body, err := io.ReadAll(httpResp.Body)
+		body, err := io.ReadAll(io.LimitReader(httpResp.Body, (1<<20)+1))
 		if err != nil {
 			return nil, err
 		}
 
+		if len(body) > 1<<20 {
+			return nil, fmt.Errorf("VK HTTPS %s: response exceeds 1 MiB", domain)
+		}
+		if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+			return nil, fmt.Errorf("VK HTTPS %s: status=%d", domain, httpResp.StatusCode)
+		}
 		err = json.Unmarshal(body, &resp)
 		if err != nil {
 			return nil, err
@@ -644,8 +710,27 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		return resp, nil
 	}
 
+	savedProfile, _ := LoadProfileFromDisk()
+	solveCaptcha := func(attempt int, challenge *VkCaptchaError) (string, error) {
+		return solveCaptchaBySelectedMode(ctx, streamID, attempt, challenge, client, profile, savedProfile)
+	}
+	return runVKWebTokenChain(ctx, link, streamID, creds, wire, doRequest, solveCaptcha)
+}
+
+func runVKWebTokenChain(ctx context.Context, link string, streamID int, creds VKCredentials, wire vkWebWireProfile, doRequest vkWebRequest, solveCaptcha vkWebCaptchaSolver) (string, string, []string, error) {
+	name := generateName()
+	escapedName := neturl.QueryEscape(name)
 	// Step 1: get_anonym_token
-	data := fmt.Sprintf("client_id=%s&token_type=messages&client_secret=%s&version=1&app_id=%s", creds.ClientID, creds.ClientSecret, creds.ClientID)
+	loginParams := neturl.Values{
+		"client_id": {creds.ClientID}, "token_type": {"messages"},
+		"client_secret": {creds.ClientSecret}, "version": {wire.loginVersion},
+	}
+	if wire.loginAppID != "" {
+		loginParams.Set("app_id", wire.loginAppID)
+	} else if !wire.strictPreview {
+		loginParams.Set("app_id", creds.ClientID)
+	}
+	data := loginParams.Encode()
 	resp, err := doRequest(data, "https://login.vk.ru/?act=get_anonym_token")
 	if err != nil {
 		return "", "", nil, err
@@ -655,28 +740,41 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		return "", "", nil, fmt.Errorf("unexpected anon token response: %s", vkResponseSummary("anon token", resp))
 	}
 	token1, ok := dataMap["access_token"].(string)
-	if !ok {
+	if !ok || token1 == "" {
 		return "", "", nil, fmt.Errorf("missing access_token in response: %s", vkResponseSummary("anon token", resp))
 	}
 
 	vkDelayRandom(100, 150)
 
-	// Step 2: getCallPreview (mimics real VK client behavior)
-	data = fmt.Sprintf("vk_join_link=https://vk.ru/call/join/%s&fields=photo_200&access_token=%s", link, token1)
-	_, err = doRequest(data, "https://api.vk.ru/method/calls.getCallPreview?v=5.275&client_id="+creds.ClientID)
+	// Step 2: distinguish the public VK link from the Calls SDK room token.
+	joinLink := link
+	data = (neturl.Values{"vk_join_link": {"https://vk.ru/call/join/" + link}, "fields": {"photo_200"}, "access_token": {token1}}).Encode()
+	preview, err := doRequest(data, vkWebAPIEndpoint("calls.getCallPreview", creds.ClientID, wire))
 	if err != nil {
+		if wire.strictPreview {
+			return "", "", nil, fmt.Errorf("calls.getCallPreview: %w", err)
+		}
 		log.Printf("[STREAM %d] [VK Auth] Warning: getCallPreview failed: %v", streamID, err)
+	} else {
+		if previewErr := parseVKCallsAPIError(preview); previewErr != nil && wire.strictPreview {
+			return "", "", nil, fmt.Errorf("calls.getCallPreview: %w", previewErr)
+		}
+		previewResponse, _ := preview["response"].(map[string]interface{})
+		if mappedLink, _ := previewResponse["ok_join_link"].(string); mappedLink != "" {
+			joinLink = mappedLink
+		} else if wire.strictPreview {
+			return "", "", nil, errors.New("VK_WEB_PROTOCOL: calls.getCallPreview missing ok_join_link")
+		}
 	}
 
 	vkDelayRandom(200, 400)
 
 	// Step 3: getAnonymousToken (with captcha handling)
-	data = fmt.Sprintf("vk_join_link=https://vk.ru/call/join/%s&name=%s&access_token=%s", link, escapedName, token1)
-	urlAddr := fmt.Sprintf("https://api.vk.ru/method/calls.getAnonymousToken?v=5.275&client_id=%s", creds.ClientID)
+	data = (neturl.Values{"vk_join_link": {"https://vk.ru/call/join/" + link}, "name": {name}, "access_token": {token1}}).Encode()
+	urlAddr := vkWebAPIEndpoint("calls.getAnonymousToken", creds.ClientID, wire)
 
 	var token2 string
-	var savedProfile *SavedProfile
-	savedProfile, _ = LoadProfileFromDisk()
+	callsEndpoint := "https://calls.okcdn.ru/fb.do"
 	internalErrorRetries := 0
 	captchaChallengeAttempts := 0
 	captchaStageAttempt := 1
@@ -685,7 +783,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	for {
 		resp, err = doRequest(data, urlAddr)
 		if err != nil {
-			return "", "", nil, err
+			return "", "", nil, fmt.Errorf("calls.getAnonymousToken: %w", err)
 		}
 
 		if errObj, hasErr := resp["error"].(map[string]interface{}); hasErr {
@@ -703,7 +801,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 					return "", "", nil, fmt.Errorf("CAPTCHA_WAIT_REQUIRED")
 				}
 
-				successToken, solveErr := solveCaptchaBySelectedMode(ctx, streamID, captchaStageAttempt, captchaErr, client, profile, savedProfile)
+				successToken, solveErr := solveCaptcha(captchaStageAttempt, captchaErr)
 				if solveErr != nil {
 					if errors.Is(solveErr, errCaptchaNextChallenge) {
 						// Причина конкретного сбоя уже обработана на Android. Не выводим
@@ -740,7 +838,7 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 			if termErr := classifyTerminalVKJoinError(errObj); termErr != nil {
 				errSummary := vkAPIErrorSummary(errObj)
 				log.Printf("[STREAM %d] [VK Auth] terminal join error: %s (%v)", streamID, errSummary, termErr)
-				return "", "", nil, fmt.Errorf("%w: %s", termErr, errSummary)
+				return "", "", nil, fmt.Errorf("calls.getAnonymousToken: %w: %s", termErr, errSummary)
 			}
 
 			errSummary := vkAPIErrorSummary(errObj)
@@ -764,8 +862,12 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 			return "", "", nil, fmt.Errorf("unexpected getAnonymousToken response: %s", vkResponseSummary("getAnonymousToken", resp))
 		}
 		token2, okLoop = respMap["token"].(string)
-		if !okLoop {
+		if !okLoop || token2 == "" {
 			return "", "", nil, fmt.Errorf("missing token in response: %s", vkResponseSummary("getAnonymousToken", resp))
+		}
+		callsEndpoint, err = vkWebCallsEndpoint(respMap["api_base_url"])
+		if err != nil {
+			return "", "", nil, err
 		}
 		break
 	}
@@ -775,22 +877,32 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 	// Step 4: OK.ru anonymLogin
 	sessionData := fmt.Sprintf(`{"version":2,"device_id":"%s","client_version":1.1,"client_type":"SDK_JS"}`, uuid.New())
 	data = fmt.Sprintf("session_data=%s&method=auth.anonymLogin&format=JSON&application_key=CGMMEJLGDIHBABABA", neturl.QueryEscape(sessionData))
-	resp, err = doRequest(data, "https://calls.okcdn.ru/fb.do")
+	resp, err = doRequest(data, callsEndpoint)
 	if err != nil {
 		return "", "", nil, err
 	}
+	if err := parseVKCallsOKError(resp); err != nil {
+		return "", "", nil, fmt.Errorf("auth.anonymLogin: %w", err)
+	}
 	token3, ok := resp["session_key"].(string)
-	if !ok {
+	if !ok || token3 == "" {
 		return "", "", nil, fmt.Errorf("missing session_key in response: %s", vkResponseSummary("OK anonymLogin", resp))
 	}
 
 	vkDelayRandom(100, 150)
 
 	// Step 5: joinConversationByLink → TURN creds
-	data = fmt.Sprintf("joinLink=%s&isVideo=false&protocolVersion=5&capabilities=2F7F&anonymToken=%s&method=vchat.joinConversationByLink&format=JSON&application_key=CGMMEJLGDIHBABABA&session_key=%s", link, token2, token3)
-	resp, err = doRequest(data, "https://calls.okcdn.ru/fb.do")
+	data = (neturl.Values{
+		"joinLink": {joinLink}, "isVideo": {"false"}, "protocolVersion": {"5"}, "capabilities": {"2F7F"},
+		"anonymToken": {token2}, "method": {"vchat.joinConversationByLink"}, "format": {"JSON"},
+		"application_key": {"CGMMEJLGDIHBABABA"}, "session_key": {token3},
+	}).Encode()
+	resp, err = doRequest(data, callsEndpoint)
 	if err != nil {
 		return "", "", nil, err
+	}
+	if err := parseVKCallsAPIError(map[string]interface{}{"error": resp}); err != nil {
+		return "", "", nil, fmt.Errorf("vchat.joinConversationByLink: %w", err)
 	}
 
 	tsRaw, ok := resp["turn_server"].(map[string]interface{})
@@ -798,11 +910,11 @@ func getTokenChain(ctx context.Context, link string, streamID int, creds VKCrede
 		return "", "", nil, fmt.Errorf("missing turn_server in response: %s", vkResponseSummary("joinConversationByLink", resp))
 	}
 	user, ok := tsRaw["username"].(string)
-	if !ok {
+	if !ok || user == "" {
 		return "", "", nil, fmt.Errorf("missing username in turn_server")
 	}
 	pass, ok := tsRaw["credential"].(string)
-	if !ok {
+	if !ok || pass == "" {
 		return "", "", nil, fmt.Errorf("missing credential in turn_server")
 	}
 	urlsRaw, ok := tsRaw["urls"].([]interface{})
@@ -960,6 +1072,9 @@ func buildCaptchaRetryData(link, escapedName, token1 string, captchaErr *VkCaptc
 }
 
 func requestWebViewCaptcha(ctx context.Context, streamID int, captchaErr *VkCaptchaError, mode string, timeout time.Duration) (string, error) {
+	if platformRequiresFrontend() {
+		return "", fmt.Errorf("CAPTCHA_WAIT_REQUIRED: foreground interaction required")
+	}
 	if CaptchaResultChan == nil || captchaErr == nil || captchaErr.RedirectURI == "" || captchaErr.SessionToken == "" {
 		return "", fmt.Errorf("webview captcha data is incomplete")
 	}
@@ -970,6 +1085,7 @@ func requestWebViewCaptcha(ctx context.Context, streamID int, captchaErr *VkCapt
 	if timeout <= 0 {
 		timeout = captchaAutoWebViewTimeout
 	}
+	mode, timeout = platformCaptchaRequest(mode, timeout)
 
 	requestID := nextCaptchaRequestID(streamID)
 	resultCh, unregisterResultWaiter := registerCaptchaResultWaiter(requestID)

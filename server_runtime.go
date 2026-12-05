@@ -71,24 +71,30 @@ func wrappedIdentity(addr net.Addr) (accessIdentity, bool) {
 }
 
 type tokenBucket struct {
-	mu     sync.Mutex
-	rate   float64
-	burst  float64
-	tokens float64
-	last   time.Time
+	enabled atomic.Bool
+	mu      sync.Mutex
+	rate    float64
+	burst   float64
+	tokens  float64
+	last    time.Time
 }
 
 func newTokenBucket(rate, burst float64) *tokenBucket {
 	now := time.Now()
-	return &tokenBucket{rate: rate, burst: burst, tokens: burst, last: now}
+	bucket := &tokenBucket{rate: rate, burst: burst, tokens: burst, last: now}
+	bucket.enabled.Store(rate > 0)
+	return bucket
 }
 
 func (b *tokenBucket) allow(amount float64) bool {
-	if b == nil || b.rate <= 0 || amount <= 0 {
+	if b == nil || amount <= 0 || !b.enabled.Load() {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.rate <= 0 {
+		return true
+	}
 	b.refill(time.Now())
 	if b.tokens < amount {
 		return false
@@ -101,18 +107,23 @@ func (b *tokenBucket) wait(ctx context.Context, amount int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if b == nil || b.rate <= 0 || amount <= 0 {
+	if b == nil || amount <= 0 || !b.enabled.Load() {
 		return nil
 	}
 	need := float64(amount)
-	if need > b.burst {
-		return errors.New("packet exceeds rate limiter burst capacity")
-	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		b.mu.Lock()
+		if b.rate <= 0 {
+			b.mu.Unlock()
+			return nil
+		}
+		if need > b.burst {
+			b.mu.Unlock()
+			return errors.New("packet exceeds rate limiter burst capacity")
+		}
 		now := time.Now()
 		b.refill(now)
 		if b.tokens >= need {
@@ -124,7 +135,7 @@ func (b *tokenBucket) wait(ctx context.Context, amount int) error {
 		// Keep accumulated credit while waiting. Consuming a partial packet
 		// here makes concurrent workers repeatedly destroy each other's
 		// allowance and can stall a rate-limited access below its limit.
-		wait := time.Duration(missing / b.rate * float64(time.Second))
+		wait := min(100*time.Millisecond, time.Duration(missing/b.rate*float64(time.Second)))
 		b.mu.Unlock()
 		if wait < time.Millisecond {
 			wait = time.Millisecond
@@ -154,18 +165,21 @@ func (b *tokenBucket) refill(now time.Time) {
 }
 
 type accessRuntime struct {
-	identity       accessIdentity
-	activeWorkers  int
-	everConnected  bool
-	disconnectedAt time.Time
-	currentDevice  string
-	currentSession string
-	workerAttempts map[uint32]uint64
-	workers        map[*accessWorkerLease]struct{}
-	upload         *tokenBucket
-	download       *tokenBucket
-	pendingDown    atomic.Int64
-	pendingUp      atomic.Int64
+	quotaEnabled       atomic.Bool
+	limitStorageFailed atomic.Bool
+	limitStorageRetry  atomic.Int64
+	identity           accessIdentity
+	activeWorkers      int
+	everConnected      bool
+	disconnectedAt     time.Time
+	currentDevice      string
+	currentSession     string
+	workerAttempts     map[uint32]uint64
+	workers            map[*accessWorkerLease]struct{}
+	upload             *tokenBucket
+	download           *tokenBucket
+	pendingDown        atomic.Int64
+	pendingUp          atomic.Int64
 }
 
 type accessWorkerLease struct {

@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../Tarvis.Protocol/Tarvis.Protocol.csproj" /></ItemGroup>
+  <ItemGroup><PackageReference Include="ZXing.Net" Version="0.16.11" /></ItemGroup>
+  <ItemGroup><EmbeddedResource Include="../Tarvis.App/Assets/Brand/Qr.png" LogicalName="Tarvis.Launcher.png" /></ItemGroup>
+</Project>

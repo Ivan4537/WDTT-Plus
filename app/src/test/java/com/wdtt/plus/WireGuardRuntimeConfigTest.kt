@@ -83,6 +83,30 @@ class WireGuardRuntimeConfigTest {
     }
 
     @Test
+    fun applicationUpdateWithSameUidKeepsRunningVpnInterface() {
+        val config = config(endpointPort = 9000, excludedApplication = "app.one")
+        assertTrue(shouldReuseRunningWireGuard(
+            tunnelUp = true,
+            currentConfigFingerprint = wireGuardConfigFingerprint(config),
+            updatedConfig = config,
+            currentPackageUids = mapOf("app.one" to 1001),
+            updatedPackageUids = mapOf("app.one" to 1001),
+        ))
+    }
+
+    @Test
+    fun samePackageWithNewUidMustUpdateAndroidRouting() {
+        val config = config(endpointPort = 9000, excludedApplication = "app.one")
+        assertFalse(shouldReuseRunningWireGuard(
+            tunnelUp = true,
+            currentConfigFingerprint = wireGuardConfigFingerprint(config),
+            updatedConfig = config,
+            currentPackageUids = mapOf("app.one" to 1001),
+            updatedPackageUids = mapOf("app.one" to 2001),
+        ))
+    }
+
+    @Test
     fun peerWithoutAllowedIpsIsValidForAnEmptyAddressWhitelist() {
         val peer = Peer.Builder()
             .parsePublicKey(publicKey)

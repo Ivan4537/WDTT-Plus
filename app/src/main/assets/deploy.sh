@@ -1,17 +1,17 @@
 #!/bin/bash
 # ==============================================================================
-#  WDTT Plus Server — Универсальный установщик для VPS
+#  TARVIS Server — Универсальный установщик для VPS
 #  Поддержка: Debian 11+, Ubuntu 20.04+, CentOS/RHEL/Fedora/AlmaLinux/Rocky
-#  Версия: 3.13  |  Дата: 2026-09-12
+#  Версия: 3.17  |  Дата: 2026-11-24
 #  NAT:  MASQUERADE через iptables
 #  WG:   порт 56001 (не конфликтует с существующим WG на 51820)
 #  DTLS: порт 56000
 # ==============================================================================
 set -euo pipefail
 
-readonly SCRIPT_VERSION="3.13"
+readonly SCRIPT_VERSION="3.17"
 readonly WDTT_DEPLOY_CONTRACT_VERSION="1"
-readonly WDTT_SERVER_VERSION="20"
+readonly WDTT_SERVER_VERSION="21"
 readonly WDTT_SERVER_BINARY_PATH="/usr/local/bin/wdtt-server"
 readonly WDTT_SYSTEMD_UNIT_PATH="/etc/systemd/system/wdtt.service"
 readonly WDTT_ANDROID_DEPLOY_MARKER="Managed by WDTT Plus Android deploy"
@@ -19,6 +19,7 @@ readonly WDTT_ANDROID_PRESERVED_MARKER="Preserved by WDTT Plus Android deploy"
 readonly WDTT_ANDROID_CONTRACT_MARKER="WDTT deploy compatibility: 1"
 readonly WDTT_STANDALONE_MARKER="Managed by WDTT Plus standalone server installer"
 readonly WDTT_STANDALONE_OWNERSHIP_PATH="/var/lib/wdtt-server-installer/ownership"
+readonly WDTT_STANDALONE_TRANSACTION_PATH="/var/lib/wdtt-server-installer/transaction"
 readonly LOG_FILE="/var/log/wdtt-install.log"
 readonly WG_PORT="${WDTT_WG_PORT:-56001}"
 readonly DTLS_PORT="${WDTT_DTLS_PORT:-56000}"
@@ -40,7 +41,9 @@ readonly WDTT_WG_KEYS="wg-keys.dat"
 readonly WDTT_STAGED_DB="${WDTT_STAGED_DB:-}"
 readonly WDTT_STAGED_SERVER="${WDTT_STAGED_SERVER:-/tmp/wdtt-server}"
 readonly IPT_COMMENT="WDTT_MANAGED"
-readonly IPT_MIRROR_COMMENT="WDTT_MIRRORED"
+# New copies have explicit ownership. The old WDTT_MIRRORED comment is
+# ambiguous and must never be adopted or deleted merely by its port number.
+readonly IPT_MIRROR_COMMENT="WDTT_MIRRORED_OWNED"
 
 validate_port() {
     local name="$1" value="$2"
@@ -165,6 +168,11 @@ pkg_install() {
 
 install_prerequisites() {
     prog 0.08 "Пакеты..."
+    if command -v ip >/dev/null && command -v systemctl >/dev/null &&
+       { command -v iptables >/dev/null || command -v nft >/dev/null; }; then
+        log_info "Системные утилиты доступны; установка и обновление пакетов не нужны"
+        return 0
+    fi
     pkg_update
     log_step "Установка базовых зависимостей..."
 
@@ -197,11 +205,32 @@ require_runtime_tools() {
 
 # ─── Автоопределение WAN-интерфейса ──────────────────────────────────────────
 detect_wan_interface() {
-    local iface=""
-    iface=$(ip route show default 2>/dev/null | head -1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
-    [ -z "$iface" ] && iface=$(ip -4 addr show scope global 2>/dev/null | grep -oP '(?<=dev )\S+' | head -1)
-    [ -z "$iface" ] && iface=$(ls /sys/class/net/ | grep -v lo | head -1)
-    echo "$iface"
+    local routes iface="" addresses candidate ignored
+    routes=$(ip -4 route show default) || return 1
+    iface=$(printf '%s\n' "$routes" | awk '$1=="default" {for(i=1;i<NF;i++) if($i=="dev") {print $(i+1); exit}}')
+    if [ -n "$iface" ]; then
+        [ "$iface" != lo ] && [ "$iface" != "$WDTT_IFACE" ] || return 1
+        ip link show dev "$iface" >/dev/null 2>&1 || return 1
+        printf '%s\n' "$iface"
+        return 0
+    fi
+    # A nonempty unusable/blocked route must not turn into a guessed interface.
+    [ -z "$routes" ] || return 1
+    addresses=$(ip -4 -o addr show up scope global) || return 1
+    while read -r ignored candidate ignored; do
+        [ -n "$candidate" ] || continue
+        # Prefer a real name containing @ when it exists. Otherwise remove
+        # only the display metadata and verify the resulting kernel name.
+        if ! ip link show dev "$candidate" >/dev/null 2>&1; then
+            candidate=${candidate%%@*}
+            ip link show dev "$candidate" >/dev/null 2>&1 || continue
+        fi
+        case "$candidate" in lo|"$WDTT_IFACE") continue ;; esac
+        [ -z "$iface" ] || [ "$iface" = "$candidate" ] || return 1
+        iface=$candidate
+    done <<< "$addresses"
+    [ -n "$iface" ] || return 1
+    printf '%s\n' "$iface"
 }
 
 # ─── Firewall helpers ────────────────────────────────────────────────────────
@@ -215,72 +244,81 @@ iptables_add_input() {
         *) return 0 ;;
     esac
     [ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null || return 0
-    iptables -C INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || \
-        iptables -I INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || true
+    iptables -w 5 -C INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT 2>/dev/null || \
+        iptables -w 5 -I INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT || return 1
+    iptables -w 5 -C INPUT -p "$proto" --dport "$port" -m comment --comment "$comment" -j ACCEPT
 }
 
 mirror_port_to_iptables() {
     local proto="$1" port="$2" source="$3"
-    iptables_add_input "$proto" "$port" "$IPT_MIRROR_COMMENT"
+    # A repeat must neither duplicate an existing copy nor manufacture a
+    # new copy from an older WDTT-owned permit in the nft compatibility view.
+    case "$proto:$port" in tcp:[0-9]*|udp:[0-9]*) ;; *) return 0;; esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 0
+    if iptables -w 5 -C INPUT -p "$proto" --dport "$port" -m comment --comment "$IPT_MIRROR_COMMENT" -j ACCEPT 2>/dev/null; then
+        return 0
+    fi
+    iptables_add_input "$proto" "$port" "$IPT_MIRROR_COMMENT" || return 1
     log_info "iptables: сохранён доступ $port/$proto из $source"
 }
 
 mirror_existing_firewall_ports_to_iptables() {
-    [ "$FW_BACKEND" = "iptables" ] || return 0
-    local tmp
-    tmp="$(mktemp)"
-
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-        log_info "UFW активен: переношу разрешённые tcp/udp порты в iptables"
-        ufw status 2>/dev/null | sed -nE 's#^([0-9]{1,5})/(tcp|udp)[[:space:]].*ALLOW IN.*#\2 \1 ufw#p' >> "$tmp" || true
-    fi
-
-    if command -v nft >/dev/null 2>&1; then
-        local nft_ports
-        nft_ports="$(nft -a list ruleset 2>/dev/null | sed -nE 's/.*(tcp|udp) dport ([0-9]{1,5}).*accept.*/\1 \2 nft/p' | sort -u || true)"
-        if [ -n "$nft_ports" ]; then
-            log_info "nftables найден: переношу простые accept dport правила в iptables"
-            printf '%s\n' "$nft_ports" >> "$tmp"
-        fi
-    fi
-
-    if [ -s "$tmp" ]; then
-        sort -u "$tmp" | while read -r proto port source; do
-            mirror_port_to_iptables "$proto" "$port" "$source"
-        done
-    else
-        log_info "UFW/nftables разрешённых tcp/udp портов для переноса не найдено"
-    fi
-    rm -f "$tmp"
+    # Port-only copies discard source restrictions and can expose SSH/services.
+    # Historical rules are retained, never mirrored into a second firewall.
+    return 0
 }
 
 detect_firewall() {
-    if ! command -v iptables &>/dev/null; then
-        log_warn "iptables не найден. Пытаюсь установить firewall-пакеты..."
+    if ! command -v iptables &>/dev/null && ! command -v nft &>/dev/null; then
+        log_warn "iptables/nft не найдены. Пытаюсь установить firewall-пакеты..."
         pkg_update
         pkg_install iptables nftables || true
     fi
     if command -v iptables &>/dev/null; then
         FW_BACKEND="iptables"
         log_info "Firewall backend: iptables (принудительно)"
-        mirror_existing_firewall_ports_to_iptables
+        # Existing permits can be source/interface limited. Never mirror them
+        # as unrestricted accepts or alter SSH policy during a WDTT install.
+    elif command -v nft &>/dev/null; then
+        FW_BACKEND="nft"
+        log_info "Firewall backend: nftables"
     else
-        FW_BACKEND="none"
-        log_warn "iptables не найден. Установка продолжится, но NAT/firewall нужно настроить вручную."
+        die "Не найдены iptables/nft: автоматическая настройка NAT невозможна."
     fi
 }
 
+assert_no_network_collision() {
+    command -v ss >/dev/null || die "Для проверки занятых портов требуется ss (iproute2)."
+    if ip link show wdtt0 >/dev/null 2>&1; then
+        die "Интерфейс wdtt0 уже используется. Чужой интерфейс не удаляется."
+    fi
+    [ -z "$(ss -H -lun "sport = :$DTLS_PORT")" ] && [ -z "$(ss -H -lun "sport = :$WG_PORT")" ] ||
+        die "Выбранный UDP-порт занят другой службой. Измените порты TARVIS и повторите установку."
+    ip -4 route show table all | awk '
+      function address(s,a,n){n=split(s,a,".");if(n!=4)return -1;return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+      BEGIN{target=((10*256+66)*256+66)*256;conflict=0}
+      {n=split($1,p,"/");bits=(n==2?p[2]:32);ip=address(p[1]);if(ip>=0&&bits>0&&bits<=32){size=2^(32-bits);first=int(ip/size)*size;if(first<=target+255&&first+size-1>=target)conflict=1}}
+      END{exit conflict}' || die "Подсеть 10.66.66.0/24 пересекается с существующим маршрутом. Сеть сервера не изменялась."
+}
+
 # ─── Firewall-абстракция ─────────────────────────────────────────────────────
+ensure_nft_wdtt() {
+    nft list table inet wdtt >/dev/null 2>&1 || nft add table inet wdtt || return 1
+    nft list chain inet wdtt input >/dev/null 2>&1 ||
+        nft add chain inet wdtt input '{ type filter hook input priority 0; policy accept; }' || return 1
+    nft list chain inet wdtt forward >/dev/null 2>&1 ||
+        nft add chain inet wdtt forward '{ type filter hook forward priority 0; policy accept; }'
+}
+
 fw_add_input_udp() {
     local port="$1"
     case "$FW_BACKEND" in
         iptables)
-            iptables -C INPUT -p udp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT -p udp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
+            iptables_add_input udp "$port" "$IPT_COMMENT"
             ;;
         nft)
-            ensure_nft_wdtt
-            nft add rule inet wdtt input udp dport "$port" accept 2>/dev/null || true
+            ensure_nft_wdtt || return 1
+            nft add rule inet wdtt input udp dport "$port" accept
             ;;
         none) ;;
     esac
@@ -290,12 +328,11 @@ fw_add_input_tcp() {
     local port="$1"
     case "$FW_BACKEND" in
         iptables)
-            iptables -C INPUT -p tcp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT -p tcp --dport "$port" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
+            iptables_add_input tcp "$port" "$IPT_COMMENT"
             ;;
         nft)
-            ensure_nft_wdtt
-            nft add rule inet wdtt input tcp dport "$port" accept 2>/dev/null || true
+            ensure_nft_wdtt || return 1
+            nft add rule inet wdtt input tcp dport "$port" accept
             ;;
         none) ;;
     esac
@@ -312,17 +349,19 @@ fw_add_input_udp_range() {
 fw_add_forward() {
     case "$FW_BACKEND" in
         iptables)
-            iptables -C FORWARD -i "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
-                iptables -I FORWARD -i "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
-            iptables -C FORWARD -o "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
-                iptables -I FORWARD -o "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
+            iptables -w 5 -C FORWARD -i "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
+                iptables -w 5 -I FORWARD -i "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT || return 1
+            iptables -w 5 -C FORWARD -o "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || \
+                iptables -w 5 -I FORWARD -o "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT || return 1
+            iptables -w 5 -C FORWARD -i "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT &&
+                iptables -w 5 -C FORWARD -o "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT
             ;;
         nft)
-            ensure_nft_wdtt
-            nft add rule inet wdtt forward iifname "$WDTT_IFACE" accept 2>/dev/null || true
-            nft add rule inet wdtt forward oifname "$WDTT_IFACE" accept 2>/dev/null || true
+            ensure_nft_wdtt || return 1
+            nft insert rule inet wdtt forward iifname "\"$WDTT_IFACE\"" accept || return 1
+            nft insert rule inet wdtt forward oifname "\"$WDTT_IFACE\"" accept
             ;;
-        none) ;;
+        *) return 1 ;;
     esac
 }
 
@@ -330,15 +369,19 @@ fw_add_masquerade() {
     local iface="$1" subnet="$2"
     case "$FW_BACKEND" in
         iptables)
-            iptables -t nat -C POSTROUTING -s "$subnet" -o "$iface" -m comment --comment "$IPT_COMMENT" -j MASQUERADE 2>/dev/null || \
-                iptables -t nat -A POSTROUTING -s "$subnet" -o "$iface" -m comment --comment "$IPT_COMMENT" -j MASQUERADE 2>/dev/null || true
+            iptables -w 5 -t nat -C POSTROUTING -s "$subnet" -o "$iface" -m comment --comment "$IPT_COMMENT" -j MASQUERADE 2>/dev/null || \
+                iptables -w 5 -t nat -I POSTROUTING 1 -s "$subnet" -o "$iface" -m comment --comment "$IPT_COMMENT" -j MASQUERADE || return 1
+            iptables -w 5 -t nat -C POSTROUTING -s "$subnet" -o "$iface" -m comment --comment "$IPT_COMMENT" -j MASQUERADE
             ;;
         nft)
-            nft add table ip wdtt 2>/dev/null || true
-            nft add chain ip wdtt postrouting '{ type nat hook postrouting priority 100; }' 2>/dev/null || true
-            nft add rule ip wdtt postrouting ip saddr "$subnet" oifname "$iface" masquerade 2>/dev/null || true
+            nft list table ip wdtt >/dev/null 2>&1 || nft add table ip wdtt || return 1
+            nft list chain ip wdtt postrouting >/dev/null 2>&1 ||
+                nft add chain ip wdtt postrouting '{ type nat hook postrouting priority 100; }' || return 1
+            local quoted_iface=${iface//\\/\\\\}
+            quoted_iface=${quoted_iface//\"/\\\"}
+            nft insert rule ip wdtt postrouting ip saddr "$subnet" oifname "\"$quoted_iface\"" masquerade
             ;;
-        none) ;;
+        *) return 1 ;;
     esac
 }
 
@@ -346,7 +389,7 @@ fw_add_mss_clamping() {
     local subnet="$1"
     case "$FW_BACKEND" in
         iptables)
-            # Применяем правило ТОЛЬКО к нашей подсети WDTT
+            # Применяем правило ТОЛЬКО к нашей подсети TARVIS
             iptables -t mangle -C FORWARD -s "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
                 iptables -t mangle -I FORWARD -s "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
             iptables -t mangle -C FORWARD -d "$subnet" -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \
@@ -378,17 +421,18 @@ fw_cleanup_wdtt_rules() {
             iptables -t mangle -D FORWARD -d 10.66.66.0/24 -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment "$IPT_COMMENT" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
             iptables -D INPUT -p udp --dport ${DTLS_PORT} -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
             iptables -D INPUT -p udp --dport ${WG_PORT} -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
-            iptables -D INPUT -p tcp --dport ${SSH_PORT} -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
-            iptables -D INPUT -p tcp --dport 22 -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
             iptables -D FORWARD -i "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
             iptables -D FORWARD -o "$WDTT_IFACE" -m comment --comment "$IPT_COMMENT" -j ACCEPT 2>/dev/null || true
         done
     fi
-    if command -v nft >/dev/null 2>&1; then
-        nft delete table ip wdtt 2>/dev/null || true
-        nft delete table inet wdtt 2>/dev/null || true
-        nft delete table inet wdtt_mangle 2>/dev/null || true
-    fi
+    # A WDTT-named nft table can contain administrator rules. Current runtime
+    # cleanup uses the server's exact, journalled rules; never delete a table.
+}
+
+cleanup_wdtt_network() {
+    [ -e "$WDTT_CONFIG_DIR/.network-state.json" ] || [ -L "$WDTT_CONFIG_DIR/.network-state.json" ] || return 0
+    [ -f "$WDTT_SERVER_BINARY_PATH" ] && [ ! -L "$WDTT_SERVER_BINARY_PATH" ] && [ -x "$WDTT_SERVER_BINARY_PATH" ] || return 1
+    "$WDTT_SERVER_BINARY_PATH" -config-dir "$WDTT_CONFIG_DIR" -network-cleanup
 }
 
 secure_preserved_config() {
@@ -403,15 +447,42 @@ secure_preserved_config() {
     done
 }
 
+# Keep this predicate aligned with Android's serverInstallationFileHelpers.
+wdtt_config_directory_safe() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    [ "$(stat -c %u "$1")" = "$(id -u)" ] || return 1
+    case "$(stat -c %a "$1")" in [0-7][0145][0145]) return 0;; *) return 1;; esac
+}
+
+wdtt_config_state_present() {
+    local path="$1" entry
+    [ -e "$path" ] || [ -L "$path" ] || return 1
+    wdtt_config_directory_safe "$path" || return 0
+    entry="$(find "$path" -mindepth 1 -maxdepth 1 ! -name outbound -print -quit)" || return 0
+    [ -z "$entry" ] || return 0
+    if [ -e "$path/outbound" ] || [ -L "$path/outbound" ]; then
+        wdtt_config_directory_safe "$path/outbound" || return 0
+        entry="$(find "$path/outbound" -mindepth 1 -maxdepth 1 -print -quit)" || return 0
+        [ -z "$entry" ] || return 0
+    fi
+    return 1
+}
+
 validate_deploy_data_mode() {
     local database="$WDTT_CONFIG_DIR/$WDTT_ACCESS_DB"
+    if [ -e "$WDTT_STANDALONE_OWNERSHIP_PATH" ] || [ -L "$WDTT_STANDALONE_OWNERSHIP_PATH" ] ||
+       [ -e "$WDTT_STANDALONE_TRANSACTION_PATH" ] || [ -L "$WDTT_STANDALONE_TRANSACTION_PATH" ] ||
+       { [ -f "$WDTT_SYSTEMD_UNIT_PATH" ] && grep -Fqx "# ${WDTT_STANDALONE_MARKER}" "$WDTT_SYSTEMD_UNIT_PATH"; }; then
+        die "Операция остановлена: сервер управляется ручным установщиком или его транзакция не завершена. Сначала завершите восстановление и передачу управления."
+    fi
     case "$WDTT_INSTALL_MODE" in
         fresh)
             [ "$WDTT_PRESERVE_DATA" = "0" ] ||
                 die "Первичная установка несовместима с режимом сохранения"
-            if [ -e "$WDTT_SYSTEMD_UNIT_PATH" ] || [ -e "$WDTT_SERVER_BINARY_PATH" ] ||
-               [ -e "$WDTT_CONFIG_DIR" ]; then
-                die "Первичная установка остановлена: после проверки появились следы WDTT"
+            if [ -e "$WDTT_SYSTEMD_UNIT_PATH" ] || [ -L "$WDTT_SYSTEMD_UNIT_PATH" ] ||
+               [ -e "$WDTT_SERVER_BINARY_PATH" ] || [ -L "$WDTT_SERVER_BINARY_PATH" ] ||
+               wdtt_config_state_present "$WDTT_CONFIG_DIR"; then
+                die "Первичная установка остановлена: после проверки появились следы TARVIS"
             fi
             ;;
         preserve)
@@ -423,9 +494,15 @@ validate_deploy_data_mode() {
             fi
             [ -d "$WDTT_CONFIG_DIR" ] && [ ! -L "$WDTT_CONFIG_DIR" ] ||
                 die "Обновление остановлено: каталог данных Android-установки изменился после проверки"
-            if [ -f "$WDTT_CONFIG_DIR/.android-deploy-preserved" ] &&
-               [ ! -L "$WDTT_CONFIG_DIR/.android-deploy-preserved" ] &&
-               grep -Fqx "$WDTT_ANDROID_PRESERVED_MARKER" "$WDTT_CONFIG_DIR/.android-deploy-preserved"; then
+            local preserved_extra
+            preserved_extra=$(find "$WDTT_CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name "$WDTT_ACCESS_DB" ! -name "$WDTT_WG_KEYS" -print -quit)
+            if { [ -f "$WDTT_CONFIG_DIR/.android-deploy-preserved" ] &&
+                 [ ! -L "$WDTT_CONFIG_DIR/.android-deploy-preserved" ] &&
+                 grep -Fqx "$WDTT_ANDROID_PRESERVED_MARKER" "$WDTT_CONFIG_DIR/.android-deploy-preserved"; } ||
+               { [ ! -e "$WDTT_SYSTEMD_UNIT_PATH" ] && [ ! -L "$WDTT_SYSTEMD_UNIT_PATH" ] &&
+                 [ ! -e "$WDTT_SERVER_BINARY_PATH" ] && [ ! -L "$WDTT_SERVER_BINARY_PATH" ] &&
+                 [ -z "$preserved_extra" ] && [ "$(stat -c %a "$WDTT_CONFIG_DIR")" = 700 ] &&
+                 [ "$(stat -c %a "$database")" = 600 ] && [ "$(stat -c %a "$WDTT_CONFIG_DIR/$WDTT_WG_KEYS")" = 600 ]; }; then
                 [ ! -e "$WDTT_SYSTEMD_UNIT_PATH" ] && [ ! -e "$WDTT_SERVER_BINARY_PATH" ] &&
                   [ -f "$WDTT_CONFIG_DIR/$WDTT_ACCESS_DB" ] && [ ! -L "$WDTT_CONFIG_DIR/$WDTT_ACCESS_DB" ] &&
                   [ -f "$WDTT_CONFIG_DIR/$WDTT_WG_KEYS" ] && [ ! -L "$WDTT_CONFIG_DIR/$WDTT_WG_KEYS" ] ||
@@ -434,7 +511,10 @@ validate_deploy_data_mode() {
               [ -f "$WDTT_SYSTEMD_UNIT_PATH" ] && [ ! -L "$WDTT_SYSTEMD_UNIT_PATH" ] &&
                 [ -x "$WDTT_SERVER_BINARY_PATH" ] && [ ! -L "$WDTT_SERVER_BINARY_PATH" ] ||
                   die "Обновление остановлено: признаки Android-установки изменились после проверки"
-              if ! grep -Fqx "# ${WDTT_ANDROID_DEPLOY_MARKER}" "$WDTT_SYSTEMD_UNIT_PATH"; then
+              if grep -Fqx "# ${WDTT_ANDROID_DEPLOY_MARKER}" "$WDTT_SYSTEMD_UNIT_PATH"; then
+                grep -Fqx "# ${WDTT_ANDROID_CONTRACT_MARKER}" "$WDTT_SYSTEMD_UNIT_PATH" ||
+                    die "Обновление остановлено: версия контракта установки не поддерживается"
+              else
                 [ -f "$WDTT_CONFIG_DIR/$WDTT_WG_KEYS" ] &&
                   [ ! -L "$WDTT_CONFIG_DIR/$WDTT_WG_KEYS" ] &&
                   grep -Eq '^ExecStart=/usr/local/bin/wdtt-server([[:space:]]|$)' "$WDTT_SYSTEMD_UNIT_PATH" &&
@@ -453,7 +533,7 @@ validate_deploy_data_mode() {
             ;;
     esac
     if [ -e "$database" ] && [ "$WDTT_PRESERVE_DATA" != "1" ]; then
-        die "Найдена существующая база WDTT. Обновление разрешено только в режиме сохранения; явный сброс должен заранее удалить старую базу после подтверждения в приложении."
+        die "Найдена существующая база TARVIS. Обновление разрешено только в режиме сохранения; явный сброс должен заранее удалить старую базу после подтверждения в приложении."
     fi
     if [ "$WDTT_PRESERVE_DATA" = "1" ]; then
         [ -f "$database" ] && [ ! -L "$database" ] && [ -s "$database" ] ||
@@ -462,9 +542,9 @@ validate_deploy_data_mode() {
     fi
     if [ -n "$WDTT_STAGED_DB" ]; then
         [ -f "$WDTT_STAGED_DB" ] && [ ! -L "$WDTT_STAGED_DB" ] && [ -s "$WDTT_STAGED_DB" ] ||
-            die "Подготовленная база WDTT отсутствует или небезопасна"
+            die "Подготовленная база TARVIS отсутствует или небезопасна"
         [ "$(stat -c '%a' "$WDTT_STAGED_DB")" = "600" ] ||
-            die "Подготовленная база WDTT должна иметь права 600"
+            die "Подготовленная база TARVIS должна иметь права 600"
     fi
 }
 
@@ -472,20 +552,17 @@ validate_deploy_data_mode() {
 #  WDTT PLUS SERVER DEPLOYMENT
 # ══════════════════════════════════════════════════════════════════════════════
 
-# ─── Очистка старого WDTT ─────────────────────────────────────────────────────
+# ─── Очистка старого TARVIS ─────────────────────────────────────────────────────
 wdtt_cleanup() {
     prog 0.05 "Очистка..."
-    echo "🧹 Очистка старой установки WDTT Plus..."
+    echo "🧹 Очистка старой установки TARVIS..."
 
     systemctl unmask wdtt 2>/dev/null || true
     systemctl stop wdtt 2>/dev/null || true
-    pkill -x wdtt-server 2>/dev/null || killall wdtt-server 2>/dev/null || true
-
-    # Удаляем только собственный интерфейс WDTT.
-    ip link show "$WDTT_IFACE" >/dev/null 2>&1 && ip link del "$WDTT_IFACE" 2>/dev/null || true
-
-    # Удаляем старые правила NAT для WDTT подсети
-    fw_cleanup_wdtt_rules "$(detect_wan_interface)"
+    cleanup_wdtt_network || die "Не удалось безопасно восстановить сеть TARVIS; данные и журнал сохранены."
+    if ip link show "$WDTT_IFACE" >/dev/null 2>&1; then
+        die "Интерфейс wdtt0 уже существует без подтверждённого владения. Чужой интерфейс не удаляется."
+    fi
 
     if [ "$WDTT_PRESERVE_DATA" = "1" ]; then
         secure_preserved_config
@@ -502,32 +579,8 @@ wdtt_cleanup() {
 
 # ─── Sysctl тюнинг ───────────────────────────────────────────────────────────
 setup_sysctl() {
-    prog 0.20 "Sysctl..."
-    echo "⚙️  Настройка сетевых параметров..."
-
-    echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
-    mkdir -p /etc/sysctl.d
-    cat > /etc/sysctl.d/99-wdtt.conf << 'SYSEOF'
-net.ipv4.ip_forward = 1
-net.core.default_qdisc = fq
-net.core.rmem_max = 25165824
-net.core.wmem_max = 25165824
-net.core.rmem_default = 4194304
-net.core.wmem_default = 4194304
-net.core.netdev_max_backlog = 16384
-net.ipv4.udp_rmem_min = 262144
-net.ipv4.udp_wmem_min = 262144
-net.ipv4.tcp_rmem = 4096 87380 25165824
-net.ipv4.tcp_wmem = 4096 65536 25165824
-SYSEOF
-
-    if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-        echo 'net.ipv4.tcp_congestion_control = bbr' >> /etc/sysctl.d/99-wdtt.conf
-    fi
-
-    sysctl -p /etc/sysctl.d/99-wdtt.conf >/dev/null 2>&1 || true
-
-    echo "✓ Sysctl настроен"
+    prog 0.20 "Проверка сети..."
+    echo "✓ Общие настройки TCP/UDP сохраняются; необходимой пересылкой IPv4 управляет журнал сервера."
 }
 
 # ─── Настройка NAT + Firewall ─────────────────────────────────────────────────
@@ -536,37 +589,22 @@ setup_nat_and_firewall() {
     echo "🛡  Настройка NAT и фаервола..."
 
     local iface
-    iface=$(detect_wan_interface)
-
-    if [ -z "$iface" ]; then
-        log_warn "Не удалось определить WAN-интерфейс!"
-        log_warn "Настройте NAT вручную для подсети 10.66.66.0/24."
-        return 0
-    fi
+    iface=$(detect_wan_interface) || die "Не удалось однозначно определить готовый WAN-интерфейс IPv4."
 
     log_info "WAN-интерфейс: $iface"
 
-    # === WDTT порты ===
-    fw_add_input_udp "$DTLS_PORT"   # 56000 — DTLS сервер
-    fw_add_input_udp "$WG_PORT"     # 56001 — WireGuard
-    fw_add_input_tcp "$SSH_PORT"    # SSH порт, указанный пользователем в приложении
-
-    # === Forward ===
-    fw_add_forward
-
-    # === NAT: MASQUERADE для подсети WireGuard ===
-    fw_add_masquerade "$iface" "10.66.66.0/24"
-    
-    # === MSS Clamping для исправления MTU (DonationAlerts / Cloudflare) ===
-    fw_add_mss_clamping "10.66.66.0/24"
+    # === TARVIS порты ===
+    # App-owned units opt into exactly these UDP permits with -manage-input.
+    # INPUT/NAT/FORWARD are created by wdtt-server after its durable checkpoint.
+    # Duplicating them here would make a failed first install unrollable.
 
     if [ "$FW_BACKEND" = "none" ]; then
         echo "⚠ NAT не настроен автоматически: firewall-бэкенд отсутствует"
     else
-        echo "✓ NAT: MASQUERADE на $iface для 10.66.66.0/24"
+        echo "Сервер настроит MASQUERADE на $iface для 10.66.66.0/24 после сохранения сетевого журнала"
     fi
-    echo "✓ Порты: ${DTLS_PORT}/udp(DTLS), ${WG_PORT}/udp(WG), ${SSH_PORT}/tcp(SSH)"
-    echo "✓ TCP MSS Clamping включен"
+    echo "UDP-порты TARVIS: ${DTLS_PORT} (DTLS), ${WG_PORT} (WireGuard)"
+    echo "Настройка TCP MSS Clamping будет проверена сервером при запуске"
 }
 
 # ─── Установка бинарника wdtt-server ──────────────────────────────────────────
@@ -612,10 +650,10 @@ setup_wdtt_binary() {
     secure_preserved_config
 }
 
-# ─── Systemd-сервис WDTT ─────────────────────────────────────────────────────
+# ─── Systemd-сервис TARVIS ─────────────────────────────────────────────────────
 setup_wdtt_service() {
     prog 0.75 "Сервис..."
-    echo "🔧 Создание systemd-сервиса WDTT Plus..."
+    echo "🔧 Создание systemd-сервиса TARVIS..."
 
 local unit_tmp="/etc/systemd/system/.wdtt.service.new"
 local dns_arg=""
@@ -625,15 +663,13 @@ cat > "$unit_tmp" << WDTTSVC
 # ${WDTT_ANDROID_DEPLOY_MARKER}
 # ${WDTT_ANDROID_CONTRACT_MARKER}
 [Unit]
-Description=WDTT Plus Server
+Description=TARVIS Server
 After=network.target network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=-/usr/bin/env bash -c "ip link show ${WDTT_IFACE} >/dev/null 2>&1 && ip link del ${WDTT_IFACE} 2>/dev/null || true"
-ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then iptables -C INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${DTLS_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p udp --dport ${WG_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${WG_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; iptables -C INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${SSH_PORT} -m comment --comment ${IPT_COMMENT} -j ACCEPT; fi"
-ExecStart=${WDTT_SERVER_BINARY_PATH} -listen 0.0.0.0:${DTLS_PORT} -wg-port ${WG_PORT} -config-dir ${WDTT_CONFIG_DIR} -max-passwords ${MAX_PASSWORDS} -max-workers-per-access ${MAX_WORKERS_PER_ACCESS} -max-handshakes ${MAX_HANDSHAKES} -handshake-rate ${HANDSHAKE_RATE} -max-client-mbps ${MAX_CLIENT_MBPS} -wg-backend ${WG_BACKEND}${dns_arg}
+ExecStart=${WDTT_SERVER_BINARY_PATH} -listen 0.0.0.0:${DTLS_PORT} -wg-port ${WG_PORT} -config-dir ${WDTT_CONFIG_DIR} -max-passwords ${MAX_PASSWORDS} -max-workers-per-access ${MAX_WORKERS_PER_ACCESS} -max-handshakes ${MAX_HANDSHAKES} -handshake-rate ${HANDSHAKE_RATE} -max-client-mbps ${MAX_CLIENT_MBPS} -wg-backend ${WG_BACKEND}${dns_arg} -manage-input
 Restart=always
 RestartSec=5
 LimitNOFILE=65535
@@ -651,10 +687,64 @@ WDTTSVC
     echo "✓ Сервис wdtt.service создан и включён"
 }
 
-# ─── Запуск WDTT ─────────────────────────────────────────────────────────────
+# Retire only exact historical hooks generated by this deploy script. Never
+# remove an administrator's custom hook, open SSH, or regenerate other settings.
+secure_wdtt_service() {
+    local replacement
+    replacement=$(mktemp "$(dirname "$WDTT_SYSTEMD_UNIT_PATH")/.wdtt-unit.XXXXXX")
+    python3 - "$WDTT_SYSTEMD_UNIT_PATH" "$replacement" "${WDTT_SERVICE_BASELINE:-}" "${WDTT_EXPECTED_UNIT:-}" <<'WDTT_SAFE_UNIT'
+import os,re,stat,sys
+source,target,baseline,expected=sys.argv[1:]
+info=os.lstat(source)
+if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>262144: raise ValueError('unsafe unit')
+with open(source,'rb') as file: raw=file.read()
+if baseline:
+    with open(baseline,'rb') as file:
+        if file.read()!=raw: raise ValueError('service changed since backup')
+text=raw.decode('utf-8')
+if '# Managed by WDTT Plus Android deploy\n' not in text:
+    text='# Managed by WDTT Plus Android deploy\n# WDTT deploy compatibility: 1\n'+text
+link='ExecStartPre=-/usr/bin/env bash -c "ip link show wdtt0 >/dev/null 2>&1 && ip link del wdtt0 2>/dev/null || true"'
+prefix='ExecStartPre=-/usr/bin/env bash -c "if command -v iptables >/dev/null 2>&1; then '
+def permit(protocol,name):
+    command=f'iptables -C INPUT -p {protocol} --dport PORT -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || iptables -I INPUT -p {protocol} --dport PORT -m comment --comment WDTT_MANAGED -j ACCEPT;'
+    return re.escape(command).replace('PORT',f'(?P<{name}>[1-9][0-9]{{0,4}})',1).replace('PORT',f'(?P={name})',1)
+old_input=re.escape(prefix)+permit('udp','dtls')+r'\ '+permit('udp','wg')+r'\ '+permit('tcp','ssh')+re.escape(' fi"')
+result=[]
+for line in text.splitlines(keepends=True):
+    value=line.rstrip('\r\n')
+    if value==link or re.fullmatch(old_input,value): continue
+    if value.startswith('ExecStart=/usr/local/bin/wdtt-server ') and not value.endswith('\\') and not re.search(r'(?:^|\s)--?manage-input(?:[=\s]|$)',value):
+        line=value+' -manage-input\n'
+    result.append(line)
+data=''.join(result).encode('utf-8')
+with open(target,'wb') as file: file.write(data);file.flush();os.fsync(file.fileno())
+if expected:
+    with open(expected,'xb') as file: file.write(data);file.flush();os.fsync(file.fileno())
+WDTT_SAFE_UNIT
+    chmod --reference="$WDTT_SYSTEMD_UNIT_PATH" "$replacement"
+    mv -f -- "$replacement" "$WDTT_SYSTEMD_UNIT_PATH"
+    systemctl daemon-reload
+}
+
+# Updating an established app installation must not regenerate the service,
+# firewall or sysctl settings with defaults from a different device.
+update_preserved_installation() {
+    setup_wdtt_binary
+    secure_wdtt_service
+    if [ "${WDTT_START_SERVICE:-1}" = 0 ]; then
+        ! systemctl is-active --quiet wdtt || die "Служба неожиданно запущена другим процессом"
+        echo WDTT_INSTALL_SERVICE=inactive
+        echo WDTT_INSTALL_RESULT=success
+    else
+        start_wdtt
+    fi
+}
+
+# ─── Запуск TARVIS ─────────────────────────────────────────────────────────────
 start_wdtt() {
     prog 0.90 "Запуск..."
-    echo "🚀 Запуск WDTT Plus Server..."
+    echo "🚀 Запуск TARVIS Server..."
 
     if [ ! -f /usr/local/bin/wdtt-server ]; then
         echo "⚠ wdtt-server не установлен — запуск пропущен"
@@ -695,29 +785,30 @@ start_wdtt() {
 
 # ─── Команда: uninstall ──────────────────────────────────────────────────────
 do_uninstall() {
-    log_step "Удаление WDTT Plus..."
+    log_step "Удаление TARVIS..."
 
     systemctl stop wdtt 2>/dev/null || true
+    cleanup_wdtt_network || die "Восстановление сети не завершено; установочные файлы и журнал сохранены."
+    if ip link show "$WDTT_IFACE" >/dev/null 2>&1; then
+        die "Интерфейс wdtt0 не подтвердил владение; удаление остановлено без очистки чужой сети."
+    fi
     systemctl disable wdtt 2>/dev/null || true
     rm -f /etc/systemd/system/wdtt.service
     systemctl daemon-reload
 
-    ip link show "$WDTT_IFACE" >/dev/null 2>&1 && ip link del "$WDTT_IFACE" 2>/dev/null || true
-    pkill -x wdtt-server 2>/dev/null || true
-
-    fw_cleanup_wdtt_rules "$(detect_wan_interface)"
+    log_info "Старые правила без журнала владения сохранены для проверки администратором"
 
     rm -f /usr/local/bin/wdtt-server
     secure_preserved_config
-    rm -f /etc/sysctl.d/99-wdtt.conf
-    sysctl --system >/dev/null 2>&1 || true
+    # Historical sysctl files may have administrator edits. Do not delete them
+    # or reapply every host sysctl as a side effect of removing WDTT.
 
-    log_info "WDTT Plus удалён. База доступа сохранена: ${WDTT_CONFIG_DIR}/${WDTT_ACCESS_DB}"
+    log_info "TARVIS удалён. База доступа сохранена: ${WDTT_CONFIG_DIR}/${WDTT_ACCESS_DB}"
 }
 
 # ─── Команда: status ─────────────────────────────────────────────────────────
 do_status() {
-    echo "Статус WDTT Plus:"
+    echo "Статус TARVIS:"
     echo ""
     if systemctl is-active wdtt &>/dev/null; then
         log_info "Сервис: АКТИВЕН"
@@ -741,7 +832,7 @@ do_status() {
 # ══════════════════════════════════════════════════════════════════════════════
 main() {
     echo "╔══════════════════════════════════════════════════════════════╗"
-    echo "║       WDTT Plus Server — Installer v${SCRIPT_VERSION}                    ║"
+    echo "║       TARVIS Server — Installer v${SCRIPT_VERSION}                    ║"
     echo "║       DTLS: ${DTLS_PORT}  |  WG: ${WG_PORT}  |  SSH: ${SSH_PORT}       ║"
     echo "╚══════════════════════════════════════════════════════════════╝"
 
@@ -753,7 +844,7 @@ main() {
     validate_runtime_limits
 
     mkdir -p "$(dirname "$LOG_FILE")"
-    echo "=== WDTT Plus Installer v${SCRIPT_VERSION} — $(date) ===" >> "$LOG_FILE"
+    echo "=== TARVIS Installer v${SCRIPT_VERSION} — $(date) ===" >> "$LOG_FILE"
 
     case "$action" in
         status|--status|-s)
@@ -766,11 +857,17 @@ main() {
             ;;
         install|--install|-i|*)
             validate_deploy_data_mode
+            if [ "$WDTT_INSTALL_MODE" = preserve ] && [ -f "$WDTT_SYSTEMD_UNIT_PATH" ]; then
+                # The caller holds the shared lock and a verified rollback copy.
+                update_preserved_installation
+                return
+            fi
             detect_os
             install_prerequisites
             require_runtime_tools
             detect_firewall
             wdtt_cleanup
+            assert_no_network_collision
             setup_sysctl
             setup_nat_and_firewall
             setup_wdtt_binary

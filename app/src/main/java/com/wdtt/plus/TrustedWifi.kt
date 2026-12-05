@@ -154,11 +154,13 @@ internal fun decideTrustedWifiTransition(
 
 internal fun shouldKeepTunnelServiceAlive(
     tunnelRunning: Boolean,
-    tunnelStarting: Boolean,
+    tunnelTransition: TunnelTransition,
+    pendingStart: Boolean,
     tunnelPaused: Boolean,
     trustedWifiWaiting: Boolean,
     trustedWifiResumeInProgress: Boolean
-): Boolean = tunnelRunning || tunnelStarting || tunnelPaused || trustedWifiWaiting || trustedWifiResumeInProgress
+): Boolean = tunnelRunning || tunnelTransition == TunnelTransition.STARTING || pendingStart ||
+    tunnelPaused || trustedWifiWaiting || trustedWifiResumeInProgress
 
 fun sanitizeTrustedWifiSsid(value: String): String {
     val clean = value

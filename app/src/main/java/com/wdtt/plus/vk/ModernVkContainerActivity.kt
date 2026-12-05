@@ -31,6 +31,7 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -90,6 +91,7 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.net.URI
@@ -191,6 +193,22 @@ open class ModernVkContainerActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         @Suppress("DEPRECATION")
         receiver = intent.getParcelableExtra(EXTRA_RECEIVER)
+        session = intent.getStringExtra(EXTRA_SESSION).orEmpty()
+        registerFinishReceiver()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (fallbackRequested) return
+                val current = page
+                if (current == null && !flowGuard.mutationPossible) {
+                    receiver?.send(RESULT_CANCEL, Bundle())
+                    finish()
+                } else if (webContentVisible && !flowGuard.mutationPossible && current?.canGoBack() == true) {
+                    current.goBack()
+                } else {
+                    confirmClose = true
+                }
+            }
+        })
         setContent { WDTTTheme { ProfileSessionPreparation(status, error) {
             receiver?.send(RESULT_CANCEL, Bundle()); finish()
         } } }
@@ -198,16 +216,16 @@ open class ModernVkContainerActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 localProfile = ProfileWebSessionScope.read(this@ModernVkContainerActivity, intent)
-                vkSession.prepareProfile(localProfile.identity) { VkLocalSession.clearWebData() }
+                withTimeout(15_000L) {
+                    vkSession.prepareProfile(localProfile.identity) { VkLocalSession.clearWebData() }
+                }
                 if (!isFinishing && !isDestroyed) openPreparedContainer()
             } catch (timeout: TimeoutCancellationException) {
-                error = true
-                status = "Не удалось подготовить отдельный сеанс профиля. Закройте окно и повторите."
+                requestSafeFallback("SESSION_TIMEOUT")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                error = true
-                status = "Не удалось подготовить отдельный сеанс профиля. Получение не запускалось."
+                requestSafeFallback("SESSION_PREPARE_FAILED")
             }
         }
     }
@@ -254,16 +272,6 @@ open class ModernVkContainerActivity : ComponentActivity() {
         canLogout = hasRememberedSession || pendingLogout
         webContentVisible = !hasRememberedSession && !pendingLogout
         desktopContainerActivated = hasRememberedSession
-        if (!receiverRegistered) {
-        registerFinishReceiver()
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (fallbackRequested) return
-                val current = page
-                    if (webContentVisible && !flowGuard.mutationPossible && current?.canGoBack() == true) current.goBack() else confirmClose = true
-            }
-        })
-        }
 
         fun createPage(desktop: Boolean): WebView = WebView(this).apply {
             val sourcePage = this
@@ -370,11 +378,16 @@ open class ModernVkContainerActivity : ComponentActivity() {
                     if (view == null || view !== page || !flowGuard.acceptsPageCallbacks || fallbackRequested) return
                     captchaPageVisible = VkCaptchaPolicy.captchaPage(url.orEmpty())
                     updateCaptchaTimers()
-                    if (ModernVkContainerProtocol.isAuthenticationPage(url.orEmpty())) {
+                    if (flowGuard.waitsForLogin(ModernVkContainerProtocol.isAuthenticationPage(url.orEmpty()))) {
                         cancelPreflightTimeout()
                         webContentVisible = true
                     } else if (!waitingForConsent && (desktopContainerActivated || ModernVkContainerProtocol.shouldFocusDesktopLanding(url.orEmpty()))) {
                         webContentVisible = false
+                    }
+                    if (flowGuard.canFallback && !waitingForConsent && accountChoice == null &&
+                        !flowGuard.waitsForLogin(ModernVkContainerProtocol.isAuthenticationPage(url.orEmpty()))) {
+                        preflightTimeout.armIfIdle(PREFLIGHT_TIMEOUT_MS)
+                        updateCaptchaTimers()
                     }
                     if (!ModernVkContainerProtocol.shouldFocusDesktopLanding(url.orEmpty()) && desktopLandingZoomed) {
                         view?.zoomBy(1f / DESKTOP_LANDING_ZOOM)
@@ -414,7 +427,8 @@ open class ModernVkContainerActivity : ComponentActivity() {
                     }
                     }
                     focusDesktopLanding(view, url.orEmpty())
-                    if (flowGuard.allowPageStatus && ModernVkContainerProtocol.isMiniAppLanding(url.orEmpty())) {
+                    if (flowGuard.canFallback && !waitingForConsent && accountChoice == null &&
+                        !flowGuard.waitsForLogin(ModernVkContainerProtocol.isAuthenticationPage(url.orEmpty()))) {
                         // Repeated PAGE_READY is not progress and must not prolong
                         // preparation indefinitely. Auth pages explicitly pause it.
                         preflightTimeout.armIfIdle(PREFLIGHT_TIMEOUT_MS)
@@ -595,6 +609,11 @@ open class ModernVkContainerActivity : ComponentActivity() {
                                     loading = loading,
                                     error = error,
                                 )
+                                if (flowGuard.canFallback && !logoutInProgress && !fallbackRequested && !captchaVisible) {
+                                    TextButton(onClick = { requestSafeFallback("USER_REQUEST") }) {
+                                        Text("Другой способ")
+                                    }
+                                }
                             } else {
                                 Box(Modifier.fillMaxWidth().weight(1f).onGloballyPositioned {
                                     // Root padding is outside BoxWithConstraints' content.
@@ -680,12 +699,7 @@ open class ModernVkContainerActivity : ComponentActivity() {
 
     private fun registerFinishReceiver() {
         val filter = IntentFilter(FINISH_ACTION).apply { addAction(HANDOFF_ACTION) }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(finishReceiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(finishReceiver, filter)
-        }
+        ContextCompat.registerReceiver(this, finishReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         receiverRegistered = true
     }
 
@@ -759,8 +773,11 @@ open class ModernVkContainerActivity : ComponentActivity() {
                 preflightTimeout.armIfIdle(PREFLIGHT_TIMEOUT_MS)
                 updateCaptchaTimers()
             }
-            stage == "SESSION_WAIT" -> status = "Проверяю сохранённый вход в ВК…"
-            stage == "PROFILE_WAIT" -> status = "Подтверждаю аккаунт ВК…"
+            stage == "SESSION_WAIT" || stage == "PROFILE_WAIT" -> {
+                status = if (stage == "SESSION_WAIT") "Проверяю сохранённый вход в ВК…" else "Подтверждаю аккаунт ВК…"
+                preflightTimeout.armIfIdle(PREFLIGHT_TIMEOUT_MS)
+                updateCaptchaTimers()
+            }
             stage == "ACCOUNT_WAIT" -> if (accountChoice == null) armPreflightTimeout(15_000L)
             stage == "ACCOUNT_READY" -> armPreflightTimeout(PRE_MUTATION_TIMEOUT_MS)
             message.startsWith("BRIDGE / CALL_SUPPORT /") &&
@@ -1003,7 +1020,7 @@ open class ModernVkContainerActivity : ComponentActivity() {
     }
 
     private fun armPreflightTimeout(delayMillis: Long = PREFLIGHT_TIMEOUT_MS) {
-        preflightTimeout.arm(delayMillis)
+        preflightTimeout.limit(delayMillis)
         updateCaptchaTimers()
     }
 

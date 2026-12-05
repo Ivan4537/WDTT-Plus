@@ -16,7 +16,8 @@ internal object ConnectionNetwork {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
         fun usable(n: Network): Boolean = cm.getNetworkCapabilities(n)?.let {
             it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
         } == true
         return cm.activeNetwork?.takeIf(::usable) ?: cm.allNetworks.firstOrNull(::usable)
     }

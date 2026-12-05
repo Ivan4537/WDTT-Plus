@@ -66,6 +66,7 @@ class VpnCompactWidgetProvider : AppWidgetProvider() {
 
             appWidgetIds.forEach { appWidgetId ->
                 val views = RemoteViews(context.packageName, R.layout.vpn_widget_compact)
+                val trafficIssue = TunnelManager.trafficStatus.value?.takeIf { running && it.blocked }
                 views.setInt(
                     R.id.compact_widget_toggle,
                     "setBackgroundResource",
@@ -75,6 +76,7 @@ class VpnCompactWidgetProvider : AppWidgetProvider() {
                     R.id.compact_widget_profile,
                     when {
                         waiting -> "Ожидание"
+                        trafficIssue != null -> trafficIssue.title
                         accessBlocked ->
                             accessLifecycle.title.ifBlank { accessLifecycle.fallbackTitle() }
                         running -> compactWidgetRunningStatus(displayedMode, profileName)
@@ -83,7 +85,7 @@ class VpnCompactWidgetProvider : AppWidgetProvider() {
                 )
                 views.setContentDescription(
                     R.id.compact_widget_toggle,
-                    tunnelToggleContentDescription(running && !waiting, displayedMode),
+                    listOfNotNull(trafficIssue?.title, tunnelToggleContentDescription(running && !waiting, displayedMode)).joinToString(". "),
                 )
 
                 val toggleIntent = Intent(context, VpnWidgetProvider::class.java).apply {

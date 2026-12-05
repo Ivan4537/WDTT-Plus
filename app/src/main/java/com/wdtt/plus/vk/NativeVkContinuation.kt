@@ -28,7 +28,17 @@ object NativeVkContinuation : LocalContinuationExtension {
                 val document = RemoteDocumentGateway.extractLink(raw)
                 when {
                     code == 1 && document != null -> done.complete(Uri.parse(document.url))
-                    code == 3 -> done.completeExceptionally(LocalContinuationSafeFallbackException())
+                    code == 3 -> {
+                        val reason = data?.getString("reason").orEmpty()
+                        val stage = reason.takeIf { it in setOf("SESSION", "BROKER_TIMEOUT", "BROKER_BIND", "BROKER_LOST") }
+                        if (stage != null) {
+                            val error = if (stage == "BROKER_TIMEOUT") java.net.SocketTimeoutException() else IllegalStateException()
+                            val diagnostic = NativeVkFeedback.diagnostic(stage, error)
+                            TunnelManager.noteSystemLifecycleEvent("native_vk_fallback_${SystemClock.elapsedRealtime()}",
+                                "[ВК] ${NativeVkFeedback.presentation(diagnostic)}")
+                        }
+                        done.completeExceptionally(LocalContinuationSafeFallbackException())
+                    }
                     else -> done.completeExceptionally(LocalContinuationCancelledException())
                 }
             }

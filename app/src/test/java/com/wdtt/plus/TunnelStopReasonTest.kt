@@ -2,9 +2,34 @@ package com.wdtt.plus
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TunnelStopReasonTest {
+    @Test
+    fun establishRefusalReportsAndroidPermissionWithoutInventingAnotherOwner() {
+        assertEquals(
+            "VPN отключён · Причина: Android не предоставил VPN-слот · Активных: 0",
+            buildStoppedSessionStats("Ожидание данных...", TunnelStopReason.VpnSlotUnavailable),
+        )
+        assertEquals(SupportAttemptReason.SETTINGS, supportStopReason(TunnelStopReason.VpnSlotUnavailable))
+        assertEquals(DeviceCheckSeverity.Warning, lastTunnelStopItem(false, TunnelStopReason.VpnSlotUnavailable)?.severity)
+        assertFalse(TunnelStopReason.VpnSlotUnavailable.isUserInitiated)
+    }
+
+    @Test
+    fun shortcutStopKeepsItsSourceAndManualStopSemantics() {
+        assertEquals(
+            "VPN отключён · Причина: отключено ярлыком · Активных: 0 · ↓1.00 МБ / ↑0.50 МБ",
+            buildStoppedSessionStats("Активных: 2 | ↓1.00 МБ / ↑0.50 МБ", TunnelStopReason.Shortcut),
+        )
+        assertEquals(SupportAttemptReason.SHORTCUT, supportStopReason(TunnelStopReason.Shortcut))
+        assertEquals(DeviceCheckSeverity.Info, lastTunnelStopItem(false, TunnelStopReason.Shortcut)?.severity)
+        assertTrue(TunnelStopReason.Shortcut.isUserInitiated)
+        assertTrue(TunnelStopReason.User.isUserInitiated)
+        assertFalse(TunnelStopReason.ServiceDestroyed.isUserInitiated)
+    }
+
     @Test
     fun stoppedSession_preservesTrafficAndAddsReason() {
         val result = buildStoppedSessionStats(

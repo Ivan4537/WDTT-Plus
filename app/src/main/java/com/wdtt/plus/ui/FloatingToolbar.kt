@@ -119,7 +119,13 @@ fun FloatingToolbar(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val trustedWifiEnabled by settingsStore.trustedWifiEnabled.collectAsStateWithLifecycle(initialValue = false)
+    val savedTrustedWifi by settingsStore.trustedWifiUiSetting.collectAsStateWithLifecycle()
+    val trustedWifiSetting = rememberImmediateSetting(settingsStore to "trustedWifi",
+        savedTrustedWifi ?: com.wdtt.plus.SavedUiSetting(false, 0L))
+    val savedAutomaticUpdates by settingsStore.automaticUpdateUiSetting.collectAsStateWithLifecycle()
+    val automaticUpdatesSetting = rememberImmediateSetting(settingsStore to "automaticUpdates",
+        savedAutomaticUpdates ?: com.wdtt.plus.SavedUiSetting(true, 0L))
+    val trustedWifiEnabled = trustedWifiSetting.value
     val trustedWifiSsids by settingsStore.trustedWifiSsids.collectAsStateWithLifecycle(initialValue = emptyList())
     val trustedWifiRuntime by com.wdtt.plus.TrustedWifiManager.state.collectAsStateWithLifecycle()
     val screenOffMode by settingsStore.screenOffMode.collectAsStateWithLifecycle(
@@ -415,8 +421,8 @@ fun FloatingToolbar(
                                         enableTrustedWifiAfterSetup = true
                                         showTrustedWifiSettings = true
                                     } else {
-                                        scope.launch {
-                                            settingsStore.saveTrustedWifiEnabled(enabled)
+                                        trustedWifiSetting.change(enabled, settingsStore.uiSettingWriteScope, {
+                                            val saved = settingsStore.saveTrustedWifiEnabled(it)
                                             if (TunnelManager.running.value || trustedWifiRuntime.waiting) {
                                                 runCatching {
                                                     context.startService(
@@ -426,7 +432,11 @@ fun FloatingToolbar(
                                                     )
                                                 }
                                             }
-                                        }
+                                            saved
+                                        }, {
+                                            android.widget.Toast.makeText(context.applicationContext,
+                                                "Не удалось сохранить настройку. Попробуйте ещё раз.", android.widget.Toast.LENGTH_LONG).show()
+                                        })
                                     }
                                 },
                                 modifier = Modifier.remoteSwitchFocus().scale(0.85f)
@@ -483,6 +493,43 @@ fun FloatingToolbar(
                             )
                         }
                         Text("›", style = MaterialTheme.typography.titleLarge)
+                    }
+
+                    TunnelAutomationSettings(settingsStore)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                "Автообновление",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                if (automaticUpdatesSetting.value) "Проверять и предлагать обновления"
+                                else "Выключено · проверка вручную в «Инфо»",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                lineHeight = 15.sp,
+                            )
+                        }
+                        Switch(
+                            checked = automaticUpdatesSetting.value,
+                            enabled = savedAutomaticUpdates != null,
+                            onCheckedChange = { enabled ->
+                                automaticUpdatesSetting.change(enabled, settingsStore.uiSettingWriteScope,
+                                    settingsStore::saveAutomaticUpdatesEnabled, {
+                                        android.widget.Toast.makeText(context.applicationContext,
+                                            "Не удалось сохранить настройку. Попробуйте ещё раз.",
+                                            android.widget.Toast.LENGTH_LONG).show()
+                                    })
+                            },
+                            modifier = Modifier.remoteSwitchFocus(enabled = savedAutomaticUpdates != null).scale(0.85f),
+                        )
                     }
 
                     HorizontalDivider(

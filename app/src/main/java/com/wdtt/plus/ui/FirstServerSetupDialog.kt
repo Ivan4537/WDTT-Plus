@@ -84,7 +84,7 @@ internal data class ServerSetupDraft(
         if (!mainPassword.matches(Regex("^[a-zA-Z0-9_.!?:#/-]+$"))) return "Укажите пароль администратора: латинские буквы, цифры или _ . ! ? : # - /"
         val ports = listOf(dtlsPort, wgPort, localPort).map { it.toIntOrNull() ?: 0 }
         if (ports.any { it !in 1..65535 }) return "Порты должны быть числами от 1 до 65535."
-        if (ports[0] == ports[1]) return "Порты WDTT и WireGuard должны отличаться."
+        if (ports[0] == ports[1]) return "Порты TARVIS и WireGuard должны отличаться."
         runCatching { normalizedDeployDns(dns1, dns2) }.exceptionOrNull()?.let { return it.message ?: "Проверьте DNS." }
         if ((adminId.isBlank()) != (botToken.isBlank())) return "Для Telegram-бота заполните оба поля или отключите настройку бота."
         if (adminId.isNotBlank() && adminId.toLongOrNull() == null) return "ID администратора должен быть числом."
@@ -305,24 +305,24 @@ internal fun FirstServerSetupDialog(
             1 -> {
                 AppSectionCard {
                     Text(when (kind) {
-                        ServerSetupKind.FRESH -> "WDTT на VPS не найден"
-                        ServerSetupKind.EXISTING -> "WDTT уже установлен"
-                        ServerSetupKind.PRESERVED -> "Найдены сохранённые данные WDTT"
+                        ServerSetupKind.FRESH -> "TARVIS на VPS не найден"
+                        ServerSetupKind.EXISTING -> "TARVIS уже установлен"
+                        ServerSetupKind.PRESERVED -> "Найдены сохранённые данные TARVIS"
                         ServerSetupKind.INCOMPLETE -> "Найдена незавершённая установка"
                         ServerSetupKind.RECOVERY -> "Найдена страховочная копия обновления"
                         ServerSetupKind.STANDALONE -> "Сервер установлен вручную"
                     }, fontWeight = FontWeight.Bold)
-                    Text(if (fresh) "Доступ по SSH подтверждён. Пароль WDTT создан автоматически; при желании измените его."
+                    Text(if (fresh) "Доступ по SSH подтверждён. Пароль TARVIS создан автоматически; при желании измените его."
                         else when (kind) {
-                            ServerSetupKind.STANDALONE -> "Этот сервер обслуживается ручным установщиком. Здесь можно получить его настройки; установка и удаление из приложения запрещены. Нужен существующий пароль WDTT."
-                            ServerSetupKind.PRESERVED -> "Клиенты и настройки сохранены. Укажите прежний пароль WDTT; на следующем шаге можно восстановить сервер с сохранением данных."
+                            ServerSetupKind.STANDALONE -> "Этот сервер обслуживается ручным установщиком. Здесь можно получить его настройки; установка и удаление из приложения запрещены. Нужен существующий пароль TARVIS."
+                            ServerSetupKind.PRESERVED -> "Клиенты и настройки сохранены. Укажите прежний пароль TARVIS; на следующем шаге можно восстановить сервер с сохранением данных."
                             ServerSetupKind.INCOMPLETE -> "Повторная установка потребует отдельного подтверждения. Используйте ранее заданный пароль; если его ещё нет, создайте новый кнопкой генерации."
                             ServerSetupKind.RECOVERY -> "Сначала нужно проверить и разрешить прерванное обновление. Введите существующий пароль; приложение откроет безопасное восстановление."
-                            else -> "Введите существующий пароль администратора WDTT. Перед обновлением приложение отдельно проверит установку и предложит сохранить данные."
+                            else -> "Введите существующий пароль администратора TARVIS. Перед обновлением приложение отдельно проверит установку и предложит сохранить данные."
                         }, style = MaterialTheme.typography.bodySmall)
                     SetupSecretField(draft.mainPassword, { draft = draft.copy(mainPassword = it.filterNot(Char::isWhitespace)) },
-                        "Пароль администратора WDTT", onRegenerate = if (fresh || kind == ServerSetupKind.INCOMPLETE) ({ draft = draft.copy(mainPassword = generateServerAdminPassword()) }) else null, allowCopy = true)
-                    Text("Это отдельный пароль WDTT, а не пароль VPS. Он даёт права администратора.", style = MaterialTheme.typography.bodySmall)
+                        "Пароль администратора TARVIS", onRegenerate = if (fresh || kind == ServerSetupKind.INCOMPLETE) ({ draft = draft.copy(mainPassword = generateServerAdminPassword()) }) else null, allowCopy = true)
+                    Text("Это отдельный пароль TARVIS, а не пароль VPS. Он даёт права администратора.", style = MaterialTheme.typography.bodySmall)
                 }
                 if (kind != ServerSetupKind.STANDALONE) {
                 AppSectionCard {
@@ -335,9 +335,9 @@ internal fun FirstServerSetupDialog(
                 }
                 AppSectionCard {
                     SetupChoice("Порты", listOf("По умолчанию", "Свои"), if (customPorts) 1 else 0) { customPorts = it == 1 }
-                    Text("WDTT: 56000 · WireGuard: 56001 · локальный: 9000", style = MaterialTheme.typography.bodySmall)
+                    Text("TARVIS: 56000 · WireGuard: 56001 · локальный: 9000", style = MaterialTheme.typography.bodySmall)
                     if (customPorts) {
-                        SetupTextField(draft.dtlsPort, { draft = draft.copy(dtlsPort = it.filter(Char::isDigit).take(5)) }, "Порт WDTT", true)
+                        SetupTextField(draft.dtlsPort, { draft = draft.copy(dtlsPort = it.filter(Char::isDigit).take(5)) }, "Порт TARVIS", true)
                         SetupTextField(draft.wgPort, { draft = draft.copy(wgPort = it.filter(Char::isDigit).take(5)) }, "Порт WireGuard", true)
                         SetupTextField(draft.localPort, { draft = draft.copy(localPort = it.filter(Char::isDigit).take(5)) }, "Локальный порт в приложении", true)
                     }
@@ -356,7 +356,7 @@ internal fun FirstServerSetupDialog(
                 AppSectionCard {
                     Text(if (fresh) "Первая установка" else if (kind == ServerSetupKind.STANDALONE) "Подключение к готовому серверу" else "Проверка существующей установки", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(shown.host, fontWeight = FontWeight.SemiBold)
-                    Text("SSH: ${shown.user.ifBlank { "root" }} · порт ${shown.sshPort.ifBlank { "22" }}\nWDTT: ${shown.dtlsPort}\nWireGuard: ${shown.wgPort}\nDNS: ${shown.dns1}${if (shown.dns2.isBlank()) "" else ", ${shown.dns2}"}\nTelegram-бот: ${if (shown.adminId.isNotBlank()) "настроен" else if (fresh) "пропущен" else "без изменений"}")
+                    Text("SSH: ${shown.user.ifBlank { "root" }} · порт ${shown.sshPort.ifBlank { "22" }}\nTARVIS: ${shown.dtlsPort}\nWireGuard: ${shown.wgPort}\nDNS: ${shown.dns1}${if (shown.dns2.isBlank()) "" else ", ${shown.dns2}"}\nTelegram-бот: ${if (shown.adminId.isNotBlank()) "настроен" else if (fresh) "пропущен" else "без изменений"}")
                 }
                 if (!fresh && kind != ServerSetupKind.STANDALONE && kind != ServerSetupKind.RECOVERY) {
                     AppSectionCard {
@@ -367,7 +367,7 @@ internal fun FirstServerSetupDialog(
                         review?.notes.orEmpty().forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
                     }
                 }
-                Text(if (fresh) "Приложение проверит совместимость, установит WDTT, настроит службу и необходимые правила сети. После установки покажет данные сервера и заполнит подключение в «Туннеле»."
+                Text(if (fresh) "Приложение проверит совместимость, установит TARVIS, настроит службу и необходимые правила сети. После установки покажет данные сервера и заполнит подключение в «Туннеле»."
                     else if (kind == ServerSetupKind.STANDALONE) "Будут сохранены только локальные поля подключения. Затем получите настройки готового сервера; на VPS ничего не изменяется." else "Следующий шаг проверит текущие данные. Обновление или удаление данных потребует отдельного подтверждения; автоматически ничего не будет заменено.", style = MaterialTheme.typography.bodyMedium)
             }
         }
@@ -437,10 +437,10 @@ private fun SetupChoice(title: String, labels: List<String>, selected: Int, enab
 internal fun FirstServerSetupResultDialog(draft: ServerSetupDraft, tunnelPrepared: Boolean, onFinish: () -> Unit) {
     val context = LocalContext.current
     val report = buildString {
-        append("Сервер WDTT\nАдрес: ${draft.host}\nSSH: ${draft.user.ifBlank { "root" }} · ${draft.sshPort}\n")
+        append("Сервер TARVIS\nАдрес: ${draft.host}\nSSH: ${draft.user.ifBlank { "root" }} · ${draft.sshPort}\n")
         if (draft.sshPassword.isNotBlank()) append("Пароль SSH/sudo: ${draft.sshPassword}\n")
         if (draft.adminId.isNotBlank()) append("Telegram ID администратора: ${draft.adminId}\nТокен бота: ${draft.botToken}\n")
-        append("Пароль администратора WDTT: ${draft.mainPassword}\nWDTT: ${draft.dtlsPort}\nWireGuard: ${draft.wgPort}\nЛокальный порт: ${draft.localPort}\nDNS: ${draft.dns1}, ${draft.dns2}")
+        append("Пароль администратора TARVIS: ${draft.mainPassword}\nTARVIS: ${draft.dtlsPort}\nWireGuard: ${draft.wgPort}\nЛокальный порт: ${draft.localPort}\nDNS: ${draft.dns1}, ${draft.dns2}")
     }
     SettingsDialogLayout(title = "Сервер установлен", secure = true, onDismiss = onFinish, footer = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -469,9 +469,9 @@ internal fun FirstServerSetupResultDialog(draft: ServerSetupDraft, tunnelPrepare
 internal fun ServerWorkflowHelpDialog(onDismiss: () -> Unit) {
 SettingsDialogLayout(title = "Установка и подключение", onDismiss = onDismiss) {
                 Text("Установить", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                Text("На пустом профиле «Установка сервера» откроет мастер. Когда SSH-доступ и пароль WDTT уже заполнены, «Обновить сервер» сразу проверит VPS, покажет отличия и предложит обновление с сохранением данных или переустановку. «Изменить настройки» откроет мастер с текущими значениями. Если WDTT не найден, приложение предложит первую установку. После успешной первой установки SSH и параметры сохраняются автоматически. Пустой «Туннель» заполняется в режиме «Вручную»; остаётся добавить ВК-хеши. После закрытия данных сервера и отсчёта таймера приложение перейдёт на вкладку «Туннель», если вы не перешли в другой раздел или окно. Такой переход отменяет только переключение вкладки — пустое подключение всё равно заполняется. Обновление и переустановка не меняют подключение и не переключают вкладку. Прежнее подключение сохраняется. Новый пароль создаётся только для чистого VPS; удаление данных требует отдельного подтверждения.")
+                Text("На пустом профиле «Установка сервера» откроет мастер. Когда SSH-доступ и пароль TARVIS уже заполнены, «Обновить сервер» сразу проверит VPS, покажет отличия и предложит обновление с сохранением данных или переустановку. «Изменить настройки» откроет мастер с текущими значениями. Если TARVIS не найден, приложение предложит первую установку. После успешной первой установки SSH и параметры сохраняются автоматически. Пустой «Туннель» заполняется в режиме «Вручную»; остаётся добавить ВК-хеши. После закрытия данных сервера и отсчёта таймера приложение перейдёт на вкладку «Туннель», если вы не перешли в другой раздел или окно. Такой переход отменяет только переключение вкладки — пустое подключение всё равно заполняется. Обновление и переустановка не меняют подключение и не переключают вкладку. Прежнее подключение сохраняется. Новый пароль создаётся только для чистого VPS; удаление данных требует отдельного подтверждения.")
                 Text("Подключить", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                Text("Считывает настройки уже работающего WDTT-сервера. Нужны SSH-доступ и существующий главный пароль администратора. Приложение покажет отличия и запросит подтверждение перед заменой локальных полей. На сервер ничего не записывается, доступы клиентов не меняются.")
+                Text("Считывает настройки уже работающего TARVIS-сервера. Нужны SSH-доступ и существующий главный пароль администратора. Приложение покажет отличия и запросит подтверждение перед заменой локальных полей. На сервер ничего не записывается, доступы клиентов не меняются.")
                 Text("Настройки выходного IP загружаются отдельно в блоке «Выходной IP и прокси». Диагностика сервера доступна по лупе; удаление — по значку корзины и только после отдельного подтверждения.")
             }
 }

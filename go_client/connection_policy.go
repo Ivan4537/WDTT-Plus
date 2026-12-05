@@ -5,17 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"strings"
 	"sync"
 	"time"
 )
 
 // Connection selection is independent of the server's packet framing. A
-// candidate is accepted only after authenticated GETCONF and a relay reply.
+// candidate is accepted only after authenticated GETCONF and transport negotiation.
+// A valid config response proves both directions without requiring old servers
+// to implement a keepalive pong.
 // There is one discovery attempt for the entire client, not one per worker.
 const connectionAttemptBudget = 12
 const connectionVerifiedStartLimit = 3
+const connectionAttemptPause = 90 * time.Second
+const connectionScreenOffStartupWindow = 2 * time.Minute
+const connectionStartSpacing = 250 * time.Millisecond
 
 type connectionPath struct {
 	endpoint turnEndpoint
@@ -46,6 +50,8 @@ type connectionPolicy struct {
 	epoch                     uint64
 	next                      time.Time
 	udpRetryAfter             time.Time
+	pausedUntil               time.Time
+	startupUntil              time.Time
 	excluded                  map[string]time.Time
 	changed                   chan struct{}
 	probes                    map[*connectionLease]struct{}
@@ -82,21 +88,73 @@ func (a *connectionPolicy) pathAllowed(p connectionPath, now time.Time) bool {
 
 func (a *connectionPolicy) notifyLocked() { close(a.changed); a.changed = make(chan struct{}) }
 
+func (a *connectionPolicy) resumeAttemptsLocked(now time.Time) {
+	if !a.startupUntil.IsZero() && !now.Before(a.startupUntil) {
+		a.startupUntil = time.Time{}
+		a.sleeping = true
+		a.cancelProbesLocked()
+		a.notifyLocked()
+	}
+	if a.paused && !a.blocked && !a.sleeping && !a.pausedUntil.IsZero() && !now.Before(a.pausedUntil) {
+		a.resetAttemptsLocked()
+	}
+}
+
+func (a *connectionPolicy) cancelProbesLocked() {
+	for lease := range a.probes {
+		lease.interrupted = true
+		if lease.cancel != nil {
+			lease.cancel()
+		}
+	}
+}
+
+func (a *connectionPolicy) resetAttemptsLocked() {
+	if a.paused {
+		log.Printf("[CONNECTION] RETRYING %d", a.epoch)
+	}
+	a.failures = 0
+	a.paused = false
+	a.pausedUntil = time.Time{}
+	a.next = time.Time{}
+}
+
 func (a *connectionPolicy) waitAvailable(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		a.mu.Lock()
+		a.resumeAttemptsLocked(time.Now())
 		available, changed := !a.blocked && !a.sleeping && !a.paused, a.changed
+		var retryAt time.Time
+		if a.paused && !a.blocked && !a.sleeping {
+			retryAt = a.pausedUntil
+		}
+		if !a.startupUntil.IsZero() && (retryAt.IsZero() || a.startupUntil.Before(retryAt)) {
+			retryAt = a.startupUntil
+		}
 		a.mu.Unlock()
 		if available {
 			return nil
 		}
+		var timer *time.Timer
+		var tick <-chan time.Time
+		if !retryAt.IsZero() {
+			timer = time.NewTimer(time.Until(retryAt))
+			tick = timer.C
+		}
 		select {
 		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
 			return ctx.Err()
 		case <-changed:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-tick:
 		}
 	}
 }
@@ -106,8 +164,8 @@ func (a *connectionPolicy) command(command string) {
 	switch command {
 	case "CONNECTION_NETWORK":
 		a.epoch++
-		a.failures = 0
-		a.paused = false
+		a.resetAttemptsLocked()
+		a.udpRetryAfter = time.Time{}
 		a.preferred = ""
 		a.excluded = make(map[string]time.Time)
 		a.readyPaths = make(map[string]int)
@@ -115,21 +173,31 @@ func (a *connectionPolicy) command(command string) {
 	case "CONNECTION_OFFLINE":
 		a.blocked = true
 	case "CONNECTION_ONLINE":
+		if a.blocked {
+			a.resetAttemptsLocked()
+		}
 		a.blocked = false
+	case "CONNECTION_RECOVERED":
+		a.blocked = false
+		a.resetAttemptsLocked()
+		a.udpRetryAfter = time.Time{}
+		a.excluded = make(map[string]time.Time)
 	case "DEVICE_SLEEP", "PAUSE":
 		a.sleeping = true
-	case "DEVICE_WAKE", "RESUME":
+		a.startupUntil = time.Time{}
+	case "DEVICE_SLEEP_STARTUP":
 		a.sleeping = false
+		a.startupUntil = time.Now().Add(connectionScreenOffStartupWindow)
+		a.resetAttemptsLocked()
+	case "DEVICE_SLEEP_HOLD", "DEVICE_WAKE", "RESUME":
+		a.sleeping = false
+		a.startupUntil = time.Time{}
+		a.resetAttemptsLocked()
 	default:
 		return
 	}
 	if a.sleeping || a.blocked || command == "CONNECTION_NETWORK" {
-		for lease := range a.probes {
-			lease.interrupted = true
-			if lease.cancel != nil {
-				lease.cancel()
-			}
-		}
+		a.cancelProbesLocked()
 	}
 	a.notifyLocked()
 }
@@ -226,6 +294,7 @@ func (a *connectionPolicy) acquire(ctx context.Context, paths []connectionPath) 
 		}
 		a.mu.Lock()
 		now := time.Now()
+		a.resumeAttemptsLocked(now)
 		index := -1
 		for i, p := range paths {
 			if !a.pathAllowed(p, now) || now.Before(a.excluded[p.key()]) {
@@ -245,14 +314,16 @@ func (a *connectionPolicy) acquire(ctx context.Context, paths []connectionPath) 
 		if index >= 0 && a.readyKinds[paths[index].kind()] > 0 {
 			limit = connectionVerifiedStartLimit
 		}
-		if a.failures >= connectionAttemptBudget && a.active == 0 && !a.paused {
+		if !a.blocked && !a.sleeping && a.failures >= connectionAttemptBudget &&
+			a.active == 0 && a.pending == 0 && !a.paused {
 			a.paused = true
-			log.Print("[CONNECTION] PAUSED Лимит попыток исчерпан. Смените сеть или подключитесь заново.")
+			a.pausedUntil = now.Add(connectionAttemptPause)
+			log.Printf("[CONNECTION] PAUSED %d %d", a.epoch, int(connectionAttemptPause/time.Second))
 		}
 		if !a.blocked && !a.sleeping && !a.paused && a.pending < limit && !now.Before(a.next) {
 			if index >= 0 {
 				a.pending++
-				a.next = now.Add(250 * time.Millisecond)
+				a.next = now.Add(connectionStartSpacing)
 				lease := &connectionLease{a: a, path: paths[index], epoch: a.epoch, stage: "turn", started: now}
 				a.probes[lease] = struct{}{}
 				a.mu.Unlock()
@@ -260,9 +331,12 @@ func (a *connectionPolicy) acquire(ctx context.Context, paths []connectionPath) 
 				return lease, nil
 			}
 		}
-		// Paused workers sleep on a notification, not repeating timers.
+		// One bounded retry round after cooldown; offline/sleep still wait for
+		// lifecycle notification and never spin or spend their attempt budget.
 		var wakeAt time.Time
-		if !a.blocked && !a.sleeping && !a.paused && a.pending < limit {
+		if !a.blocked && !a.sleeping && a.paused {
+			wakeAt = a.pausedUntil
+		} else if !a.blocked && !a.sleeping && a.pending < limit {
 			if now.Before(a.next) {
 				wakeAt = a.next
 			} else {
@@ -279,6 +353,9 @@ func (a *connectionPolicy) acquire(ctx context.Context, paths []connectionPath) 
 					}
 				}
 			}
+		}
+		if !a.startupUntil.IsZero() && (wakeAt.IsZero() || a.startupUntil.Before(wakeAt)) {
+			wakeAt = a.startupUntil
 		}
 		changed := a.changed
 		a.mu.Unlock()
@@ -307,6 +384,7 @@ func (l *connectionLease) accept() bool {
 	a := l.a
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.resumeAttemptsLocked(time.Now())
 	if l.interrupted || l.ready || l.finished || l.epoch != a.epoch {
 		return false
 	}
@@ -329,6 +407,12 @@ func (l *connectionLease) accept() bool {
 		l.stage = "active"
 		a.failures = 0
 		a.paused = false
+		a.pausedUntil = time.Time{}
+		// A late successful probe removes a failed-start cooldown, while
+		// retaining normal spacing for the remaining workers.
+		if next := time.Now().Add(connectionStartSpacing); a.next.After(next) {
+			a.next = next
+		}
 		delete(a.excluded, l.path.key())
 		log.Printf("[CONNECTION] READY %d %s", a.epoch, l.path.kind())
 	}
@@ -337,7 +421,7 @@ func (l *connectionLease) accept() bool {
 }
 
 func connectionPathFailure(err error) bool {
-	if errors.Is(err, errUplinkPathReplacement) {
+	if errors.Is(err, errUplinkPathReplacement) || errors.Is(err, errWorkerWakeReauthentication) {
 		return false
 	}
 	if _, limited := workerPolicyLimit(err); limited {
@@ -384,7 +468,7 @@ func (l *connectionLease) finish(err error, cancelled bool) {
 		a.pending--
 	}
 	if l.epoch == a.epoch && !cancelled && !l.interrupted && !a.sleeping && !a.blocked {
-		if errors.Is(err, errUplinkPathReplacement) {
+		if errors.Is(err, errUplinkPathReplacement) || errors.Is(err, errWorkerWakeReauthentication) {
 			a.notifyLocked()
 			return
 		}
@@ -392,22 +476,24 @@ func (l *connectionLease) finish(err error, cancelled bool) {
 		if connectionPathFailure(err) {
 			if l.path.kind() == "udp" || l.path.kind() == "h3" {
 				if a.readyKinds["udp"]+a.readyKinds["h3"] == 0 {
-					if !time.Now().Before(a.udpRetryAfter) {
-						a.udpRetryAfter = time.Now().Add(5 * time.Minute)
-						log.Printf("[CONNECTION] UDP_BACKOFF %d", a.epoch)
-					}
+					log.Printf("[CONNECTION] UDP_RETRY %d", a.epoch)
 				} else {
 					log.Printf("[CONNECTION] UDP_PARTIAL %d", a.epoch)
 				}
 			}
-			a.failures++
+			// An established channel is not a failed discovery
+			// attempt. A simultaneous loss of 27/108 workers must still leave
+			// the full bounded budget available for finding a replacement.
+			if !l.ready {
+				a.failures++
+			}
 			if a.readyPaths[l.path.key()] == 0 {
 				a.excluded[l.path.key()] = time.Now().Add(90 * time.Second)
 			}
-			if a.failures >= connectionAttemptBudget {
+			if !l.ready && a.failures >= connectionAttemptBudget {
 				a.next = time.Now().Add(90 * time.Second)
 			}
-		} else {
+		} else if !l.ready {
 			a.failures++
 			// Authentication and admission control are not network evidence.
 			a.next = time.Now().Add(20 * time.Second)
@@ -440,27 +526,4 @@ func connectionFailureReason(err error) string {
 		return "interrupted"
 	}
 	return "network"
-}
-
-// The established relay must carry traffic in both directions. This also
-// works with old servers: keepalive is part of the original DTLS protocol.
-func confirmConnectionPath(ctx context.Context, conn net.Conn) error {
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-	defer stop()
-	defer conn.SetDeadline(time.Time{})
-	if _, err := conn.Write([]byte{keepaliveByte}); err != nil {
-		return err
-	}
-	buf := make([]byte, readBufSize)
-	for {
-		n, err := conn.Read(buf)
-		if err != nil {
-			return fmt.Errorf("проверка рабочего пути: %w", err)
-		}
-		if n == 1 && buf[0] == keepaliveByte {
-			return nil
-		}
-		// Data from already active workers may arrive before our ping reply.
-	}
 }

@@ -86,6 +86,8 @@ class WdttApplication : Application() {
         return backendInstance ?: synchronized(this) {
             backendInstance ?: SafeGoBackend(context.applicationContext).also { backend ->
                 backend.setRevocationListener {
+                    TunnelAutomationRuntime.journal(this@WdttApplication).stop()
+                    TunnelAutomationRuntime.cancelRestart(this@WdttApplication)
                     TunnelManager.onWireGuardInterfaceDropped(vpnSlotTransferred = true)
                     runCatching {
                         startService(

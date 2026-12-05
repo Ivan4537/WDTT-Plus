@@ -2,12 +2,14 @@ package com.wdtt.plus
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.util.Log
 import com.wireguard.android.backend.Tunnel
 import com.wireguard.config.Config
 import com.wireguard.config.Interface
 import com.wireguard.config.Peer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -33,6 +35,7 @@ class WireGuardHelper(context: Context) {
         val wgMutex = Mutex()
         var sharedTunnel: WgTunnel? = null
         var sharedConfigFingerprint: String? = null
+        var sharedRoutingPackageUids: Map<String, Int> = emptyMap()
     }
 
     class WgTunnel(
@@ -41,13 +44,14 @@ class WireGuardHelper(context: Context) {
         @Volatile
         var suppressDownCallback: Boolean = false
 
-        override fun getName() = "WDTT Plus"
+        override fun getName() = "TARVIS"
         override fun onStateChange(newState: Tunnel.State) {
             if (newState != Tunnel.State.DOWN) return
             val isCurrentTunnel = sharedTunnel === this
             if (isCurrentTunnel) {
                 sharedTunnel = null
                 sharedConfigFingerprint = null
+                sharedRoutingPackageUids = emptyMap()
                 TunnelManager.noteVpnInterfaceState(false)
             }
             if (isCurrentTunnel && !suppressDownCallback) {
@@ -160,17 +164,17 @@ class WireGuardHelper(context: Context) {
                 addressRouting = addressRouting,
                 vpnDnsIpv4 = effectiveDns.servers.filter(::isIpv4Literal),
             )
-            val installedPackages = appContext.packageManager
+            val installedApplications = appContext.packageManager
                 .getInstalledApplications(0)
-                .map { it.packageName }
-                .toSet()
+            val installedPackageUids = installedApplications.associate { it.packageName to it.uid }
             val routing = resolveVpnAppRouting(
                 isWhitelist = isWhitelist,
                 selectedPackages = selectedPackages,
-                installedPackages = installedPackages,
+                installedPackages = installedPackageUids.keys,
                 ownPackageName = appContext.packageName,
                 addressWhitelistConfigured = isWhitelist && addressRules.isNotEmpty(),
             )
+            val routingPackageUids = (routing.included + routing.excluded).associateWith { installedPackageUids.getValue(it) }
             if (routing.included.isNotEmpty()) {
                 builder.includeApplications(routing.included)
             } else if (routing.excluded.isNotEmpty()) {
@@ -255,6 +259,8 @@ class WireGuardHelper(context: Context) {
                         tunnelUp = existingUp,
                         currentConfigFingerprint = sharedConfigFingerprint,
                         updatedConfig = finalConfig,
+                        currentPackageUids = sharedRoutingPackageUids,
+                        updatedPackageUids = routingPackageUids,
                     )
                 ) {
                     TunnelManager.noteVpnInterfaceState(true)
@@ -269,6 +275,7 @@ class WireGuardHelper(context: Context) {
             // поднимется. Не выключаем рабочий tunnel заранее, иначе этот rollback теряется.
             val previousTunnel = sharedTunnel
             val previousFingerprint = sharedConfigFingerprint
+            val previousPackageUids = sharedRoutingPackageUids
             previousTunnel?.suppressDownCallback = true
             val nextTunnel = WgTunnel {
                 notifyWireGuardInterfaceDropped()
@@ -283,11 +290,13 @@ class WireGuardHelper(context: Context) {
                 if (previousRestored) {
                     sharedTunnel = previousTunnel
                     sharedConfigFingerprint = previousFingerprint
+                    sharedRoutingPackageUids = previousPackageUids
                 }
                 throw error
             }
             sharedTunnel = nextTunnel
             sharedConfigFingerprint = wireGuardConfigFingerprint(finalConfig)
+            sharedRoutingPackageUids = routingPackageUids
             TunnelManager.noteVpnInterfaceState(true)
             TunnelManager.noteVpnInterfaceLifecycle(
                 "established",
@@ -323,6 +332,41 @@ class WireGuardHelper(context: Context) {
                 TunnelManager.noteVpnInterfaceReloadWarning(
                     message = "Новые настройки маршрутизации или DNS не применились: ${e.readableMessage()}. " +
                         "Рабочая конфигурация сохранена, если Android смог её восстановить.",
+                )
+                false
+            }
+        }
+    }
+
+    internal suspend fun reloadTunnelAfterPackageChanges(
+        profileIndex: Int,
+        packages: Set<String>,
+        isCurrent: () -> Boolean,
+    ): Boolean = wgMutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (!isCurrent() || sharedTunnel == null) return@withContext false
+            try {
+                val routingSettings = SettingsStore(appContext).vpnRoutingSettingsForProfile(profileIndex)
+                val configured = decodeStoredVpnPackages(routingSettings.appPackages).toSet() +
+                    ALWAYS_BYPASSED_VPN_PACKAGES + appContext.packageName
+                val changed = vpnPackageChangesAffectRouting(packages, configured, sharedRoutingPackageUids) { name ->
+                    try {
+                        appContext.packageManager.getApplicationInfo(name, 0).uid
+                    } catch (_: PackageManager.NameNotFoundException) {
+                        null
+                    }
+                }
+                if (!changed || !isCurrent()) return@withContext false
+                val config = TunnelManager.config.value ?: return@withContext false
+                startTunnelLocked(config)
+                true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e("WG", "Package routing refresh failed", error)
+                TunnelManager.noteVpnInterfaceReloadWarning(
+                    "Не удалось проверить маршрутизацию после установки приложения. " +
+                        "Повторите подключение, если исключения перестали работать.",
                 )
                 false
             }
@@ -378,6 +422,7 @@ class WireGuardHelper(context: Context) {
                     backend.setState(it, Tunnel.State.DOWN, null)
                     sharedTunnel = null
                     sharedConfigFingerprint = null
+                    sharedRoutingPackageUids = emptyMap()
                     Log.d("WG", "WireGuard tunnel stopped")
                 }
                 TunnelManager.noteVpnInterfaceState(false)
@@ -431,15 +476,15 @@ class WireGuardHelper(context: Context) {
     }
 
     private fun notifyVpnSlotUnavailable() {
-        TunnelManager.onWireGuardInterfaceDropped(vpnSlotTransferred = true)
+        TunnelManager.onVpnEstablishRefused()
         runCatching {
             appContext.startService(
                 Intent(appContext, TunnelService::class.java).apply {
-                    action = ACTION_VPN_SLOT_REVOKED
+                    action = ACTION_VPN_ESTABLISH_REFUSED
                 },
             )
         }.onFailure { error ->
-            Log.w("WG", "Не удалось остановить WDTT после безопасного отказа Android", error)
+            Log.w("WG", "Не удалось остановить TARVIS после безопасного отказа Android", error)
         }
     }
 
@@ -468,8 +513,11 @@ internal fun shouldReuseRunningWireGuard(
     tunnelUp: Boolean,
     currentConfigFingerprint: String?,
     updatedConfig: Config,
+    currentPackageUids: Map<String, Int> = emptyMap(),
+    updatedPackageUids: Map<String, Int> = emptyMap(),
 ): Boolean =
     tunnelUp &&
+        currentPackageUids == updatedPackageUids &&
         currentConfigFingerprint != null &&
         currentConfigFingerprint == wireGuardConfigFingerprint(updatedConfig)
 

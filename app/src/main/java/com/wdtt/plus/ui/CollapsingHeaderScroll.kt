@@ -10,4 +10,3 @@ internal fun collapsingHeaderOffsetAfterScroll(
     if (deltaPx > 0f && !allowExpand) return currentOffsetPx
     return (currentOffsetPx + deltaPx).coerceIn(-headerHeightPx, 0f)
 }
-

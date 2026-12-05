@@ -178,7 +178,10 @@ fun ExceptionsTab(
     val selectedTunnelMode by settingsStore.proxyMode.collectAsStateWithLifecycle(
         initialValue = TUNNEL_MODE_VPN,
     )
-    val showSystemAppsOpt by settingsStore.showSystemApps.collectAsStateWithLifecycle(initialValue = null)
+    val savedSystemApps by settingsStore.showSystemAppsUiSetting.collectAsStateWithLifecycle()
+    val systemAppsSetting = rememberImmediateSetting(settingsStore,
+        savedSystemApps ?: com.wdtt.plus.SavedUiSetting(false, 0L))
+    val showSystemAppsOpt = savedSystemApps?.let { systemAppsSetting.value }
     val routingReady = routingSettings != null
     val savedPackages = routingSettings?.appPackages.orEmpty()
     val addressRules = routingSettings?.addressRules.orEmpty()
@@ -431,7 +434,7 @@ fun ExceptionsTab(
                     enabled = routingReady,
                     onExport = {
                         pendingExportProfileIndex = visibleProfileIndex
-                        exportLauncher.launch("WDTT-Plus-routing-VPN-${visibleProfileIndex + 1}.json")
+                        exportLauncher.launch("TARVIS-routing-VPN-${visibleProfileIndex + 1}.json")
                     },
                     onImport = {
                         pendingImportProfileIndex = visibleProfileIndex
@@ -496,7 +499,11 @@ fun ExceptionsTab(
                             isLoading = isLoadingApps,
                             quickExcludeStatus = quickExcludeStatus,
                             onShowSystemChanged = { enabled ->
-                                scope.launch { settingsStore.saveShowSystemApps(enabled) }
+                                systemAppsSetting.change(enabled, settingsStore.uiSettingWriteScope,
+                                    { settingsStore.saveShowSystemApps(it) }, {
+                                        android.widget.Toast.makeText(context,
+                                            "Не удалось сохранить настройку. Попробуйте ещё раз.", android.widget.Toast.LENGTH_LONG).show()
+                                    })
                             },
                             onQuickExclusions = {
                                 val detectedPackages = appsList
@@ -690,13 +697,13 @@ private fun Socks5RoutingUnavailable() {
                     textAlign = TextAlign.Center,
                 )
                 Text(
-                    "В режиме SOCKS5 WDTT Plus не перехватывает приложения и адреса. Настройте маршруты, исключения и прямой выход в Exclave, NekoBox или другом приложении, которое подключается к локальному прокси.",
+                    "В режиме SOCKS5 TARVIS не перехватывает приложения и адреса. Настройте маршруты, исключения и прямой выход в Exclave, NekoBox или другом приложении, которое подключается к локальному прокси.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
                 Text(
-                    "Сохранённые списки WDTT Plus не удалены и снова появятся после выбора системного VPN.",
+                    "Сохранённые списки TARVIS не удалены и снова появятся после выбора системного VPN.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -1200,7 +1207,7 @@ private fun RoutingHelpDialog(help: RoutingHelp, onDismiss: () -> Unit) {
 
         RoutingHelp.QUICK_EXCLUSIONS -> {
             title = "Быстрые исключения"
-            body = "Работают только в режиме ЧС. WDTT Plus найдёт установленные приложения, которым часто нужен прямой мобильный интернет, и добавит их в ЧС. Уже выбранные приложения не дублируются; список можно изменить вручную."
+            body = "Работают только в режиме ЧС. TARVIS найдёт установленные приложения, которым часто нужен прямой мобильный интернет, и добавит их в ЧС. Уже выбранные приложения не дублируются; список можно изменить вручную."
         }
 
         RoutingHelp.ADDRESSES -> {

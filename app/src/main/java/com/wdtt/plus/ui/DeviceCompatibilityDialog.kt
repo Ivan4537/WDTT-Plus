@@ -51,7 +51,7 @@ fun DeviceCompatibilityDialog(
     val visibleItems = remember(report) {
         report.items.ifEmpty {
             listOf(DeviceCheckItem("Проверка", "замечаний нет",
-                "Проблем для запуска WDTT Plus не найдено."))
+                "Проблем для запуска TARVIS не найдено."))
         }
     }
     SettingsDialogLayout(

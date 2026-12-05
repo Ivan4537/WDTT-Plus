@@ -232,9 +232,16 @@ internal fun SleepTimerDialog(
                     }
                     Spacer(Modifier.height(16.dp))
 
-                    SleepTimerDial(
+                    DurationTimerDial(
                         totalMinutes = totalMinutes,
-                        mode = selectedMode,
+                        description = when (selectedMode) {
+                            SleepBatteryMode.DELAYED_PAUSE -> "Круговой таймер до отключения VPN"
+                            SleepBatteryMode.TIMED_PAUSE -> "Круговой таймер до включения VPN"
+                        },
+                        label = when (selectedMode) {
+                            SleepBatteryMode.DELAYED_PAUSE -> "до отключения"
+                            SleepBatteryMode.TIMED_PAUSE -> if (totalMinutes == 0) "VPN активен" else "до включения"
+                        },
                         onTotalMinutesChange = onTotalMinutesChange,
                     )
 
@@ -279,9 +286,10 @@ internal fun SleepTimerDialog(
 }
 
 @Composable
-private fun SleepTimerDial(
+internal fun DurationTimerDial(
     totalMinutes: Int,
-    mode: SleepBatteryMode,
+    description: String,
+    label: String,
     onTotalMinutesChange: (Int) -> Unit,
 ) {
     val minute = totalMinutes % 60
@@ -320,10 +328,7 @@ private fun SleepTimerDial(
             }
             .focusable()
             .semantics {
-                contentDescription = when (mode) {
-                    SleepBatteryMode.DELAYED_PAUSE -> "Круговой таймер до отключения VPN"
-                    SleepBatteryMode.TIMED_PAUSE -> "Круговой таймер до включения VPN"
-                }
+                contentDescription = description
                 stateDescription = formatSleepTimerDuration(totalMinutes)
                 progressBarRangeInfo = ProgressBarRangeInfo(
                     current = totalMinutes.toFloat(),
@@ -461,11 +466,7 @@ private fun SleepTimerDial(
                     textAlign = TextAlign.Center,
                 )
                 Text(
-                    text = when (mode) {
-                        SleepBatteryMode.DELAYED_PAUSE -> "до отключения"
-                        SleepBatteryMode.TIMED_PAUSE ->
-                            if (totalMinutes == 0) "VPN активен" else "до включения"
-                    },
+                    text = label,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,

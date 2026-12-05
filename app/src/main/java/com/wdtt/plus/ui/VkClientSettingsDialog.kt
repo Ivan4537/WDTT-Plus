@@ -159,9 +159,9 @@ fun VkClientSettingsDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val configuration = LocalConfiguration.current
-    val enabledState by remember(settingsStore) {
-        settingsStore.customVkCredentialsEnabled.map { it as Boolean? }
-    }.collectAsStateWithLifecycle(initialValue = null)
+    val profileUi by settingsStore.activeTunnelProfileContentUiSnapshot.collectAsStateWithLifecycle()
+    val enabledSetting = rememberImmediateSetting(settingsStore to profileUi?.profileIndex,
+        com.wdtt.plus.SavedUiSetting(profileUi?.customVkCredentialsEnabled ?: false, profileUi?.uiSettingRevision ?: 0L))
     val savedClientIdState by remember(settingsStore) {
         settingsStore.customVkClientId.map { it as String? }
     }.collectAsStateWithLifecycle(initialValue = null)
@@ -173,10 +173,10 @@ fun VkClientSettingsDialog(
     }.collectAsStateWithLifecycle(initialValue = null)
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle()
 
-    val enabled = enabledState == true
+    val enabled = enabledSetting.value
     val savedClientId = savedClientIdState.orEmpty()
     val savedClientSecret = savedClientSecretState.orEmpty()
-    val settingsReady = enabledState != null && savedClientIdState != null &&
+    val settingsReady = profileUi != null && savedClientIdState != null &&
         savedClientSecretState != null && checkResultsJsonState != null
     val probeCache = remember(checkResultsJsonState) {
         parseVkClientIdCheckResults(checkResultsJsonState.orEmpty())
@@ -353,8 +353,12 @@ fun VkClientSettingsDialog(
                                         value = enabled,
                                         enabled = !tunnelRunning,
                                     ) { checked ->
-                                        scope.launch {
-                                            settingsStore.saveCustomVkCredentialsEnabled(checked)
+                                        profileUi?.profileIndex?.let { profile ->
+                                            enabledSetting.change(checked, settingsStore.uiSettingWriteScope,
+                                                { settingsStore.saveCustomVkCredentialsEnabled(it, profile) }, {
+                                                    Toast.makeText(context.applicationContext,
+                                                        "Не удалось сохранить настройку. Попробуйте ещё раз.", Toast.LENGTH_LONG).show()
+                                                })
                                         }
                                     }
                                     .padding(14.dp),
@@ -394,9 +398,9 @@ fun VkClientSettingsDialog(
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Text("Резервные реквизиты приложения ВК", fontWeight = FontWeight.Bold,
                                             modifier = Modifier.weight(1f, fill = false))
-                                        HintIconButton(hint = "Как получить Client ID и secret", onClick = { showHelp = true }, modifier = Modifier.remoteHelpFocus()) {
+                                        HintIconButton(hint = "Как получить Client ID и secret", onClick = { showHelp = true }, modifier = Modifier.size(28.dp).remoteHelpFocus()) {
                                             Icon(Icons.AutoMirrored.Filled.HelpOutline,
-                                                contentDescription = "Как получить Client ID и secret")
+                                                contentDescription = "Как получить Client ID и secret", modifier = Modifier.size(20.dp))
                                         }
                                     }
                                     Text("Оба поля обязательны", style = MaterialTheme.typography.bodySmall,
@@ -665,7 +669,7 @@ private fun VkClientCredentialsHelpDialog(onDismiss: () -> Unit) {
         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
     }
 
-    SettingsDialogLayout(
+    SettingsInformationDialog(
         title = "Резервные реквизиты ВК",
         onDismiss = onDismiss,
     ) {
@@ -677,7 +681,7 @@ private fun VkClientCredentialsHelpDialog(onDismiss: () -> Unit) {
             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
         ) {
             Text(
-                "Собственные реквизиты относятся только к резервному legacy-провайдеру. Для основных быстрых ВК Звонков они не нужны. Понадобятся ID приложения и Защищённый ключ из одного приложения ВК; сервисный ключ доступа не подходит.",
+                "Эти реквизиты используются только резервным способом в режиме «Анонимно». Для «Быстрых ВК Звонков» и режима «С аккаунтом» они не нужны и не заменяют вход ВК. Понадобятся ID приложения и Защищённый ключ из одного приложения ВК; сервисный ключ доступа не подходит.",
                 modifier = Modifier.padding(14.dp),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onPrimaryContainer

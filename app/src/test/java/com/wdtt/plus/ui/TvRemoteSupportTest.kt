@@ -127,6 +127,10 @@ class TvRemoteSupportTest {
             )
             assertEquals(size.first, banner.width)
             assertEquals(size.second, banner.height)
+            assertTrue("TV banner must have an opaque background: $density",
+                (0 until banner.height).all { y ->
+                    (0 until banner.width).all { x -> banner.getRGB(x, y).ushr(24) == 255 }
+                })
         }
         assertTrue(manifest.contains("android:banner=\"@drawable/tv_banner\""))
     }

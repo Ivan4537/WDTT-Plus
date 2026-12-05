@@ -30,7 +30,7 @@ abstract class VerifyReleaseConfiguration : DefaultTask() {
             "Complete release signing credentials are required."
         }
         require(productionDomain.get()) {
-            "Release builds must use the production WDTT Plus domain."
+            "Release builds must use the production TARVIS domain."
         }
         require(
             !releaseAuditRequired.get() ||
@@ -46,9 +46,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = "20"
-val appVersionCode = 20
-val releaseApkBaseName = "WDTT-Plus"
+val appVersionName = "21"
+val appVersionCode = 21
+val releaseApkBaseName = "TARVIS"
 
 val localProperties = Properties()
 val localPropertiesFile = rootProject.file("local.properties")
@@ -105,13 +105,13 @@ android {
         applicationId = "com.wdtt.plus"
         minSdk = 28
         targetSdk = 35
-        versionCode = 20
+        versionCode = 21
         versionName = appVersionName
-        buildConfigField("String", "MOD_RELEASE_DATE", "\"30.09.2026\"")
+        buildConfigField("String", "MOD_RELEASE_DATE", "\"05.12.2026\"")
         buildConfigField("boolean", "TRANSPORT_DIAGNOSTICS", transportDiagnostics.toString())
         buildConfigField("String", "WDTT_PLUS_DOMAIN", buildConfigString(wdttPlusDomain))
         manifestPlaceholders["wdttPlusDomain"] = wdttPlusDomain
-        manifestPlaceholders["appLabel"] = "WDTT Plus"
+        manifestPlaceholders["appLabel"] = "TARVIS"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -150,7 +150,7 @@ android {
         getByName("debug") {
             applicationIdSuffix = ".preview"
             versionNameSuffix = "-preview"
-            manifestPlaceholders["appLabel"] = "WDTT Plus Preview"
+            manifestPlaceholders["appLabel"] = "TARVIS Preview"
             buildConfigField("boolean", "REMOTE_ACTION_PREVIEW", remoteActionPreview.toString())
         }
         getByName("release") {
@@ -171,7 +171,7 @@ android {
                 versionNameSuffix = "-preview-ui2"
             }
             manifestPlaceholders["appLabel"] =
-                if (localReleaseLike) "WDTT Plus" else "WDTT Plus Preview"
+                if (localReleaseLike) "TARVIS" else "TARVIS Preview"
             buildConfigField("boolean", "REMOTE_ACTION_PREVIEW", (!localReleaseLike).toString())
             signingConfig = signingConfigs.getByName("release")
         }
@@ -428,9 +428,27 @@ val nameReleaseApks = tasks.register<Exec>("nameReleaseApks") {
             named_dir="${'$'}2"
             app_name="${'$'}3"
             version="${'$'}4"
+            cursor="${'$'}named_dir"
+            while [ "${'$'}cursor" != / ]; do
+                [ ! -L "${'$'}cursor" ] || exit 2
+                cursor="$(dirname "${'$'}cursor")"
+            done
             mkdir -p "${'$'}named_dir"
             for abi in universal arm64-v8a armeabi-v7a x86_64; do
                 cp "${'$'}release_dir/app-${'$'}abi-release.apk" "${'$'}named_dir/${'$'}app_name-v${'$'}version-${'$'}abi-release.apk"
+            done
+            # Удаляем только старые стандартные имена после копирования всего
+            # нового набора. Прочие файлы, ссылки и готовый релиз не затрагиваются.
+            for abi in universal arm64-v8a armeabi-v7a x86_64; do
+                current="${'$'}app_name-v${'$'}version-${'$'}abi-release.apk"
+                for old in "${'$'}named_dir/${'$'}app_name"-v*-"${'$'}abi"-release.apk; do
+                    [ -f "${'$'}old" ] && [ ! -L "${'$'}old" ] || continue
+                    name="${'$'}{old##*/}"
+                    number="${'$'}{name#"${'$'}app_name-v"}"
+                    number="${'$'}{number%"-${'$'}abi-release.apk"}"
+                    [[ "${'$'}number" =~ ^[0-9]+${'$'} ]] || continue
+                    [ "${'$'}name" = "${'$'}current" ] || rm -- "${'$'}old"
+                done
             done
         """.trimIndent(),
         "bash",
@@ -461,7 +479,7 @@ val prepareGithubReleaseArtifacts = tasks.register<Exec>("prepareGithubReleaseAr
 
 val verifyGithubReleaseArtifacts = tasks.register<Exec>("verifyGithubReleaseArtifacts") {
     group = "verification"
-    description = "Read-only verification of every APK, standalone server archive, and WARP archive."
+    description = "Read-only verification of every APK and the standalone server archive."
     workingDir(rootProject.layout.projectDirectory.asFile)
     commandLine(serverInstallerReleaseScript.absolutePath, "verify")
     mustRunAfter(prepareGithubReleaseArtifacts)

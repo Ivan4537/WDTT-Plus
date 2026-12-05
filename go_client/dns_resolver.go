@@ -118,10 +118,10 @@ func probeSystemDNS(ctx context.Context, resolver *net.Resolver, timeout time.Du
 }
 
 func fixedDNSResolver(route dnsRoute) *net.Resolver {
-	dialer := &net.Dialer{
+	dialer := externalDialer(net.Dialer{
 		Timeout:   1200 * time.Millisecond,
 		KeepAlive: 30 * time.Second,
-	}
+	})
 	if route.Network == "tcp" {
 		dialer.Timeout = 1500 * time.Millisecond
 	}

@@ -46,12 +46,60 @@ import java.util.concurrent.TimeoutException;
  * {@link android.net.VpnService#prepare(Context)} and that {@link VpnService}
  * reports {@link VpnService#onRevoke()} to the owner. Android's establish()
  * atomically returns {@code null} when this app is no longer prepared, so an
- * automatic resume cannot take the VPN slot from another application.</p>
+ * automatic resume cannot take the VPN slot from another application. Service
+ * callbacks are paired with their tunnel owner; reconfiguration keeps the
+ * service alive until the new configuration or its rollback has finished.</p>
  */
 public final class SafeGoBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
     private static final String TAG = "WDTT/SafeGoBackend";
-    private static CompletableFuture<VpnService> vpnService = new CompletableFuture<>();
+    private static final ServiceLifecycle<VpnService> vpnService = new ServiceLifecycle<>();
+
+    /** Identity-based lifecycle bookkeeping, independent of Android callbacks. */
+    static final class ServiceLifecycle<S> {
+        private CompletableFuture<S> ready = new CompletableFuture<>();
+        @Nullable private S tunnelOwner;
+
+        synchronized CompletableFuture<S> future() {
+            return ready;
+        }
+
+        synchronized boolean isReady(final S service) {
+            return ready.getNow(null) == service;
+        }
+
+        synchronized void created(final S service) {
+            if (ready.isDone() && ready.getNow(null) != service) {
+                ready = new CompletableFuture<>();
+            }
+            ready.complete(service);
+        }
+
+        synchronized void tunnelStarted(final S service) {
+            tunnelOwner = service;
+        }
+
+        synchronized boolean ownsTunnel(final S service) {
+            return tunnelOwner == service;
+        }
+
+        @Nullable synchronized S tunnelStopped() {
+            final S service = tunnelOwner;
+            tunnelOwner = null;
+            return service;
+        }
+
+        synchronized void stopping(final S service) {
+            if (ready.getNow(null) == service) ready = new CompletableFuture<>();
+        }
+
+        synchronized boolean destroyed(final S service) {
+            stopping(service);
+            if (!ownsTunnel(service)) return false;
+            tunnelOwner = null;
+            return true;
+        }
+    }
 
     private final Context context;
     @Nullable private Config currentConfig;
@@ -142,13 +190,13 @@ public final class SafeGoBackend implements Backend {
     @Override
     public boolean isAlwaysOn() throws ExecutionException, InterruptedException, TimeoutException {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
-        return vpnService.get(0, TimeUnit.NANOSECONDS).isAlwaysOn();
+        return vpnService.future().get(0, TimeUnit.NANOSECONDS).isAlwaysOn();
     }
 
     @Override
     public boolean isLockdownEnabled() throws ExecutionException, InterruptedException, TimeoutException {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false;
-        return vpnService.get(0, TimeUnit.NANOSECONDS).isLockdownEnabled();
+        return vpnService.future().get(0, TimeUnit.NANOSECONDS).isLockdownEnabled();
     }
 
     @Override
@@ -168,7 +216,7 @@ public final class SafeGoBackend implements Backend {
         if (state == Tunnel.State.UP) {
             final Config originalConfig = currentConfig;
             final Tunnel originalTunnel = currentTunnel;
-            if (currentTunnel != null) setStateInternal(currentTunnel, null, Tunnel.State.DOWN);
+            if (currentTunnel != null) setStateInternal(currentTunnel, null, Tunnel.State.DOWN, false);
             try {
                 setStateInternal(tunnel, config, Tunnel.State.UP);
             } catch (final Exception error) {
@@ -178,6 +226,10 @@ public final class SafeGoBackend implements Backend {
                     } catch (final Exception restoreError) {
                         error.addSuppressed(restoreError);
                     }
+                }
+                if (currentTunnel == null) {
+                    final VpnService service = vpnService.future().getNow(null);
+                    if (service != null) stopVpnService(service);
                 }
                 throw error;
             }
@@ -191,6 +243,15 @@ public final class SafeGoBackend implements Backend {
             final Tunnel tunnel,
             @Nullable final Config config,
             final Tunnel.State state
+    ) throws Exception {
+        setStateInternal(tunnel, config, state, true);
+    }
+
+    private void setStateInternal(
+            final Tunnel tunnel,
+            @Nullable final Config config,
+            final Tunnel.State state,
+            final boolean stopService
     ) throws Exception {
         Log.i(TAG, "Bringing tunnel " + tunnel.getName() + ' ' + state);
         if (state == Tunnel.State.UP) {
@@ -240,19 +301,22 @@ public final class SafeGoBackend implements Backend {
 
             try (ParcelFileDescriptor tun = builder.establish()) {
                 if (tun == null) {
-                    service.stopSelf();
+                    stopVpnService(service);
                     throw new VpnSlotUnavailableException();
                 }
                 currentTunnelHandle = NativeBridge.turnOn(tunnel.getName(), tun.detachFd(), goConfig);
             }
             if (currentTunnelHandle < 0) {
+                final int activationError = currentTunnelHandle;
+                currentTunnelHandle = -1;
                 throw new BackendException(
                         BackendException.Reason.GO_ACTIVATION_ERROR_CODE,
-                        currentTunnelHandle
+                        activationError
                 );
             }
             currentTunnel = tunnel;
             currentConfig = config;
+            vpnService.tunnelStarted(service);
             service.protect(NativeBridge.getSocketV4(currentTunnelHandle));
             service.protect(NativeBridge.getSocketV6(currentTunnelHandle));
         } else {
@@ -264,23 +328,29 @@ public final class SafeGoBackend implements Backend {
             currentTunnel = null;
             currentTunnelHandle = -1;
             currentConfig = null;
+            final VpnService service = vpnService.tunnelStopped();
             NativeBridge.turnOff(handleToClose);
-            try {
-                vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
-            } catch (final TimeoutException ignored) {
-                // Service may already be stopping after an external revoke.
-            }
+            if (stopService && service != null) stopVpnService(service);
         }
         tunnel.onStateChange(state);
     }
 
     private VpnService requireVpnService() throws BackendException {
-        if (!vpnService.isDone()) {
-            Log.d(TAG, "Requesting to start VpnService");
-            context.startService(new Intent(context, VpnService.class));
-        }
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         try {
-            return vpnService.get(2, TimeUnit.SECONDS);
+            while (System.nanoTime() < deadline) {
+                final CompletableFuture<VpnService> pending = vpnService.future();
+                if (!pending.isDone()) {
+                    Log.d(TAG, "Requesting to start VpnService");
+                    context.startService(new Intent(context, VpnService.class));
+                }
+                final VpnService service = pending.get(
+                        Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                // A stop can invalidate a completed future between the read
+                // above and get(). Continue with the replacement's future.
+                if (vpnService.isReady(service)) return service;
+            }
+            throw new TimeoutException("VpnService changed while starting");
         } catch (final TimeoutException error) {
             final BackendException result = new BackendException(
                     BackendException.Reason.UNABLE_TO_START_VPN
@@ -319,7 +389,14 @@ public final class SafeGoBackend implements Backend {
         }
     }
 
-    private synchronized void handleServiceDestroyed() {
+    private static void stopVpnService(final VpnService service) {
+        // Do not let the next UP reuse an instance awaiting onDestroy().
+        vpnService.stopping(service);
+        service.stopSelf();
+    }
+
+    private synchronized void handleServiceDestroyed(final VpnService service) {
+        if (!vpnService.destroyed(service)) return;
         final Tunnel tunnel = currentTunnel;
         if (tunnel == null) return;
         final int handleToClose = currentTunnelHandle;
@@ -336,23 +413,15 @@ public final class SafeGoBackend implements Backend {
         tunnel.onStateChange(Tunnel.State.DOWN);
     }
 
-    private void notifySystemRevoked() {
+    private synchronized void notifySystemRevoked(final VpnService service) {
         final Runnable listener = revocationListener;
-        if (listener != null && currentTunnel != null) listener.run();
-    }
-
-    private static synchronized void resetVpnServiceFuture() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            vpnService = vpnService.newIncompleteFuture();
-        } else {
-            vpnService = new CompletableFuture<>();
-        }
+        if (listener != null && currentTunnel != null && vpnService.ownsTunnel(service)) listener.run();
     }
 
     /** Raised when Android atomically refuses an automatic establish attempt. */
     public static final class VpnSlotUnavailableException extends Exception {
         public VpnSlotUnavailableException() {
-            super("Android VPN slot is not available to WDTT Plus");
+            super("Android VPN slot is not available to TARVIS");
         }
     }
 
@@ -366,22 +435,23 @@ public final class SafeGoBackend implements Backend {
 
         @Override
         public void onCreate() {
-            vpnService.complete(this);
             super.onCreate();
+            vpnService.created(this);
         }
 
         @Override
         public void onRevoke() {
             final SafeGoBackend currentOwner = owner;
-            if (currentOwner != null) currentOwner.notifySystemRevoked();
+            if (currentOwner != null) currentOwner.notifySystemRevoked(this);
+            vpnService.stopping(this);
             super.onRevoke();
         }
 
         @Override
         public void onDestroy() {
             final SafeGoBackend currentOwner = owner;
-            if (currentOwner != null) currentOwner.handleServiceDestroyed();
-            resetVpnServiceFuture();
+            if (currentOwner != null) currentOwner.handleServiceDestroyed(this);
+            else vpnService.destroyed(this);
             super.onDestroy();
         }
 

@@ -22,7 +22,7 @@
             android:layout_height="wrap_content"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="WDTT Plus"
+            android:text="TARVIS"
             android:textColor="#FFFFFF"
             android:textSize="15sp"
             android:textStyle="bold" />

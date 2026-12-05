@@ -104,9 +104,21 @@ class FirstServerSetupTest {
         assertFalse(canOpenInitialServerTunnel(null, null, 2, 10, true, false))
     }
     private fun completeProbe(): String = listOf("SERVICE", "BINARY", "CONFIG_DIR", "ACCESS_DB", "WG_KEYS", "WDTT_STANDALONE_MANAGED", "WDTT_ANDROID_DEPLOY_MANAGED", "WDTT_LEGACY_ANDROID_DEPLOY_CANDIDATE", "WDTT_ANDROID_DATA_PRESERVED", "WDTT_INCOMPLETE_ANDROID_DEPLOY_CANDIDATE").joinToString("\n") { "$it=0" } + "\nACTIVE=unknown\nWDTT_UPDATE_BACKUP_STATUS=none\n"
+    @Test fun `legacy probe cannot declare an existing directory harmless`() {
+        val legacy = completeProbe().replace("CONFIG_DIR=0", "CONFIG_DIR=1")
+        assertTrue(existingInstallTraceExists(legacy))
+        assertTrue(existingInstallTraceExists(legacy + "WDTT_INSTALL_TRACE=0\n"))
+        assertTrue(existingInstallTraceExists(legacy + "WDTT_INSTALL_TRACE=1\n"))
+        val current = legacy + "WDTT_INSTALL_PROBE_VERSION=2\nWDTT_INSTALL_TRACE=0\n"
+        validateExistingInstallProbe(current)
+        assertFalse(existingInstallTraceExists(current))
+        assertTrue(existingInstallTraceExists(current.replace("WDTT_INSTALL_TRACE=0", "WDTT_INSTALL_TRACE=1")))
+        assertTrue(existingInstallTraceExists(current.replace("VERSION=2", "VERSION=3")))
+        assertTrue(existingInstallTraceExists(current + "WDTT_INSTALL_PROBE_VERSION=2\n"))
+    }
     @Test fun `truncated failed duplicated or malformed probe cannot imply a clean VPS`() {
         validateExistingInstallProbe(completeProbe())
-        for (bad in listOf("", "Permission denied", completeProbe().replace("SERVICE=0\n", ""), completeProbe().replace("BINARY=0", "BINARY=2"), completeProbe() + "SERVICE=1\n", completeProbe().replace("WDTT_UPDATE_BACKUP_STATUS=none\n", ""))) {
+        for (bad in listOf("", "Permission denied", completeProbe().replace("SERVICE=0\n", ""), completeProbe().replace("BINARY=0", "BINARY=2"), completeProbe() + "SERVICE=1\n", completeProbe().replace("WDTT_UPDATE_BACKUP_STATUS=none\n", ""), completeProbe() + "WDTT_INSTALL_TRACE=invalid\n", completeProbe() + "WDTT_INSTALL_TRACE=0\nWDTT_INSTALL_TRACE=1\n")) {
             assertTrue(runCatching { validateExistingInstallProbe(bad) }.isFailure)
         }
     }

@@ -1,0 +1,33 @@
+<Project>
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>14</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildThisFileDirectory)=/_/windows/</PathMap>
+    <Version>21.0.0</Version>
+    <Authors>Ivan4537</Authors>
+    <Company>Ivan4537</Company>
+    <Product>TARVIS</Product>
+    <Copyright>Copyright © Ivan4537</Copyright>
+    <FileVersion>21.0.0.0</FileVersion>
+    <InformationalVersion>21.0.0</InformationalVersion>
+    <ReleaseDate>05.12.2026</ReleaseDate>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <!-- Единый набор RID не даёт publish переписывать lock-файлы общих проектов
+         так, что последующий restore тестов в строгом режиме перестаёт работать. -->
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="ReleaseDate" Value="$(ReleaseDate)" />
+  </ItemGroup>
+  <Target Name="ValidateTarvisReleaseDate" BeforeTargets="GenerateAssemblyInfo">
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(ReleaseDate)', '\A[0-9]{2}\.[0-9]{2}\.[0-9]{4}\z'))" Text="ReleaseDate must use DD.MM.YYYY." />
+    <PropertyGroup>
+      <_TarvisReleaseDate>$([System.DateTime]::new($(ReleaseDate.Substring(6, 4)), $(ReleaseDate.Substring(3, 2)), $(ReleaseDate.Substring(0, 2))))</_TarvisReleaseDate>
+    </PropertyGroup>
+  </Target>
+</Project>

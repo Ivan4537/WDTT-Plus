@@ -1,6 +1,22 @@
 package com.wdtt.plus
 
+internal fun anonymousVkJoinRequiresAccount(line: String, authorizedMode: Boolean): Boolean =
+    !authorizedMode && (line.contains("terminal join error", true) || line.contains("web-guest", true)) &&
+        (line.contains("ANON_BLOCKED", true) || line.contains("anonymous calls are disabled", true))
+
+internal fun anonymousVkAuthIssue(): ConnectionIssue = ConnectionIssue(
+    title = "ВК требует вход в аккаунт",
+    action = "Анонимное подключение отклонено ВК. В параметрах соединения выберите «С аккаунтом» и подключите свой аккаунт. Существующие ВК-хеши можно оставить.",
+    kind = ConnectionIssueKind.VK_GUEST_AUTH_REQUIRED,
+)
+
 internal fun connectionModeTitle(streamOnly: Boolean): String = if (streamOnly) "TCP/TLS" else "UDP"
+
+internal fun vkCallModeTitle(authorized: Boolean?): String = when (authorized) {
+    true -> "С аккаунтом"
+    false -> "Анонимно"
+    null -> "не зафиксирован"
+}
 
 internal fun connectionPathTitle(path: String): String? = when (path) {
     "udp" -> "UDP"
@@ -13,6 +29,14 @@ internal fun connectionPathTitle(path: String): String? = when (path) {
 }
 
 internal data class ConnectionEventLog(val key: String, val message: String, val warning: Boolean = false)
+
+internal fun connectionIssueAfterPolicyEvent(
+    issue: ConnectionIssue?,
+    entry: ConnectionEventLog,
+): ConnectionIssue? = if (
+    issue?.kind == ConnectionIssueKind.CONNECTION_RECOVERY &&
+    (entry.key == "retrying" || entry.key.startsWith("ready_"))
+) null else issue
 
 internal fun connectionEventLog(event: String, networkEpoch: Long): ConnectionEventLog? {
     val parts = event.trim().split(' ')
@@ -58,11 +82,23 @@ internal fun connectionEventLog(event: String, networkEpoch: Long): ConnectionEv
             if (parts.size != 2 || parts[1].toLongOrNull() != networkEpoch) return null
             ConnectionEventLog("udp_partial", "Один UDP-канал не ответил. Остальные UDP-каналы работают; восстанавливаем недостающие.", warning = true)
         }
+        "UDP_RETRY" -> {
+            if (parts.size != 2 || parts[1].toLongOrNull() != networkEpoch) return null
+            ConnectionEventLog("udp_retry", "Один UDP-путь не ответил. Проверяем другие адреса и разрешённый резерв.", warning = true)
+        }
         "UDP_BACKOFF" -> {
             if (parts.size != 2 || parts[1].toLongOrNull() != networkEpoch) return null
             ConnectionEventLog("udp_backoff", "Рабочих UDP-каналов нет. Пробуем TCP/TLS; новые проверки внешнего UDP отложены на 5 минут.", warning = true)
         }
-        "PAUSED" -> ConnectionEventLog("paused", "Лимит попыток исчерпан. Смените сеть или подключитесь заново.", warning = true)
+        "PAUSED" -> {
+            if (parts.size != 3 || parts[1].toLongOrNull() != networkEpoch) return null
+            val seconds = parts[2].toIntOrNull()?.takeIf { it in 1..300 } ?: return null
+            ConnectionEventLog("paused", "После серии неудач ждём $seconds с. Подключение продолжится автоматически.", warning = true)
+        }
+        "RETRYING" -> {
+            if (parts.size != 2 || parts[1].toLongOrNull() != networkEpoch) return null
+            ConnectionEventLog("retrying", "Пауза завершена; снова проверяем доступные пути подключения.")
+        }
         else -> null
     }
 }
@@ -71,8 +107,8 @@ internal fun connectionModeDiagnostic(streamOnly: Boolean): DeviceCheckItem = De
     title = "Подключение",
     status = connectionModeTitle(streamOnly),
     details = (if (streamOnly) "Используются TLS и TCP. Внешние UDP и HTTP/3 запрещены; UDP внутри VPN остаётся доступен. "
-        else "Сначала проверяется UDP, при недоступности — TCP/TLS. Пауза для новых проверок UDP действует, когда рабочих UDP-каналов нет. Отказ отдельного канала не отключает остальные. Рабочий резерв не заменяется фоновыми проверками. ") +
-        "В обоих режимах проверяется ответ сервера и восстанавливаются потерянные каналы. После серии неудач попытки приостанавливаются.",
+        else "Сначала проверяется UDP, при недоступности — TCP/TLS. После отказа одного адреса проверяются другие UDP-пути и разрешённый резерв. Остальные рабочие каналы сохраняются. Рабочий резерв не заменяется фоновыми проверками. ") +
+        "В обоих режимах проверяется ответ сервера и восстанавливаются потерянные каналы. После серии неудач действует короткая пауза с автоматическим повтором.",
     recommendation = "Приложение не определяет блокировку SIM. Если интернет пропал полностью, проверьте доступ без VPN.",
     severity = DeviceCheckSeverity.Info,
 )

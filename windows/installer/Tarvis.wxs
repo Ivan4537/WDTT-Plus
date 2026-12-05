@@ -1,0 +1,165 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef IncludeDesktop ?><?define IncludeDesktop = "yes" ?><?endif ?>
+  <Package Name="TARVIS" Manufacturer="Ivan4537" Version="$(var.PackageVersion)"
+           UpgradeCode="3E163CE5-61FC-4557-94AB-7A1829D7BEBB" Scope="perMachine" InstallerVersion="500" Language="1049">
+    <MajorUpgrade DowngradeErrorMessage="Уже установлена более новая версия TARVIS." AllowSameVersionUpgrades="yes" Schedule="afterInstallExecute" />
+    <!-- Development builds can retain the version. Replace their complete,
+         verified payload instead of leaving equal-version DLLs from the old build.
+         MajorUpgrade still rejects a higher installed three-part MSI version. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Ivan4537/WDTT-Plus" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Ivan4537/WDTT-Plus/issues" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Ivan4537/WDTT-Plus/releases" />
+    <Property Id="ARPCOMMENTS" Value="TARVIS для Windows x64" />
+    <MediaTemplate EmbedCab="yes" />
+    <?if $(var.IncludeDesktop) = yes ?>
+    <Icon Id="TarvisIcon" SourceFile="$(var.PayloadRoot)\app\Tarvis.ico" />
+    <Property Id="ARPPRODUCTICON" Value="TarvisIcon" />
+    <!-- Repair uses the complete embedded package in the standalone setup EXE. -->
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+    <?endif ?>
+    <!-- Службу запускает ServiceControl; окно после обслуживания открывает пользователь. -->
+    <Property Id="MSIDISABLERMRESTART" Value="1" />
+    <SetDirectory Id="INSTALLFOLDER" Value="[ProgramFiles64Folder]TARVIS" />
+    <?ifdef RollbackFixture ?>
+    <CustomActionRef Id="FailAfterServiceStart" />
+    <?endif ?>
+    <Property Id="OSBUILD">
+      <RegistrySearch Id="OsBuildSearch" Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR (VersionNT64 AND OSBUILD &gt;= 17763)" Message="Требуется Windows x64 сборки 17763 или новее." />
+    <Property Id="TARVISUSERSID" Secure="yes" />
+    <Property Id="EXISTINGUSERSID" Secure="yes">
+      <RegistrySearch Id="ExistingAuthorizedUser" Root="HKLM" Key="SOFTWARE\Tarvis" Name="AuthorizedUserSid" Type="raw" Bitness="always64" />
+    </Property>
+    <SetProperty Id="TARVISUSERSID" Value="[EXISTINGUSERSID]" After="AppSearch" Condition="NOT TARVISUSERSID AND EXISTINGUSERSID" />
+    <!-- При обычном запуске MSI используем пользователя установки, не токен службы MSI.
+         Сохранённый или явно переданный SID всегда имеет приоритет. -->
+    <SetProperty Id="TARVISUSERSID" Action="SetCurrentUserSID" Value="[UserSID]" After="SetTARVISUSERSID" Sequence="both"
+                 Condition="NOT TARVISUSERSID AND NOT EXISTINGUSERSID AND NOT REMOVE AND UILevel &gt;= 3 AND (UserSID &lt;&lt; &quot;S-1-5-21-&quot;)" />
+    <Launch Condition="REMOVE = &quot;ALL&quot; OR (TARVISUSERSID &lt;&lt; &quot;S-1-5-21-&quot;)" Message="Не удалось определить пользователя приложения. Запустите MSI из его сеанса Windows. Для установки без интерфейса передайте TARVISUSERSID — SID пользовательской учётной записи (S-1-5-21-…), не группы или SYSTEM." />
+    <Launch Condition="REMOVE = &quot;ALL&quot; OR NOT EXISTINGUSERSID OR TARVISUSERSID = EXISTINGUSERSID" Message="Обновление и восстановление должны сохранять SID установленного пользователя." />
+    <Property Id="EXISTINGSERVICE">
+      <RegistrySearch Id="ServiceSearch" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\Tarvis.Service" Name="ImagePath" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="EXISTINGAPP">
+      <DirectorySearch Id="ExistingAppDirectory" Path="[ProgramFiles64Folder]TARVIS\app" Depth="0">
+        <FileSearch Id="ExistingAppFile" Name="Tarvis.App.exe" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="EXISTINGCLI">
+      <DirectorySearch Id="ExistingCliDirectory" Path="[ProgramFiles64Folder]TARVIS\cli" Depth="0">
+        <FileSearch Id="ExistingCliFile" Name="tarvisctl.exe" />
+      </DirectorySearch>
+    </Property>
+    <Property Id="EXISTINGPROTOCOL">
+      <RegistrySearch Id="ProtocolSearch" Root="HKLM" Key="SOFTWARE\Classes\wdtt" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="EXISTINGPROTOCOLCOMMAND">
+      <RegistrySearch Id="ProtocolCommandSearch" Root="HKLM" Key="SOFTWARE\Classes\wdtt\shell\open\command" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="EXISTINGEXTENSION">
+      <RegistrySearch Id="ExtensionSearch" Root="HKLM" Key="SOFTWARE\Classes\.wdtt" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="EXISTINGDOCUMENT">
+      <RegistrySearch Id="DocumentSearch" Root="HKLM" Key="SOFTWARE\Classes\Tarvis.Document\shell\open\command" Type="raw" Bitness="always64" />
+    </Property>
+    <Launch Condition="Installed OR WIX_UPGRADE_DETECTED OR NOT (EXISTINGSERVICE OR EXISTINGAPP OR EXISTINGCLI OR EXISTINGUSERSID)" Message="Обнаружены компоненты прежней установки TARVIS. Сначала удалите прежнюю установку штатным способом, сохранив пользовательские профили." />
+    <Binary Id="InstallDirectoryCheck" SourceFile="$(var.DirectoryCheck)" />
+    <CustomAction Id="CheckInstallDirectory" BinaryRef="InstallDirectoryCheck" DllEntry="CheckInstallDirectory" Execute="immediate" Return="check" />
+    <CustomAction Id="CheckFileOwners" BinaryRef="InstallDirectoryCheck" DllEntry="CheckFileOwners" Execute="immediate" Return="check" />
+    <CustomAction Id="RejectDesktopBusy" Error="Не удалось завершить TARVIS. Если в приложении есть несохранённые изменения, сохраните или отмените их. Выйдите из TARVIS через меню у часов и повторите действие." />
+    <CustomAction Id="RejectBusyFiles" Error="Файлы TARVIS заняты. Дождитесь, пока их освободят указанные приложения или службы, затем повторите действие. [TARVISBUSYFILEOWNERS]" />
+    <CustomAction Id="RejectInstallDirectory" Error="Не удаётся безопасно использовать путь «[TARVISINSTALLDIRBLOCKED]». Если там остались файлы прежней установки, сохраните их в другой папке и повторите действие." />
+    <CustomAction Id="RejectShellConflict" Error="Ассоциации wdtt или .wdtt уже заняты. Освободите их перед установкой настольного приложения." />
+    <CustomAction Id="ConfigureServicePolicy" FileRef="ServiceExe" ExeCommand="--installer-policy" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RestoreServicePolicy" FileRef="ServiceExe" ExeCommand="--installer-policy-rollback" Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="RestoreVpnSharing" FileRef="ServiceExe" ExeCommand="--sharing-cleanup" Execute="deferred" Impersonate="no" Return="check" />
+    <InstallUISequence>
+      <Custom Action="RejectShellConflict" After="CostFinalize" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND &amp;Desktop = 3 AND (EXISTINGPROTOCOL OR EXISTINGPROTOCOLCOMMAND OR EXISTINGEXTENSION OR EXISTINGDOCUMENT)" />
+    </InstallUISequence>
+    <InstallExecuteSequence>
+      <Custom Action="CheckInstallDirectory" After="CostFinalize" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+      <Custom Action="RejectInstallDirectory" After="CheckInstallDirectory" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND TARVISINSTALLDIRBLOCKED" />
+      <Custom Action="CheckFileOwners" After="RejectInstallDirectory" Condition="(Installed OR WIX_UPGRADE_DETECTED) AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RejectDesktopBusy" After="CheckFileOwners" Condition="TARVISDESKTOPBUSY" />
+      <Custom Action="RejectBusyFiles" After="RejectDesktopBusy" Condition="TARVISBUSYFILEOWNERS" />
+      <Custom Action="RestoreVpnSharing" After="StopServices" Condition="Installed AND REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RestoreServicePolicy" After="InstallInitialize" Condition="(Installed OR WIX_UPGRADE_DETECTED) AND NOT REMOVE" />
+      <Custom Action="ConfigureServicePolicy" After="InstallServices" Condition="NOT REMOVE" />
+      <Custom Action="RejectShellConflict" After="CostFinalize" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND &amp;Desktop = 3 AND (EXISTINGPROTOCOL OR EXISTINGPROTOCOLCOMMAND OR EXISTINGEXTENSION OR EXISTINGDOCUMENT)" />
+    </InstallExecuteSequence>
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="TARVIS">
+        <Directory Id="ServiceDir" Name="service">
+          <Component Id="ServiceHost" Guid="*" Bitness="always64">
+            <RemoveFolder Id="RemoveServiceDirectory" On="uninstall" />
+            <RemoveFolder Id="RemoveInstallDirectory" Directory="INSTALLFOLDER" On="uninstall" />
+            <File Id="ServiceExe" Source="$(var.PayloadRoot)\service\Tarvis.Service.exe" KeyPath="yes" />
+            <ServiceInstall Id="InstallService" Name="Tarvis.Service" DisplayName="TARVIS" Description="Локальная служба подключения TARVIS" Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" />
+            <ServiceControl Id="ControlService" Name="Tarvis.Service" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+          </Component>
+          <Component Id="ServicePolicy" Guid="*" Bitness="always64">
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Tarvis" Name="AuthorizedUserSid" Type="string" Value="[TARVISUSERSID]" KeyPath="yes" />
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Tarvis" Name="AllowInteractiveUsers" Type="integer" Value="1" />
+          </Component>
+        </Directory>
+        <Directory Id="CliDir" Name="cli">
+          <Component Id="CliHost" Guid="*" Bitness="always64">
+            <RemoveFolder Id="RemoveCliDirectory" On="uninstall" />
+            <File Id="CliExe" Source="$(var.PayloadRoot)\cli\tarvisctl.exe" KeyPath="yes" />
+          </Component>
+        </Directory>
+        <Directory Id="AppDir" Name="app">
+          <?if $(var.IncludeDesktop) = yes ?>
+          <Component Id="ApplicationHost" Guid="*" Bitness="always64">
+            <RemoveFolder Id="RemoveAppDirectory" On="uninstall" />
+            <File Id="ApplicationExe" Source="$(var.PayloadRoot)\app\Tarvis.App.exe" KeyPath="yes">
+              <Shortcut Id="AppShortcut" Directory="MenuDir" Name="TARVIS" Advertise="no" WorkingDirectory="AppDir" Icon="TarvisIcon" IconIndex="0">
+                <ShortcutProperty Key="System.AppUserModel.ID" Value="Ivan45.Tarvis" />
+              </Shortcut>
+              <Shortcut Id="DesktopShortcut" Directory="DesktopFolder" Name="TARVIS" Advertise="no" WorkingDirectory="AppDir" Icon="TarvisIcon" IconIndex="0">
+                <ShortcutProperty Key="System.AppUserModel.ID" Value="Ivan45.Tarvis" />
+              </Shortcut>
+            </File>
+          </Component>
+          <Component Id="ShellIntegration" Guid="*" Bitness="always64">
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\wdtt" Value="URL:TARVIS" Type="string" KeyPath="yes" />
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\wdtt" Name="URL Protocol" Value="" Type="string" />
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\wdtt\Application" Name="ApplicationName" Value="TARVIS" Type="string" />
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\wdtt\DefaultIcon" Value="&quot;[#ApplicationExe]&quot;,0" Type="string" />
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Applications\Tarvis.App.exe" Name="FriendlyAppName" Value="TARVIS" Type="string" />
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\wdtt\shell\open\command" Value="&quot;[#ApplicationExe]&quot; &quot;%1&quot;" Type="string" />
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\.wdtt" Value="Tarvis.Document" Type="string" />
+            <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\Tarvis.Document\shell\open\command" Value="&quot;[#ApplicationExe]&quot; &quot;%1&quot;" Type="string" />
+          </Component>
+          <?endif ?>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <?if $(var.IncludeDesktop) = yes ?>
+    <StandardDirectory Id="DesktopFolder" />
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="MenuDir" Name="TARVIS">
+        <Component Id="MenuCleanup" Guid="*" Bitness="always64">
+          <RemoveFolder Id="RemoveMenu" On="uninstall" />
+          <RegistryValue Root="HKLM" Key="SOFTWARE\Tarvis" Name="MenuInstalled" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <?endif ?>
+    <Feature Id="Runtime" Title="Служба подключения и командная строка" Level="1" AllowAbsent="no">
+      <ComponentRef Id="ServiceHost" /><ComponentRef Id="ServicePolicy" /><ComponentRef Id="CliHost" />
+      <ComponentGroupRef Id="RuntimePayload" />
+    </Feature>
+    <Feature Id="Desktop" Title="Приложение, меню «Пуск» и ссылки" Level="1">
+      <?if $(var.IncludeDesktop) = yes ?>
+      <ComponentRef Id="ApplicationHost" /><ComponentRef Id="ShellIntegration" /><ComponentRef Id="MenuCleanup" />
+      <ComponentGroupRef Id="DesktopPayload" />
+      <?else ?>
+      <Level Value="0" Condition="1" />
+      <?endif ?>
+    </Feature>
+  </Package>
+</Wix>

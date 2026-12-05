@@ -69,7 +69,9 @@ data class ServerAdminState(
     val traffic: ServerTrafficPeriod,
     val adminTraffic: ServerTrafficPeriod,
     val adminProfile: ServerAdminProfileInfo,
-    val clients: List<ServerClientInfo>
+    val clients: List<ServerClientInfo>,
+    val settingsRevision: String = "",
+    val clientLimitsVersion: Int = 0,
 ) {
     val linkHost: String
         get() = publicHost.ifBlank { "" }
@@ -131,7 +133,11 @@ data class ServerClientInfo(
     val bindEventsCount: Int,
     val traffic: ServerTrafficPeriod,
     val device: ServerDeviceInfo?,
-    val bindHistory: List<ServerBindEvent>
+    val bindHistory: List<ServerBindEvent>,
+    val purgeAfter: Long = 0L,
+    val revision: String = "",
+    val limits: ServerClientLimits = ServerClientLimits(),
+    val limitsSupported: Boolean = false,
 ) {
     val title: String
         get() = label.ifBlank { "Без имени" }
@@ -141,6 +147,9 @@ data class ServerClientInfo(
 
     val isBound: Boolean
         get() = deviceId.isNotBlank()
+
+    fun canCleanupExpired(now: Long = System.currentTimeMillis() / 1000L): Boolean =
+        isServerClientCleanable(expiresAt, purgeAfter, now)
 }
 
 data class ServerClientCreateRequest(
@@ -150,7 +159,8 @@ data class ServerClientCreateRequest(
     val ports: String,
     val password: String? = null,
     val expiresAt: Long? = null,
-    val deactivated: Boolean = false
+    val deactivated: Boolean = false,
+    val limits: ServerClientLimits = ServerClientLimits(),
 )
 
 data class ServerAdminActionResult(
@@ -268,6 +278,10 @@ object ServerAdminClient {
                 request.password?.takeIf { it.isNotBlank() }?.let { args += listOf("--client-password", it) }
                 request.expiresAt?.let { args += listOf("--expires-at", it.coerceAtLeast(0).toString()) }
                 if (request.deactivated) args += "--deactivated"
+                if (request.limits.restricted || request.limits.usedBytes > 0 || request.limits.quotaHeld) {
+                    args += request.limits.args() + request.limits.usageArgs()
+                    if (request.limits.quotaHeld) args += "--quota-hold"
+                }
                 actionFromResponse(callAdmin(ssh, target, args))
             }
         }
@@ -285,7 +299,8 @@ object ServerAdminClient {
             ports = targetPorts,
             password = payload.password,
             expiresAt = payload.expiresAt,
-            deactivated = payload.deactivated
+            deactivated = payload.deactivated,
+            limits = payload.limits
         )
     )
 
@@ -334,29 +349,34 @@ object ServerAdminClient {
     suspend fun setPassword(target: ServerAdminTarget, password: String, newPassword: String): ServerAdminActionResult =
         runArgsAction(target, listOf("set-password", "--password", password, "--new-password", newPassword))
 
-    suspend fun updateClient(target: ServerAdminTarget, password: String, label: String, hash: String, ports: String): ServerAdminActionResult =
-        withContext(Dispatchers.IO) {
-            withSession(target) { ssh ->
-                val requestedLabel = label.trim()
-                val updated = actionFromResponse(callAdmin(ssh, target, listOf(
-                    "update-client", "--password", password,
-                    "--label", requestedLabel, "--vk-hash", hash, "--ports", ports
-                )))
-                val relabeled = actionFromResponse(
-                    callAdmin(ssh, target, listOf("set-label", "--password", password, "--label", requestedLabel))
-                )
-                val savedClient = relabeled.createdClient ?: updated.createdClient
-                if (requestedLabel.isNotBlank() && savedClient?.label.isNullOrBlank()) {
-                    throw IllegalStateException("Название не сохранилось на сервере. Попробуйте обновить сервер WDTT Plus и повторить.")
-                }
-                relabeled.copy(
-                    message = updated.message,
-                    restartRequired = updated.restartRequired || relabeled.restartRequired,
-                    restarted = updated.restarted || relabeled.restarted,
-                    createdClient = savedClient
-                )
+    suspend fun setClientLimits(target: ServerAdminTarget, client: ServerClientInfo, limits: ServerClientLimits, reset: Boolean): ServerAdminActionResult {
+        require(!limits.directionalState || client.limits.version >= 2) { "Обновите сервер для раздельных квот" }
+        require(client.limitsSupported) { "Обновите сервер для управления квотой и скоростью" }
+        return runArgsAction(target, listOf("set-client-limits", "--password", client.password,
+            "--expected-revision", client.limits.revision.toString()) + limits.copy(version = client.limits.version).args() +
+            if (reset) listOf("--reset-quota") else emptyList())
+    }
+
+    suspend fun updateClient(
+        target: ServerAdminTarget, password: String, label: String, hash: String, ports: String,
+        expectedRevision: String = "",
+    ): ServerAdminActionResult = withContext(Dispatchers.IO) {
+        val args = listOf("update-client", "--password", password,
+            "--label", label.trim(), "--vk-hash", hash, "--ports", ports) +
+            if (expectedRevision.isBlank()) emptyList() else {
+                require(Regex("[0-9a-f]{64}").matches(expectedRevision)) { "Редакция клиента не распознана" }
+                listOf("--expected-client", expectedRevision)
             }
+        withSession(target) { ssh ->
+            // One atomic update. A second set-label request could overwrite a
+            // newer label saved from another client between these commands.
+            val updated = actionFromResponse(callAdmin(ssh, target, args))
+            if (label.isNotBlank() && updated.createdClient?.label.isNullOrBlank()) {
+                throw IllegalStateException("Сервер не подтвердил название клиента. Обновите список и сервер TARVIS; автоматического повтора не было.")
+            }
+            updated
         }
+    }
 
     suspend fun setDns(target: ServerAdminTarget, value: String): ServerAdminActionResult =
         runArgsAction(target, listOf("set-dns", "--value", value))
@@ -375,13 +395,17 @@ object ServerAdminClient {
         dns: String,
         limit: Int,
         defaultPorts: String,
-        publicHost: String
+        publicHost: String,
+        expectedRevision: String = "",
     ): ServerAdminActionResult = runArgsAction(target, listOf(
         "update-settings", "--dns", dns,
         "--limit", limit.coerceIn(1, 500).toString(),
         "--ports", defaultPorts,
         "--public-ip", publicHost.ifBlank { "auto" }
-    ))
+    ) + if (expectedRevision.isBlank()) emptyList() else {
+        require(Regex("[0-9a-f]{64}").matches(expectedRevision)) { "Редакция настроек не распознана" }
+        listOf("--expected-settings", expectedRevision)
+    })
 
     suspend fun updateAdminProfileFromTunnel(
         target: ServerAdminTarget,
@@ -488,7 +512,13 @@ object ServerAdminClient {
     suspend fun restart(target: ServerAdminTarget): ServerAdminActionResult =
         withContext(Dispatchers.IO) {
             withSession(target) { ssh ->
-                ssh.exec(rootCommand("systemctl restart wdtt"), RESTART_TIMEOUT)
+                val output = ssh.execRootWithStdin(serverManagementRestartScript(), "\n", RESTART_TIMEOUT)
+                if (output.isNotBlank()) {
+                    val response = extractJson(output)
+                    check(response.optBoolean("ok", false)) {
+                        friendlyAdminError(response.optString("message", "Перезапуск не выполнен"))
+                    }
+                }
                 ServerAdminActionResult(
                     message = "Готово",
                     restartRequired = false,
@@ -591,7 +621,7 @@ object ServerAdminClient {
 
         TunnelManager.noteDeployNetworkRoute(
             key = "deploy_safe_relay",
-            message = "Прямое подключение не ответило; безопасная операция выполняется через активный WDTT.",
+            message = "Прямое подключение не ответило; безопасная операция выполняется через активный TARVIS.",
             warning = false,
         )
         return when (val relay = TunnelManager.executeDeploySafeRequest(
@@ -609,10 +639,10 @@ object ServerAdminClient {
                     )
                     return withSession(target, safeReadOnly = true) { ssh -> callAdmin(ssh, target, args, timeout) }
                 }
-                val directText = directFailure?.message.orEmpty().substringBefore(" WDTT Plus")
+                val directText = directFailure?.message.orEmpty().substringBefore(" WDTT Plus").substringBefore(" TARVIS")
                 throw IllegalStateException(
                     buildString {
-                        append("Безопасная операция не выполнена через активный WDTT: ")
+                        append("Безопасная операция не выполнена через активный TARVIS: ")
                         append(relay.reason.ifBlank { "сервер не ответил" })
                         if (directText.isNotBlank()) append(". Прямая попытка: $directText")
                     },
@@ -767,7 +797,7 @@ object ServerAdminClient {
         if (restartRequired) {
             throw IllegalStateException(
                 "Сервер вернул старый режим сохранения через перезапуск. " +
-                    "Переустановите сервер из этой версии WDTT Plus, чтобы изменения применялись на живую."
+                    "Переустановите сервер из этой версии TARVIS, чтобы изменения применялись на живую."
             )
         }
         val createdClient = json.optJSONObject("password")?.let(::parseClient)
@@ -817,7 +847,9 @@ object ServerAdminClient {
             traffic = parseTrafficPeriod(server.optJSONObject("traffic")),
             adminTraffic = parseTrafficPeriod(server.optJSONObject("admin_traffic")),
             adminProfile = parseAdminProfile(server.optJSONObject("admin_profile"), defaultPorts),
-            clients = clients
+            clients = clients,
+            settingsRevision = server.optString("settings_revision", ""),
+            clientLimitsVersion = server.optInt("client_limits_version", 0),
         )
     }
 
@@ -862,6 +894,10 @@ object ServerAdminClient {
             ports = json.optString("ports", "56000,56001,9000"),
             status = json.optString("status", "active"),
             expiresAt = json.optLong("expires_at", 0),
+            purgeAfter = json.optLong("purge_after", 0),
+            revision = json.optString("revision", ""),
+            limits = parseServerClientLimits(json.optJSONObject("limits")),
+            limitsSupported = json.optJSONObject("limits") != null,
             downBytes = json.optLong("down_bytes", 0),
             upBytes = json.optLong("up_bytes", 0),
             deviceId = json.optString("device_id"),
@@ -955,15 +991,15 @@ object ServerAdminClient {
         val lower = text.lowercase()
         return when {
             "no_passwords_json" in lower ->
-                "на сервере не найдена база WDTT Plus. Сначала выполните деплой."
+                "на сервере не найдена база TARVIS. Сначала выполните деплой."
             "admin_socket_unavailable" in lower ->
-                "сервер ещё не поддерживает управление без перезапуска. Переустановите сервер из этой версии WDTT Plus."
+                "сервер ещё не поддерживает управление без перезапуска. Переустановите сервер из этой версии TARVIS."
             "неизвестная admin-команда" in lower || "flag provided but not defined" in lower ->
-                "сервер ещё не поддерживает перенос или смену пароля клиента. Выполните установку сервера с сохранением данных из этой версии WDTT Plus."
+                "сервер ещё не поддерживает перенос или смену пароля клиента. Выполните установку сервера с сохранением данных из этой версии TARVIS."
             "главный пароль" in lower ->
                 "главный пароль администратора не совпадает с сервером."
             "no such file" in lower || "not found" in lower && "wdtt-server" in lower ->
-                "на сервере старый wdtt-server без admin-команд. Переустановите сервер из этой версии WDTT Plus."
+                "на сервере старый wdtt-server без admin-команд. Переустановите сервер из этой версии TARVIS."
             "permission denied" in lower || "authentication failed" in lower || "auth fail" in lower ->
                 "не удалось войти по SSH. Проверьте логин, SSH-пароль или приватный ключ, пароль ключа и порт."
             "root privileges required" in lower || "sudo not found" in lower ->

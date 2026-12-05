@@ -8,11 +8,13 @@ import (
 )
 
 func newWakeProbeTestSlot() *WorkerSlot {
-	return &WorkerSlot{
+	slot := &WorkerSlot{
 		WakeCh:    make(chan uint64, 1),
 		SleepCh:   make(chan struct{}, 1),
 		WakeAckCh: make(chan uint64, 1),
 	}
+	slot.KeepaliveReplySeen.Store(true)
+	return slot
 }
 
 func TestWorkerWakeProbePreservesAResponsiveChannel(t *testing.T) {

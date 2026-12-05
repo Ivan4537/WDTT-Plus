@@ -67,6 +67,8 @@ const (
 )
 
 type WorkerSlot struct {
+	// Immutable transport family of this authenticated worker, never an endpoint.
+	pathKind  string
 	uplink    *uplinkQuality
 	queue     *transportQueue
 	ID        int
@@ -74,13 +76,18 @@ type WorkerSlot struct {
 	WakeCh    chan uint64
 	SleepCh   chan struct{}
 	WakeAckCh chan uint64
+	// Old servers consume keepalives without sending pongs. Learn support from
+	// an actual reply instead of inferring it from a version or transport mode.
+	KeepaliveReplySeen atomic.Bool
 	// A worker may stay registered while its UDP/DTLS socket is stale after
 	// Android Doze. User packets must not use it until the current wake probe
-	// receives a response from the server.
+	// receives a response from the server, or its replacement gets a fresh config.
 	WakeVerifiedGeneration atomic.Uint64
 }
 
 type Dispatcher struct {
+	trafficStatus         trafficStatusTracker
+	serverVersion         runtimeServerVersion
 	workerAttempt         atomic.Uint64
 	negotiatedTransport   atomic.Uint32
 	uplinkBulk            chan timedDatagram
@@ -90,7 +97,7 @@ type Dispatcher struct {
 	uplinkPacing          *uplinkPacer
 	downlinkOrder         transportOrder
 	experiment            string
-	localConn             net.PacketConn
+	localConn             relayPacketIO
 	clientAddr            atomic.Pointer[net.Addr]
 	workers               atomic.Pointer[[]*WorkerSlot]
 	mu                    sync.Mutex // Используется только для записи
@@ -119,7 +126,7 @@ type Dispatcher struct {
 	wakeHealthGraceUntil                atomic.Int64
 }
 
-func NewDispatcher(ctx context.Context, localConn net.PacketConn, stats *Stats, experiment ...string) *Dispatcher {
+func NewDispatcher(ctx context.Context, localConn relayPacketIO, stats *Stats, experiment ...string) *Dispatcher {
 	dctx, dcancel := context.WithCancel(ctx)
 	mode := experimentStandard
 	if len(experiment) != 0 {
@@ -218,7 +225,7 @@ func (d *Dispatcher) Unregister(slot *WorkerSlot) {
 }
 
 func (d *Dispatcher) noteUserTrafficSent(now time.Time) {
-	if d.unansweredUserTrafficHealthDisabled.Load() {
+	if d.unansweredUserTrafficHealthDisabled.Load() || d.trafficStatus.blocked.Load() {
 		return
 	}
 	d.firstUnansweredUserTxAt.CompareAndSwap(0, now.UnixNano())
@@ -355,7 +362,7 @@ func (d *Dispatcher) shouldSuppressTransportHealth(now time.Time) bool {
 }
 
 func (d *Dispatcher) claimStalledUserTraffic(now time.Time, timeout time.Duration) (time.Duration, bool) {
-	if d.unansweredUserTrafficHealthDisabled.Load() {
+	if d.unansweredUserTrafficHealthDisabled.Load() || d.trafficStatus.blocked.Load() {
 		return 0, false
 	}
 	startedAt := d.firstUnansweredUserTxAt.Load()
@@ -399,6 +406,10 @@ func (d *Dispatcher) readLoop() {
 			continue
 		}
 		pkt = pkt[:n]
+		if d.trafficStatus.uploadBlocked.Load() {
+			putPktBuf(pkt)
+			continue
+		}
 
 		d.clientAddr.Store(&addr)
 		d.stats.TotalBytesUp.Add(int64(n))

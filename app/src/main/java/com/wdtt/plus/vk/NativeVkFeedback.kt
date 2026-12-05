@@ -32,7 +32,7 @@ internal object NativeVkFeedback {
             else -> "Не удалось пройти проверку ВК автоматически. Решите её вручную."
         }
         val stage = when (parts.firstOrNull()) {
-            "PREPARE", "BROKER", "BROKER_BIND", "BROKER_LOST" -> "Не удалось подготовить получение ВК-хешей."
+            "PREPARE", "SESSION", "BROKER", "BROKER_BIND", "BROKER_LOST", "BROKER_TIMEOUT" -> "Не удалось подготовить получение ВК-хешей."
             "NETWORK", "NETWORK_LOST", "DIRECT_FALLBACK", "WEB_FALLBACK" -> "Не удалось подготовить соединение с ВК."
             "LOGIN", "WEB_TLS", "WEB_PAGE", "WEB_RENDER", "WEB_EXTERNAL" -> "Не удалось открыть страницу входа ВК."
             "VK_ID_CALLBACK", "OAUTH_CALLBACK", "IDENTITY" -> "Не удалось завершить вход в ВК."

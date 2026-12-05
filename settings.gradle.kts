@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "WDTT Plus"
+rootProject.name = "TARVIS"
 include(":app")

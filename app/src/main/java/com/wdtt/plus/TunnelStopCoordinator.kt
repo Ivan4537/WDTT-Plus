@@ -28,7 +28,13 @@ object TunnelStopCoordinator {
         val managerActive = TunnelManager.running.value ||
             TunnelManager.transition.value != TunnelTransition.IDLE
         val wireGuardActive = runCatching { helper.isTunnelUp() }.getOrDefault(false)
-        if (!managerActive && !wireGuardActive) return TunnelStopResult.ALREADY_STOPPED
+        val automation = TunnelAutomationRuntime.journal(appContext)
+        val desiredProfile = automation.snapshot().profile
+        automation.stop()
+        TunnelAutomationRuntime.cancelRestart(appContext)
+        if (!managerActive && !wireGuardActive && desiredProfile == null &&
+            !TrustedWifiManager.state.value.waiting
+        ) return TunnelStopResult.ALREADY_STOPPED
 
         val serviceRequested = runCatching {
             appContext.startService(

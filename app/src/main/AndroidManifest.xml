@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.READ_BASIC_PHONE_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -37,6 +39,7 @@
     <application
         android:name=".WdttApplication"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:banner="@drawable/tv_banner"
         android:icon="@mipmap/ic_launcher"
         android:label="${appLabel}"
@@ -49,6 +52,7 @@
             android:configChanges="orientation|screenSize"
             android:exported="true"
             android:launchMode="singleTop">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/tunnel_shortcuts" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -109,6 +113,27 @@
                 <data android:pathPattern=".*\\.wdtt" />
             </intent-filter>
         </activity>
+
+        <activity android:name=".TunnelControlActivity"
+            android:exported="true" android:excludeFromRecents="true"
+            android:taskAffinity="" android:theme="@style/Theme.WDTTClient.Control">
+            <intent-filter>
+                <action android:name="android.intent.action.CREATE_SHORTCUT" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.wdtt.plus.action.CONNECT" />
+                <action android:name="com.wdtt.plus.action.DISCONNECT" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <receiver android:name=".TunnelBootReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".TunnelRestartReceiver" android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -177,7 +202,7 @@
 
         <receiver
             android:name=".VpnWidgetProvider"
-            android:label="WDTT Plus — подключение"
+            android:label="TARVIS — подключение"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -190,7 +215,7 @@
 
         <receiver
             android:name=".VpnCompactWidgetProvider"
-            android:label="WDTT Plus — компактный виджет"
+            android:label="TARVIS — компактный виджет"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -219,6 +244,21 @@
         <activity android:name="com.wdtt.plus.vk.NativeVkProfile2Activity"
             android:exported="false" android:process=":local_web_auth_p2" android:launchMode="singleTop"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" android:configChanges="orientation|screenSize|keyboardHidden|uiMode" />
+        <activity android:name=".vk.VkAuthorizedProfile0Activity" android:process=":vk_authorized_p0"
+            android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
+        <service android:name=".vk.VkAuthorizedProfile0Service" android:process=":vk_authorized_p0"
+            android:exported="false" />
+        <activity android:name=".vk.VkAuthorizedProfile1Activity" android:process=":vk_authorized_p1"
+            android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
+        <service android:name=".vk.VkAuthorizedProfile1Service" android:process=":vk_authorized_p1"
+            android:exported="false" />
+        <activity android:name=".vk.VkAuthorizedProfile2Activity" android:process=":vk_authorized_p2"
+            android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
+        <service android:name=".vk.VkAuthorizedProfile2Service" android:process=":vk_authorized_p2"
+            android:exported="false" />
     </application>
 
 </manifest>

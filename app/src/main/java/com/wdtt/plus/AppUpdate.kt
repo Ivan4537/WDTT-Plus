@@ -23,6 +23,18 @@ const val DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES = 30
 const val FOREGROUND_UPDATE_CHECK_MIN_INTERVAL_MS = 5L * 60L * 1000L
 const val UPDATE_DIALOG_ACTION_POSTPONED = "postponed"
 const val UPDATE_DIALOG_ACTION_UPDATE = "update"
+const val UPDATE_POSTPONE_DURATION_MS = 24L * 60L * 60L * 1000L
+
+internal data class AutomaticUpdateSettings(
+    val intervalMinutes: Int = DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES,
+    val postponedUntil: Long = 0L,
+) {
+    val enabled: Boolean get() = updateIntervalMinutesToMillis(intervalMinutes) != null
+
+    // A postponement pauses all automatic checks, including checks for another release.
+    // Manual checks are explicit user actions and do not use this policy.
+    fun canCheck(now: Long): Boolean = enabled && now >= postponedUntil
+}
 
 private const val UPDATE_LOG_TAG = "WDTT"
 private const val GITHUB_RELEASES_URL = "https://api.github.com/repos/Ivan4537/WDTT-Plus/releases?per_page=30"
@@ -196,7 +208,7 @@ suspend fun fetchLatestReleaseInfo(_context: Context, localVersion: String? = nu
         val relayed = TunnelManager.fetchUpdateMetadataThroughTunnel()
             ?.let(::parseRelayedUpdateMetadata)
         if (relayed != null) {
-            Log.i(UPDATE_LOG_TAG, "Update check: direct access failed, metadata received through active WDTT tunnel")
+            Log.i(UPDATE_LOG_TAG, "Update check: direct access failed, metadata received through active TARVIS tunnel")
             return@withContext when {
                 direct == null -> relayed
                 isNewerVersion(relayed.versionTag, direct.versionTag) -> direct
@@ -333,7 +345,7 @@ suspend fun downloadUpdateApk(
         "Размер APK отсутствует или превышает безопасный лимит."
     }
     require(isTrustedUpdateDownloadUrl(asset.downloadUrl, initialRequest = true)) {
-        "Адрес APK не принадлежит официальному выпуску WDTT Plus."
+        "Адрес APK не принадлежит официальному выпуску TARVIS."
     }
     val appContext = context.applicationContext
     val updatesDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
@@ -419,7 +431,7 @@ suspend fun downloadUpdateApk(
                         val now = System.currentTimeMillis()
                         val elapsed = now - directStartedAt
                         if (shouldFallbackSlowDirectUpdateDownload(relayAvailable, downloaded, elapsed)) {
-                            throw IOException("Прямая загрузка слишком медленная; переключаюсь на WDTT Plus")
+                            throw IOException("Прямая загрузка слишком медленная; переключаюсь на TARVIS")
                         }
                         if (now - lastEmitAt >= 250L || downloaded == total) {
                             lastEmitAt = now
@@ -455,7 +467,7 @@ suspend fun downloadUpdateApk(
         error
     }
 
-    Log.i(UPDATE_LOG_TAG, "Update download: direct access failed, trying active WDTT tunnel")
+    Log.i(UPDATE_LOG_TAG, "Update download: direct access failed, trying active TARVIS tunnel")
     emit(0L, asset.sizeBytes)
     val downloadedThroughTunnel = TunnelManager.downloadUpdateApkThroughTunnel(
         downloadUrl = asset.downloadUrl,
@@ -471,11 +483,11 @@ suspend fun downloadUpdateApk(
     }
     try {
         if (outputFile.length() != asset.sizeBytes) {
-            throw IOException("Размер APK после передачи через WDTT не совпал с данными выпуска")
+            throw IOException("Размер APK после передачи через TARVIS не совпал с данными выпуска")
         }
         val actual = outputFile.sha256Hex()
         if (!actual.equals(expectedSha256, ignoreCase = true)) {
-            throw SecurityException("SHA-256 APK после передачи через WDTT не совпал с GitHub digest")
+            throw SecurityException("SHA-256 APK после передачи через TARVIS не совпал с GitHub digest")
         }
         validateUpdatePackage(appContext, outputFile)
         emit(outputFile.length(), asset.sizeBytes)
@@ -546,7 +558,7 @@ private fun validateUpdatePackage(context: Context, apkFile: File) {
         installedSigners.isEmpty() ||
         archiveSigners != installedSigners
     ) {
-        throw SecurityException("Подпись APK не совпадает с установленным WDTT Plus.")
+        throw SecurityException("Подпись APK не совпадает с установленным TARVIS.")
     }
 }
 
@@ -897,7 +909,7 @@ private fun String.safeUpdateAssetName(): String {
     val cleaned = replace(Regex("[^A-Za-z0-9._-]+"), "-")
         .trim('-', '.', '_')
         .takeIf { it.isNotBlank() }
-        ?: "WDTT-Plus-update.apk"
+        ?: "TARVIS-update.apk"
     return if (cleaned.endsWith(".apk", ignoreCase = true)) cleaned else "$cleaned.apk"
 }
 

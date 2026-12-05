@@ -15,7 +15,7 @@ class VpnDnsTest {
                 "google" to listOf("8.8.8.8", "8.8.4.4"),
                 "quad9" to listOf("9.9.9.9", "149.112.112.112"),
                 "adguard" to listOf("94.140.14.14", "94.140.15.15"),
-                "xbox" to listOf("111.88.96.50", "111.88.96.51"),
+                "xbox" to listOf("111.88.96.54", "111.88.96.55"),
                 "comss" to listOf("83.220.169.155", "212.109.195.93"),
             ),
             vpnDnsPresets.associate { it.id to it.servers },

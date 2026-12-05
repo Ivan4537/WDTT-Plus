@@ -121,11 +121,11 @@ func newWarpHTTPClient(fragmentClientHello bool) *http.Client {
 	// selected for VK. WARP enrollment must instead retain Android's original
 	// resolver and normal hostname-based HTTPS. No public DNS, pinned API IPs or
 	// address iteration are used here.
-	dialer := &net.Dialer{
+	dialer := externalDialer(net.Dialer{
 		Timeout:   warpAPIDialTimeout,
 		KeepAlive: 30 * time.Second,
 		Resolver:  deviceSystemResolver,
-	}
+	})
 	dialContext := dialer.DialContext
 	forceHTTP2 := true
 	var tlsConfig *tls.Config
@@ -154,7 +154,7 @@ func newWarpHTTPClient(fragmentClientHello bool) *http.Client {
 	return &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
+			Proxy: externalHTTPProxy,
 			// Keep the normal dual-stack "tcp" network selected by net/http.
 			// Android can therefore use IPv6 or its standard IPv4 fallback without
 			// direct DNS servers, pinned addresses or manual address iteration.
@@ -337,7 +337,7 @@ func saveWarpMasqueConfig(path string, cfg *warpMasqueConfig) error {
 	if err != nil {
 		return fmt.Errorf("кодирование конфигурации WARP: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".rt-masque-*.tmp")
+	tmp, err := createPrivateTemp(dir)
 	if err != nil {
 		return fmt.Errorf("создание временной конфигурации WARP: %w", err)
 	}
@@ -349,9 +349,6 @@ func saveWarpMasqueConfig(path string, cfg *warpMasqueConfig) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		return fmt.Errorf("права конфигурации WARP: %w", err)
-	}
 	if _, err := tmp.Write(data); err != nil {
 		return fmt.Errorf("запись конфигурации WARP: %w", err)
 	}
@@ -1026,7 +1023,7 @@ func connectWarpMasque(ctx context.Context, cfg *warpMasqueConfig, sni string, p
 		outer := &warpMasqueOuter{}
 		transport := &http2.Transport{
 			DialTLSContext: func(dialCtx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
-				raw, err := (&net.Dialer{Timeout: warpConnectTimeout, KeepAlive: 30 * time.Second}).DialContext(dialCtx, network, endpoint.String())
+				raw, err := externalDialer(net.Dialer{Timeout: warpConnectTimeout, KeepAlive: 30 * time.Second}).DialContext(dialCtx, network, endpoint.String())
 				if err != nil {
 					return nil, err
 				}
@@ -1055,7 +1052,7 @@ func connectWarpMasque(ctx context.Context, cfg *warpMasqueConfig, sni string, p
 	}
 
 	endpoint := &net.UDPAddr{IP: net.ParseIP(cfg.EndpointV4), Port: 443}
-	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	udpConn, err := externalListenUDP(ctx)
 	if err != nil {
 		return nil, err
 	}

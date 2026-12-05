@@ -121,8 +121,17 @@ func runWorkerWakeProbeLoop(
 			stopProbe()
 			drainAcks()
 		case generation := <-slot.WakeCh:
-			if generation == 0 {
+			if generation == 0 || slot.WakeVerifiedGeneration.Load() >= generation {
 				continue
+			}
+			if !slot.KeepaliveReplySeen.Load() {
+				// Without an observed pong, an idle old server cannot prove this
+				// socket on wake. Reauthenticate just this worker; the new GETCONF
+				// response verifies its replacement without a keepalive deadlock.
+				if onExpired != nil {
+					onExpired(generation)
+				}
+				return
 			}
 			if !startProbe(generation) {
 				if onExpired != nil {
@@ -167,6 +176,8 @@ func runWorkerWakeProbeLoop(
 
 // Handshake semaphore: limit to 3 concurrent DTLS handshakes
 var handshakeSem = make(chan struct{}, 3)
+
+var errWorkerWakeReauthentication = errors.New("worker wake reauthentication")
 
 func dtlsHandshakeTimeout(useWrap bool) time.Duration {
 	if useWrap {
@@ -338,7 +349,7 @@ func openTURNAllocation(
 	var turnConn net.PacketConn
 	switch endpoint.Transport {
 	case turnTransportUDP:
-		dialer := &net.Dialer{Timeout: 6 * time.Second}
+		dialer := externalDialer(net.Dialer{Timeout: 6 * time.Second})
 		raw, err := dialer.DialContext(ctx, "udp", turnAddr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("TURN UDP подключение %s: %w", turnAddr, err)
@@ -350,7 +361,7 @@ func openTURNAllocation(
 	case turnTransportTCP:
 		dialCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
-		dialer := &net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}
+		dialer := externalDialer(net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second})
 		rawConn, err := dialer.DialContext(dialCtx, "tcp", turnAddr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("TURN TCP подключение %s: %w", turnAddr, err)
@@ -364,7 +375,7 @@ func openTURNAllocation(
 		dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
 		dialer := &tls.Dialer{
-			NetDialer: &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second},
+			NetDialer: externalDialer(net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
 			Config:    turnTLSConfig(endpoint, frontSNI),
 		}
 		conn, err := dialer.DialContext(dialCtx, "tcp", turnAddr)
@@ -860,6 +871,8 @@ func RunSession(
 	defer stopDTLS()
 
 	transportMode := tp.Experiment
+	trafficStatusSupported := false
+	var configResponseGeneration uint64
 	// Запрос конфига
 	{ // Every worker must authenticate its device before joining the relay.
 		if autoLease != nil {
@@ -888,6 +901,8 @@ func RunSession(
 		if conf == "" {
 			return false, fmt.Errorf("сервер ещё не выдал конфигурацию")
 		}
+		configResponseGeneration = d.wakeGeneration.Load()
+		trafficStatusSupported = supportsTrafficStatus(conf)
 		transportMode = d.resolveTransport(conf)
 		if autoLease != nil {
 			autoLease.setStage("protocol")
@@ -896,10 +911,6 @@ func RunSession(
 			return false, err
 		}
 		if autoLease != nil {
-			autoLease.setStage("confirmation")
-			if err := confirmConnectionPath(sessCtx, dtlsConn); err != nil {
-				return false, err
-			}
 			if !startupTimer.Stop() || ctx.Err() != nil {
 				return false, context.DeadlineExceeded
 			}
@@ -910,6 +921,8 @@ func RunSession(
 				tp.Masque.markPreferred(selectedMasqueProtocol)
 			}
 		}
+		observePlatformServerConfig(d, conf)
+		log.Printf("[HEALTH] сервер ответил на запрос конфигурации")
 		if getConfig && configCh != nil {
 			select {
 			case configCh <- conf:
@@ -935,7 +948,12 @@ func RunSession(
 	log.Printf("[ВОРКЕР #%d] [READY] Туннель готов к работе ✓", sessionID)
 
 	// Регистрация в диспетчере
+	confirmedPath := connectionPath{endpoint: selectedEndpoint, masque: selectedMasqueProtocol}.kind()
+	if autoLease != nil {
+		confirmedPath = autoLease.path.kind()
+	}
 	slot := &WorkerSlot{
+		pathKind:  confirmedPath,
 		ID:        sessionID,
 		SendCh:    make(chan []byte, workerSendBuf),
 		WakeCh:    make(chan uint64, 1),
@@ -943,6 +961,7 @@ func RunSession(
 		WakeAckCh: make(chan uint64, 1),
 	}
 	var uplinkReplacement atomic.Bool
+	var wakeReauthentication atomic.Bool
 	if transportMode == experimentUplink {
 		slot.uplink = &uplinkQuality{id: sessionID, pacer: d.uplinkPacing}
 		slot.uplink.sleeping = d.deviceSleeping.Load
@@ -966,19 +985,44 @@ func RunSession(
 		go slot.queue.run(sessCtx, "client_uplink", transportMode)
 	}
 	d.Register(slot)
+	d.acknowledgeWorkerWake(slot, configResponseGeneration)
 	d.uplinkRecovery.registered(sessionID)
 	recoveryComplete()
 	defer d.Unregister(slot)
 
 	var lastServerRxAt atomic.Int64
 	lastServerRxAt.Store(time.Now().UnixNano())
-	var keepalivePongSeen atomic.Int32
 	policyLimitCh := make(chan int, 1)
 	var dtlsWriteMu sync.Mutex
 
 	// Proxy DTLS ↔ Dispatcher
 	var proxyWg sync.WaitGroup
 	proxyWg.Add(5) // writer + reader + keepalive + wake probe + health monitor
+	if trafficStatusSupported {
+		proxyWg.Add(1)
+		go func() {
+			defer proxyWg.Done()
+			ticker := time.NewTicker(trafficStatusPollInterval)
+			defer ticker.Stop()
+			for {
+				if request := d.trafficStatus.request(time.Now()); request != "" {
+					dtlsWriteMu.Lock()
+					_ = dtlsConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+					_, err := dtlsConn.Write([]byte(request))
+					dtlsWriteMu.Unlock()
+					if err != nil {
+						sessCancel()
+						return
+					}
+				}
+				select {
+				case <-sessCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	}
 
 	writeKeepalive := func(now time.Time) bool {
 		ping := []byte{keepaliveByte}
@@ -1039,7 +1083,12 @@ func RunSession(
 			workerWakeProbeTimeout,
 			workerWakeProbeRetryInterval,
 			func(_ uint64) {
-				log.Printf("[ВОРКЕР #%d] [HEALTH] канал не ответил на проверки после пробуждения, переподключаем только этот воркер", sessionID)
+				if slot.KeepaliveReplySeen.Load() {
+					log.Printf("[ВОРКЕР #%d] [HEALTH] канал не ответил на проверки после пробуждения, переподключаем только этот воркер", sessionID)
+				} else {
+					wakeReauthentication.Store(true)
+					log.Printf("[ВОРКЕР #%d] [WAKE_RECHECK] Ответ keepalive не подтверждён; проверяем этот канал новым запросом конфигурации", sessionID)
+				}
 				sessCancel()
 			},
 		)
@@ -1071,7 +1120,7 @@ func RunSession(
 				lastRxUnix := lastServerRxAt.Load()
 				lastRx := time.Unix(0, lastRxUnix)
 
-				if keepalivePongSeen.Load() != 0 && now.Sub(lastRx) > keepalivePongTimeout {
+				if slot.KeepaliveReplySeen.Load() && now.Sub(lastRx) > keepalivePongTimeout {
 					log.Printf("[ВОРКЕР #%d] [HEALTH] сервер не отвечает на keepalive %.0f сек, перезапуск воркера", sessionID, now.Sub(lastRx).Seconds())
 					sessCancel()
 					return
@@ -1106,6 +1155,10 @@ func RunSession(
 				pkt = p
 			}
 			userTraffic := d.isUserPacket(pkt)
+			if d.trafficStatus.blocksPacket(pkt) {
+				putPktBuf(pkt)
+				continue
+			}
 			writeStarted := time.Now()
 			dtlsWriteMu.Lock()
 			_ = dtlsConn.SetWriteDeadline(time.Now().Add(sessionReadTimeout))
@@ -1140,7 +1193,7 @@ func RunSession(
 			if generation > 0 {
 				d.acknowledgeWorkerWake(slot, generation)
 			}
-			firstPong := keepalivePongSeen.CompareAndSwap(0, 1)
+			firstPong := slot.KeepaliveReplySeen.CompareAndSwap(false, true)
 			if firstPong || generation > reportedWakeGeneration {
 				reportedWakeGeneration = generation
 				// Android использует этот сигнал как доказательство свежего
@@ -1165,6 +1218,10 @@ func RunSession(
 			}
 
 			lastServerRxAt.Store(time.Now().UnixNano())
+			if trafficStatusSupported && d.handleTrafficStatus(pkt[:n]) {
+				putPktBuf(pkt)
+				continue
+			}
 			if slot.queue != nil {
 				slot.queue.received.Add(uint64(n))
 			}
@@ -1193,6 +1250,16 @@ func RunSession(
 			if d.handleUpdateMetadataResponse(pkt[:n]) {
 				putPktBuf(pkt)
 				continue
+			}
+			if n >= 4 && pkt[0] >= 1 && pkt[0] <= 4 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 0 {
+				generation := d.wakeGeneration.Load()
+				if generation > 0 {
+					d.acknowledgeWorkerWake(slot, generation)
+					if generation > reportedWakeGeneration {
+						reportedWakeGeneration = generation
+						log.Printf("[HEALTH] сервер ответил пакетом WireGuard")
+					}
+				}
 			}
 			if d.isUserPacket(pkt[:n]) {
 				if d.noteUserTrafficResponse() {
@@ -1224,6 +1291,9 @@ func RunSession(
 	}
 	if uplinkReplacement.Load() {
 		return configDelivered, errUplinkPathReplacement
+	}
+	if wakeReauthentication.Load() {
+		return configDelivered, errWorkerWakeReauthentication
 	}
 	return configDelivered, nil
 }

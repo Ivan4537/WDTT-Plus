@@ -10,6 +10,12 @@ import com.wdtt.plus.LocalBuildExtension
 object VkProcessInitializer : LocalBuildExtension {
     override fun initializeAuxiliaryProcess(application: Application): Boolean {
         val process = Application.getProcessName()
+        val authorizedProfile = (0..2).firstOrNull { process == application.packageName + ":vk_authorized_p$it" }
+        if (authorizedProfile != null) {
+            WebView.setDataDirectorySuffix("vk-authorized-profile-$authorizedProfile-v1")
+            WebView.setWebContentsDebuggingEnabled(false)
+            return true
+        }
         val profile = (0..2).firstOrNull {
             process == application.packageName + ProfileWebSessionScope.processSuffix(it)
         }

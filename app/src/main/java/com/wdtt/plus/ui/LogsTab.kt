@@ -34,7 +34,7 @@ import com.wdtt.plus.LogSeverity
 import com.wdtt.plus.TunnelManager
 import com.wdtt.plus.WDTTColors
 import com.wdtt.plus.SettingsStore
-import kotlinx.coroutines.launch
+import com.wdtt.plus.sanitizeSupportReportText
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -44,8 +44,10 @@ fun LogsTab(
 ) {
     val context = LocalContext.current
     val settingsStore = remember { SettingsStore(context) }
-    val loggingEnabled by settingsStore.loggingEnabled.collectAsStateWithLifecycle(initialValue = true)
-    val scope = rememberCoroutineScope()
+    val savedLogging by settingsStore.loggingUiSetting.collectAsStateWithLifecycle()
+    val loggingSetting = rememberImmediateSetting(settingsStore,
+        savedLogging ?: com.wdtt.plus.SavedUiSetting(true, 0L))
+    val loggingEnabled = loggingSetting.value
     val currentLogs by TunnelManager.logs.collectAsStateWithLifecycle()
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle()
     var problemsOnly by rememberSaveable { mutableStateOf(false) }
@@ -74,9 +76,9 @@ fun LogsTab(
                     Icon(Icons.Default.Delete, contentDescription = "Очистить журнал", tint = MaterialTheme.colorScheme.primary)
                 }
                 HintIconButton(hint = "Копировать журнал", enabled = visibleLogs.isNotEmpty(), onClick = {
-                    val text = visibleLogs.joinToString("\n") { if (it.count > 1) "${it.message} (×${it.count})" else it.message }
+                    val text = sanitizeSupportReportText(visibleLogs.joinToString("\n") { if (it.count > 1) "${it.message} (×${it.count})" else it.message })
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val clip = ClipData.newPlainText("WDTT Logs", text)
+                    val clip = ClipData.newPlainText("TARVIS Logs", text)
                     clipboard.setPrimaryClip(clip)
                     Toast.makeText(context, "Скопировано", Toast.LENGTH_SHORT).show()
                 }) {
@@ -95,10 +97,14 @@ fun LogsTab(
                 modifier = Modifier
                     .fillMaxWidth()
                     .remoteToggleableRow(value = loggingEnabled) { enabled ->
-                        scope.launch {
-                            settingsStore.saveLoggingEnabled(enabled)
-                            if (!enabled) TunnelManager.clearLogs()
-                        }
+                        loggingSetting.change(enabled, settingsStore.uiSettingWriteScope, {
+                            val saved = settingsStore.saveLoggingEnabled(it)
+                            if (!saved.value) TunnelManager.clearLogs()
+                            saved
+                        }, {
+                            android.widget.Toast.makeText(context.applicationContext,
+                                "Не удалось сохранить настройку. Попробуйте ещё раз.", android.widget.Toast.LENGTH_LONG).show()
+                        })
                     }
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,

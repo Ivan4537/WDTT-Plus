@@ -22,7 +22,7 @@ object WdttDocument {
     }
 
     fun fileName(stem: String): String {
-        val cleanStem = stem.trim().removeSuffix(FILE_EXTENSION).ifBlank { "WDTT-Plus" }
+        val cleanStem = stem.trim().removeSuffix(FILE_EXTENSION).ifBlank { "TARVIS" }
         return cleanStem + FILE_EXTENSION
     }
 }

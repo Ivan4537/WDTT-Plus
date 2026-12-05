@@ -6,6 +6,18 @@ import org.junit.Test
 import java.util.TimeZone
 
 class TunnelRecoveryPolicyTest {
+
+    @Test
+    fun nativeExitStopsOnlyTheCurrentUnexpectedConnection() {
+        assertEquals(true, shouldStopAfterUnexpectedNativeExit(true, true, false, true, true))
+        assertEquals(false, shouldStopAfterUnexpectedNativeExit(false, true, false, true, true))
+        assertEquals(false, shouldStopAfterUnexpectedNativeExit(true, false, false, true, true))
+        assertEquals(false, shouldStopAfterUnexpectedNativeExit(true, true, true, true, true))
+        assertEquals(false, shouldStopAfterUnexpectedNativeExit(true, true, false, false, true))
+        // A crash/network recovery of a previously working connection keeps
+        // its existing recovery policy rather than becoming a VK hard stop.
+        assertEquals(false, shouldStopAfterUnexpectedNativeExit(true, true, false, true, false))
+    }
     @Test
     fun unansweredUserTrafficIsEscalatedOnlyForSystemVpn() {
         assertEquals(true, shouldEscalateUserTrafficStall(TUNNEL_MODE_VPN))
@@ -44,6 +56,10 @@ class TunnelRecoveryPolicyTest {
     @Test
     fun onlyConfirmedVkCallsFloodKeepsCooldownAcrossNativeRestarts() {
         assertEquals(60_000L, vkCallsPreflightCooldownForLog("[VKCalls] VK временно ограничил анонимный вход"))
+        assertEquals(60_000L, vkCallsPreflightCooldownForLog("[ВКCalls] ВК временно ограничил анонимный вход"))
+        assertEquals(60_000L, vkCallsPreflightCooldownForLog("[STREAM 100] [VKCalls] ВК временно ограничил анонимный вход"))
+        assertEquals(60_000L, vkCallsPreflightCooldownForLog("[ВКCalls] VK временно ограничил анонимный вход"))
+        assertEquals(0L, vkCallsPreflightCooldownForLog("VK временно ограничил анонимный вход"))
         assertEquals(0L, vkCallsPreflightCooldownForLog("[VKCalls] две современные анонимные сессии запросили CAPTCHA"))
         assertEquals(0L, vkCallsPreflightCooldownForLog("[VKCalls] preflight не сработал после безопасного повтора: timeout"))
         assertEquals(0L, vkCallsPreflightCooldownForLog("[VKCalls] TURN credentials получены"))
@@ -203,7 +219,7 @@ class TunnelRecoveryPolicyTest {
     }
 
     @Test
-    fun vpnInterfaceRecoveryRequiresAwakeDeviceAndValidatedNetwork() {
+    fun vpnInterfaceRecoveryRequiresForegroundRecoveryAndAvailableNetwork() {
         assertEquals(
             false,
             shouldAttemptVpnInterfaceRecovery(
@@ -212,7 +228,7 @@ class TunnelRecoveryPolicyTest {
                 captchaActive = false,
                 vpnSlotYieldRequested = false,
                 missingForMs = 120_000L,
-                validatedNetworkAvailable = true,
+                realNetworkAvailable = true,
                 sinceLastAttemptMs = Long.MAX_VALUE,
             ),
         )
@@ -224,7 +240,7 @@ class TunnelRecoveryPolicyTest {
                 captchaActive = false,
                 vpnSlotYieldRequested = false,
                 missingForMs = 120_000L,
-                validatedNetworkAvailable = false,
+                realNetworkAvailable = false,
                 sinceLastAttemptMs = Long.MAX_VALUE,
             ),
         )
@@ -236,7 +252,7 @@ class TunnelRecoveryPolicyTest {
                 captchaActive = false,
                 vpnSlotYieldRequested = false,
                 missingForMs = 120_000L,
-                validatedNetworkAvailable = true,
+                realNetworkAvailable = true,
                 sinceLastAttemptMs = Long.MAX_VALUE,
             ),
         )
@@ -248,7 +264,7 @@ class TunnelRecoveryPolicyTest {
                 captchaActive = false,
                 vpnSlotYieldRequested = false,
                 missingForMs = 30_000L,
-                validatedNetworkAvailable = true,
+                realNetworkAvailable = true,
                 sinceLastAttemptMs = Long.MAX_VALUE,
             ),
         )
@@ -260,7 +276,7 @@ class TunnelRecoveryPolicyTest {
                 captchaActive = false,
                 vpnSlotYieldRequested = false,
                 missingForMs = 120_000L,
-                validatedNetworkAvailable = true,
+                realNetworkAvailable = true,
                 sinceLastAttemptMs = 60_000L,
             ),
         )
@@ -276,7 +292,7 @@ class TunnelRecoveryPolicyTest {
                 captchaActive = false,
                 vpnSlotYieldRequested = true,
                 missingForMs = 120_000L,
-                validatedNetworkAvailable = true,
+                realNetworkAvailable = true,
                 sinceLastAttemptMs = Long.MAX_VALUE,
             ),
         )

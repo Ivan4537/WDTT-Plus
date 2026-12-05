@@ -174,10 +174,10 @@ func getVKCredsViaVKCalls(ctx context.Context, link string, streamID int) (strin
 		// VKCalls normally answers in well under a second. A shorter bounded
 		// timeout prevents one degraded API path from blocking an entire group
 		// of nine channels for minutes before the compatible provider is tried.
-		tlsclient.WithTimeoutSeconds(8),
-		tlsclient.WithClientProfile(profiles.Chrome_146),
-		tlsclient.WithCookieJar(tlsclient.NewCookieJar()),
-	)
+		externalTLSOptions(tlsclient.WithTimeoutSeconds(8),
+			tlsclient.WithClientProfile(profiles.Chrome_146),
+			tlsclient.WithCookieJar(tlsclient.NewCookieJar()),
+		)...)
 	if err != nil {
 		return "", "", nil, 0, fmt.Errorf("setup: %w", err)
 	}
@@ -438,10 +438,10 @@ func parseVKCallsAPIError(resp map[string]interface{}) error {
 		return fmt.Errorf("%w: VK API %.0f: %s", errVKCallsFlood, code, message)
 	}
 	if terminal := classifyTerminalVKJoinError(errObject); terminal != nil {
-		return terminal
+		return fmt.Errorf("%w: %s", terminal, vkAPIErrorSummary(errObject))
 	}
 	if code != 0 || message != "" {
-		return fmt.Errorf("VK API error %.0f: %s", code, message)
+		return errors.New(vkAPIErrorSummary(errObject))
 	}
 	return nil
 }

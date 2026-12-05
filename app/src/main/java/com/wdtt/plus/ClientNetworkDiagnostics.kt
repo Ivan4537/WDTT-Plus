@@ -1,6 +1,8 @@
 package com.wdtt.plus
 
 import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.DnsResolver
 import android.net.LinkProperties
@@ -34,6 +36,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
 import java.util.concurrent.Executor
+import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 import kotlin.coroutines.resume
 
@@ -126,8 +129,8 @@ private val vkHttpsTargets = listOf(
     "static.vk.com" to "https://static.vk.com/"
 )
 
-suspend fun collectClientNetworkDiagnostics(context: Context): ClientNetworkDiagnosticsReport =
-    collectClientNetworkDiagnostics(context, retryOnNetworkChange = true)
+suspend fun collectClientNetworkDiagnostics(context: Context, includeMasque: Boolean = false): ClientNetworkDiagnosticsReport =
+    collectClientNetworkDiagnostics(context, retryOnNetworkChange = true, includeMasque = includeMasque)
 
 internal suspend fun collectVpnDnsRuntimeDiagnostic(
     context: Context,
@@ -211,7 +214,8 @@ internal suspend fun collectVpnDnsRuntimeDiagnostic(
 
 private suspend fun collectClientNetworkDiagnostics(
     context: Context,
-    retryOnNetworkChange: Boolean
+    retryOnNetworkChange: Boolean,
+    includeMasque: Boolean,
 ): ClientNetworkDiagnosticsReport =
     withContext(Dispatchers.IO) {
         val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
@@ -233,19 +237,24 @@ private suspend fun collectClientNetworkDiagnostics(
         }
 
         val networkItem = buildNetworkPathItem(diagnosticNetwork)
-        val (dnsResults, clientDnsResults, httpsResults) = coroutineScope {
+        val (networkResults, extraItems) = coroutineScope {
             val systemDns = async { probeSystemDns(diagnosticNetwork.network) }
             val clientDns = async { probeClientDns(diagnosticNetwork.network) }
             val vkHttps = async { probeVkHttps(diagnosticNetwork.network) }
-            Triple(systemDns.await(), clientDns.await(), vkHttps.await())
+            val masque = async { if (includeMasque) probeMasqueApi(diagnosticNetwork.network) else emptyList() }
+            val ordinaryHttps = async { probeOrdinaryHttps(diagnosticNetwork.network) }
+            Triple(systemDns.await(), clientDns.await(), vkHttps.await()) to
+                (masque.await() + ordinaryHttps.await())
         }
+        val (dnsResults, clientDnsResults, httpsResults) = networkResults
 
         val networkAfterProbes = selectDiagnosticNetwork(context, connectivityManager)
         if (networkAfterProbes?.network != diagnosticNetwork.network) {
             if (retryOnNetworkChange && networkAfterProbes != null) {
                 val retried = collectClientNetworkDiagnostics(
                     context,
-                    retryOnNetworkChange = false
+                    retryOnNetworkChange = false,
+                    includeMasque = includeMasque,
                 )
                 return@withContext retried.copy(
                     summaryLines = listOf(
@@ -335,6 +344,7 @@ private suspend fun collectClientNetworkDiagnostics(
             ),
             items = buildList {
                 add(networkItem)
+                addAll(extraItems)
                 privateDnsProblemItem?.let(::add)
                 add(dnsItem)
                 add(clientDnsItem)
@@ -416,7 +426,7 @@ internal fun buildPrivateDnsProblemItem(
         title = "Android Private DNS",
         status = state.display,
         details = "На активной физической сети включён Private DNS ($modeText). $problemText. Private DNS может быть не причиной, но при блокировке или сбоях DoT он влияет на системный DNS Android.",
-        recommendation = "Если подключение WDTT Plus или VKCalls нестабильно, откройте настройки сети Android и временно переключите «Частный DNS» в режим «Авто» или «Выкл», затем повторите диагностику.",
+        recommendation = "Если подключение TARVIS или VKCalls нестабильно, откройте настройки сети Android и временно переключите «Частный DNS» в режим «Авто» или «Выкл», затем повторите диагностику.",
         severity = DeviceCheckSeverity.Warning,
         action = DeviceCheckAction.NetworkSettings,
     )
@@ -481,6 +491,25 @@ private fun mobileOperatorSummary(context: Context, capabilities: NetworkCapabil
             append(", roaming=")
             append(manager.isNetworkRoaming)
             append(", основная data-SIM")
+            append(", MCC/MNC=")
+            append(runCatching { manager.networkOperator.takeIf { it.matches(Regex("[0-9]{5,6}")) } }.getOrNull() ?: "недоступно")
+            fun country(read: () -> String): String = runCatching {
+                read().lowercase(Locale.ROOT).takeIf { it.matches(Regex("[a-z]{2}")) }
+            }.getOrNull() ?: "недоступно"
+            append(", страна сети=${country { manager.networkCountryIso }}; страна SIM=${country { manager.simCountryIso }}")
+            append(", тип сети (код Android)=")
+            val networkType = if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                context.checkSelfPermission(Manifest.permission.READ_BASIC_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+            ) {
+                try {
+                    manager.dataNetworkType.takeIf { it != TelephonyManager.NETWORK_TYPE_UNKNOWN }
+                } catch (_: SecurityException) {
+                    // Permission can be revoked between the check and the call.
+                    null
+                }
+            } else null
+            append(networkType ?: "недоступно без выданных разрешений")
         }
     }.getOrDefault("недоступен")
 }
@@ -504,15 +533,16 @@ private fun networkChangeItem(retried: Boolean): DeviceCheckItem = DeviceCheckIt
 private fun buildNetworkPathItem(network: DiagnosticNetwork): DeviceCheckItem {
     val capabilities = network.capabilities
     val validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    val suspended = !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
     val details = networkPathSummary(network)
     return DeviceCheckItem(
         title = "Сетевой путь телефона",
-        status = if (validated) "физическая сеть подтверждена" else "интернет не подтверждён Android",
+        status = if (suspended) "физическая сеть временно приостановлена" else if (validated) "физическая сеть подтверждена" else "интернет не подтверждён Android",
         details = details,
-        recommendation = if (validated) "" else
+        recommendation = if (suspended) "Сеть может быть приостановлена во время мобильного звонка. Повторите проверку после возвращения передачи данных." else if (validated) "" else
             "Проверьте ограничения оператора, captive portal или доступность интернета без VPN.",
-        severity = if (validated) DeviceCheckSeverity.Ok else DeviceCheckSeverity.Warning,
-        action = if (validated) null else DeviceCheckAction.NetworkSettings
+        severity = if (validated && !suspended) DeviceCheckSeverity.Ok else DeviceCheckSeverity.Warning,
+        action = if (validated && !suspended) null else DeviceCheckAction.NetworkSettings
     )
 }
 
@@ -546,6 +576,8 @@ private fun networkPathSummary(network: DiagnosticNetwork): String {
         "не поддерживается Android"
     }
     return "Сеть: $transports; validated=${capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)}; " +
+        "notSuspended=${capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)}; " +
+        "captivePortal=${capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)}; " +
         "metered=${!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)}; " +
         "активный VPN=${network.activeNetworkIsVpn}; оператор=${network.mobileOperator}; " +
         "IPv4=$hasIpv4; IPv6=$hasIpv6; NAT64=$nat64; " +
@@ -700,6 +732,39 @@ private suspend fun probeVkHttps(network: Network): List<NetworkProbeResult> = c
     }.awaitAll()
 }
 
+private suspend fun probeOrdinaryHttps(network: Network): List<DeviceCheckItem> = coroutineScope {
+    val results = listOf("https://example.com/", "https://ya.ru/").map { url ->
+        async(Dispatchers.IO) { timedProbe(URL(url).host) { httpsProbe(network, url) } }
+    }.awaitAll()
+    listOf(DeviceCheckItem(
+        title = "HTTPS вне VK через физическую сеть",
+        status = "отвечают ${results.count { it.success }} из ${results.size} узлов",
+        details = results.joinToString(". ") { it.display() } +
+            ". Выполнено без VPN. Любой HTTP-ответ подтверждает HTTPS до конкретного узла; доступность всего интернета или транспорта TARVIS из этого не следует. При белых списках эти адреса могут быть недоступны.",
+        severity = DeviceCheckSeverity.Info,
+    ))
+}
+
+private suspend fun probeMasqueApi(network: Network): List<DeviceCheckItem> = coroutineScope {
+    val dns = async {
+        timedProbe("DNS API Cloudflare") {
+            require(resolveWithSystemDns(network, "api.cloudflareclient.com").isNotEmpty()) { "адрес не получен" }
+            "адрес получен"
+        }
+    }
+    val https = async(Dispatchers.IO) {
+        timedProbe("HTTPS API Cloudflare") { httpsProbe(network, "https://api.cloudflareclient.com/") }
+    }
+    listOf(dns.await(), https.await()).map { result ->
+        DeviceCheckItem(
+            title = result.label,
+            status = if (result.success) "отвечает" else "не ответил",
+            details = result.display() + ". Проверка выполнена через физическую сеть Android, без VPN. Устройство WARP не создаётся. HTTP-ответ, включая 4xx, подтверждает доступ к HTTPS, но не успешную регистрацию или работу MASQUE.",
+            severity = if (result.success) DeviceCheckSeverity.Ok else DeviceCheckSeverity.Warning,
+        )
+    }
+}
+
 private fun httpsProbe(network: Network, target: String): String {
     val connection = network.openConnection(URL(target)) as HttpsURLConnection
     return try {
@@ -707,7 +772,7 @@ private fun httpsProbe(network: Network, target: String): String {
         connection.readTimeout = SOCKET_TIMEOUT_MS
         connection.instanceFollowRedirects = false
         connection.requestMethod = "GET"
-        connection.setRequestProperty("User-Agent", "WDTT-Plus-Diagnostics/${BuildConfig.VERSION_NAME}")
+        connection.setRequestProperty("User-Agent", "TARVIS-Diagnostics/${BuildConfig.VERSION_NAME}")
         connection.setRequestProperty("Range", "bytes=0-0")
         val responseCode = connection.responseCode
         require(responseCode in 100..599) { "нет HTTP-ответа" }
@@ -751,7 +816,8 @@ private fun buildRecentNetworkEventsItem(): DeviceCheckItem? {
                 entry.key.startsWith("turn_") ||
                 entry.key.startsWith("rt_") ||
                 entry.key.startsWith("masque_") ||
-                entry.key.startsWith("worker_turn_")
+                entry.key.startsWith("worker_turn_") ||
+                entry.key.startsWith("sleep_") || entry.key.startsWith("connection_")
         }
         .take(12)
     if (entries.isEmpty()) return null
@@ -760,12 +826,12 @@ private fun buildRecentNetworkEventsItem(): DeviceCheckItem? {
             .replace(Regex("(https?://[^?\\s]+)\\?[^\\s]+"), "\$1?<параметры скрыты>")
             .replace(Regex("(?i)(token|password|credential|secret)=([^&\\s]+)"), "\$1=<скрыто>")
             .take(220)
-        "${entry.key}: $message${if (entry.count > 1) " ×${entry.count}" else ""}"
+        "${sanitizeSupportDiagnosticText(entry.key)}: ${sanitizeSupportDiagnosticText(message)}${if (entry.count > 1) " ×${entry.count}" else ""}"
     }
     return DeviceCheckItem(
         title = "Последние сетевые события туннеля",
         status = "собрано ${entries.size}",
-        details = details,
+        details = "$details. События сгруппированы; порядок строк не является хронологией.",
         severity = DeviceCheckSeverity.Info
     )
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Isolated manual installer for the public WDTT Plus self-hosted server.
+# Isolated manual installer for the public TARVIS self-hosted server.
 # It intentionally has no dependency on Android, Gradle, APK assets, or the
 # application's deploy workflow.
 
@@ -23,8 +23,8 @@ ensure_utf8_locale() {
 
 ensure_utf8_locale
 
-readonly INSTALLER_VERSION="0.20.3"
-readonly SUPPORTED_SERVER_VERSION="20"
+readonly INSTALLER_VERSION="0.21.1"
+readonly SUPPORTED_SERVER_VERSION="21"
 readonly DEPLOY_COMPATIBILITY_VERSION="1"
 readonly MANAGED_MARKER="Managed by WDTT Plus standalone server installer"
 readonly ANDROID_DEPLOY_MARKER="Managed by WDTT Plus Android deploy"
@@ -93,6 +93,8 @@ readonly BACKUP_ROOT="$STATE_DIR/backups"
 readonly USER_BACKUP_ROOT="$BACKUP_ROOT/user"
 readonly STAGING_ROOT="$STATE_DIR/staging"
 readonly LOCK_PATH="$STATE_DIR/installer.lock"
+readonly SHARED_UPDATE_LOCK_PATH="$(root_path /run/lock/wdtt-plus-update.lock)"
+readonly APP_UPDATE_BACKUP_PATH="$(root_path /var/tmp/wdtt-plus-update-backup)"
 readonly TRANSACTION_PATH="$STATE_DIR/transaction"
 readonly NETWORK_HELPER_PATH="$STATE_DIR/network-runtime.sh"
 readonly FIREWALL_STATE_PATH="$STATE_DIR/firewall-state"
@@ -177,7 +179,7 @@ die() {
 
 usage() {
     cat <<'EOF'
-Ручной установщик сервера WDTT Plus
+Ручной установщик сервера TARVIS
 
 Использование:
   install.sh [menu] [--binary ПУТЬ] [--config ПУТЬ]
@@ -270,10 +272,10 @@ usage() {
 
 Установщик не скачивает файлы и не устанавливает пакеты. Входящий межсетевой
 экран меняется только после отдельного согласия и только для распознанного
-UFW/firewalld. Сам wdtt-server создаёт wdtt0, временно меняет сетевые sysctl,
+UFW/firewalld. Сам wdtt-server создаёт wdtt0, включает IPv4 forwarding,
 включает IPv4 forwarding и добавляет правила NAT/FORWARD. Закрытый сетевой
-скрипт standalone-службы удаляет только точные WDTT NAT/FORWARD-правила и
-возвращает исходные sysctl после остановки.
+скрипт standalone-службы удаляет только точные TARVIS NAT/FORWARD-правила и
+восстанавливает подтверждённые изменения после остановки.
 EOF
 }
 
@@ -287,7 +289,7 @@ print_compatibility() {
         return
     fi
     cat <<EOF
-✓ Скрипт совместим с текущим WDTT-деплоем.
+✓ Скрипт совместим с текущим TARVIS-деплоем.
 
 Что будет использоваться на сервере:
   - версия контракта: $DEPLOY_COMPATIBILITY_VERSION
@@ -1142,13 +1144,20 @@ is_preserved_android_data() {
         -d "$CONFIG_DIR" && ! -L "$CONFIG_DIR" &&
         "$(stat -c '%a' "$CONFIG_DIR")" == "700" &&
         "$(stat -c '%u:%g' "$CONFIG_DIR")" == "$expected_owner" ]] || return 1
-    for path in "$DATABASE_PATH" "$CONFIG_DIR/wg-keys.dat" "$ANDROID_PRESERVED_MARKER_PATH"; do
+    for path in "$DATABASE_PATH" "$CONFIG_DIR/wg-keys.dat"; do
         [[ -f "$path" && ! -L "$path" && -s "$path" &&
             "$(stat -c '%a' "$path")" == "600" &&
             "$(stat -c '%u:%g' "$path")" == "$expected_owner" &&
             "$(stat -c '%h' "$path")" == "1" ]] || return 1
     done
-    [[ "$(<"$ANDROID_PRESERVED_MARKER_PATH")" == "$ANDROID_PRESERVED_MARKER" ]]
+    if [[ -f "$ANDROID_PRESERVED_MARKER_PATH" && ! -L "$ANDROID_PRESERVED_MARKER_PATH" &&
+        "$(stat -c '%a' "$ANDROID_PRESERVED_MARKER_PATH")" == "600" &&
+        "$(stat -c '%u:%g' "$ANDROID_PRESERVED_MARKER_PATH")" == "$expected_owner" &&
+        "$(stat -c '%h' "$ANDROID_PRESERVED_MARKER_PATH")" == "1" &&
+        "$(<"$ANDROID_PRESERVED_MARKER_PATH")" == "$ANDROID_PRESERVED_MARKER" ]]; then return 0; fi
+    # Old Android uninstall left exactly these two private files without a marker.
+    [[ ! -e "$ANDROID_PRESERVED_MARKER_PATH" && ! -L "$ANDROID_PRESERVED_MARKER_PATH" &&
+        -z "$(find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name passwords.json ! -name wg-keys.dat -print -quit)" ]]
 }
 
 validate_owned_managed_files() {
@@ -1207,7 +1216,7 @@ detect_install_kind() {
 friendly_install_kind() {
     case "$1" in
         new) printf 'чистый сервер, установка ещё не выполнялась' ;;
-        owned) printf 'ручная установка WDTT Plus' ;;
+        owned) printf 'ручная установка TARVIS' ;;
         android) printf 'совместимая установка из Android-деплоя' ;;
         android-preserved) printf 'сохранённые данные Android-деплоя без установленной службы' ;;
         foreign) printf 'неизвестная или вручную изменённая установка' ;;
@@ -1707,7 +1716,7 @@ validate_existing_database() {
     (( size > 0 && size <= MAX_DATABASE_BYTES )) ||
         die "Существующая база пуста или превышает 64 МиБ."
     validate_database_schema "$DATABASE_PATH" ||
-        die "Существующая база WDTT имеет некорректную или несовместимую структуру."
+        die "Существующая база TARVIS имеет некорректную или несовместимую структуру."
     local stored_dns
     stored_dns="$(jq -r '.dns // "1.1.1.1"' "$DATABASE_PATH")"
     validate_dns_value "$stored_dns" ||
@@ -1873,7 +1882,7 @@ verify_runtime_health() {
             return 1
         }
     runtime_network_rules_are_healthy || {
-        RUNTIME_HEALTH_ERROR="NAT/FORWARD-правила WDTT не подтверждены"
+        RUNTIME_HEALTH_ERROR="NAT/FORWARD-правила TARVIS не подтверждены"
         return 1
     }
     config_directory_write_probe || {
@@ -1948,7 +1957,14 @@ foreign_wdtt_network_rules_exist() {
 }
 
 validate_target_state() {
+    validate_app_update_idle
     local kind="$1"
+    if [[ "$kind" == owned || "$kind" == android ]] && [[ -x "$BINARY_PATH" && ! -L "$BINARY_PATH" ]]; then
+        local installed_version
+        installed_version="$(timeout 10 "$BINARY_PATH" --version 2>/dev/null)" || installed_version=unknown
+        [[ "$installed_version" =~ ^[0-9]{1,6}$ && "$installed_version" -gt 0 && "$installed_version" -le "$SUPPORTED_SERVER_VERSION" ]] ||
+            die "Версия установленного сервера новее этого комплекта или не подтверждена. Используйте актуальный комплект; понижение версии запрещено."
+    fi
     case "$kind" in
         new)
             validate_initial_config
@@ -2015,7 +2031,7 @@ validate_target_state() {
             port_is_busy "$WG_PORT" && die "WG-порт $WG_PORT уже занят."
             ;;
         foreign)
-            die "Найдены существующие файлы WDTT без полной метки ручного установщика. Автоматическая перезапись запрещена."
+            die "Найдены существующие файлы TARVIS без полной метки ручного установщика. Автоматическая перезапись запрещена."
             ;;
         *)
             die "Неизвестное состояние установки."
@@ -2169,10 +2185,10 @@ print_runtime_notice() {
 Сетевые изменения самого wdtt-server:
   - создаётся интерфейс wdtt0 и используется подсеть $WDTT_SUBNET;
   - включается IPv4 forwarding;
-  - временно меняются сетевые sysctl для буферов, qdisc и BBR;
-  - добавляются точечные NAT/FORWARD-правила WDTT;
-  - сетевой скрипт ручной службы возвращает исходные sysctl и очищает временное состояние WDTT
-    после остановки или неудачного запуска;
+  - настройки TCP/UDP, qdisc и BBR не меняются;
+  - добавляются точечные NAT/FORWARD-правила TARVIS;
+  - после остановки или неудачного запуска удаляются изменения из журнала TARVIS;
+    исходный forwarding возвращается, только если сеть не изменена другой службой;
   - входящие правила межсетевого экрана меняются только после отдельного согласия для
     распознанного UFW/firewalld.
 EOF
@@ -2215,7 +2231,7 @@ print_plan() {
 
 Установщик не меняет SSH, пакеты, чужие службы или репозитории. Он не
 отключает и не очищает чужой firewall; отдельное согласие добавляет только
-${DTLS_PORT}/udp, а сетевой скрипт службы удаляет только временные правила WDTT.
+${DTLS_PORT}/udp, а сетевой скрипт службы удаляет только временные правила TARVIS.
 EOF
     if [[ "$PORTS_CHANGED" == "1" ]]; then
         cat <<EOF
@@ -2277,7 +2293,7 @@ write_unit() {
     cat >"$target" <<EOF
 # $MANAGED_MARKER
 [Unit]
-Description=WDTT Plus standalone server
+Description=TARVIS standalone server
 After=network-online.target
 Wants=network-online.target
 
@@ -2302,8 +2318,9 @@ write_android_handoff_unit() {
     cat >"$target" <<EOF
 # $ANDROID_DEPLOY_MARKER
 # $ANDROID_DEPLOY_COMPATIBILITY_MARKER
+# WDTT runtime interface: wdtt0
 [Unit]
-Description=WDTT Plus Server
+Description=TARVIS Server
 After=network.target network-online.target
 Wants=network-online.target
 
@@ -2326,123 +2343,53 @@ write_network_helper() {
     cat >"$target" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-IFS=$'\n\t'
 umask 077
-
-readonly RUNTIME_DIR="/run/wdtt-server-installer-network"
-readonly BASELINE_PATH="$RUNTIME_DIR/sysctl-baseline"
-readonly WDTT_SUBNET="10.66.66.0/24"
-readonly WDTT_IFACE="wdtt0"
-
-readonly -a SYSCTL_KEYS=(
-    net.ipv4.ip_forward
-    net.core.default_qdisc
-    net.core.rmem_max
-    net.core.wmem_max
-    net.core.rmem_default
-    net.core.wmem_default
-    net.core.netdev_max_backlog
-    net.ipv4.udp_rmem_min
-    net.ipv4.udp_wmem_min
-    net.ipv4.tcp_rmem
-    net.ipv4.tcp_wmem
-    net.ipv4.tcp_congestion_control
-)
-
-key_is_allowed() {
-    local requested="$1" key
-    for key in "${SYSCTL_KEYS[@]}"; do
-        [[ "$requested" == "$key" ]] && return 0
-    done
-    return 1
-}
-
-delete_tagged_iptables_rules() {
-    local table="$1"
-    local chain="$2"
-    local required="$3"
-    local count=0
-    local line
-    while true; do
-        line="$(
-            iptables -t "$table" -S "$chain" 2>/dev/null |
-                grep -F -- "--comment WDTT_MANAGED" |
-                grep -F -- "$required" |
-                head -n 1 || true
-        )"
-        [[ -n "$line" ]] || break
-        local -a args=()
-        local old_ifs="$IFS"
-        IFS=' ' read -r -a args <<<"$line"
-        IFS="$old_ifs"
-        ((${#args[@]} > 1)) || return 1
-        args[0]="-D"
-        iptables -t "$table" "${args[@]}" >/dev/null
-        count=$((count + 1))
-        (( count <= 128 )) || return 1
-    done
-}
-
-cleanup_rules() {
-    if command -v iptables >/dev/null 2>&1; then
-        delete_tagged_iptables_rules nat POSTROUTING "-s $WDTT_SUBNET"
-        delete_tagged_iptables_rules filter FORWARD "$WDTT_IFACE"
-    fi
-    if command -v nft >/dev/null 2>&1; then
-        nft delete table ip wdtt >/dev/null 2>&1 || true
-        nft delete table inet wdtt >/dev/null 2>&1 || true
-    fi
-    if ip link show "$WDTT_IFACE" >/dev/null 2>&1; then
-        ip link delete "$WDTT_IFACE"
-    fi
-}
-
-restore_baseline() {
-    [[ -e "$BASELINE_PATH" ]] || return 0
-    [[ -f "$BASELINE_PATH" && ! -L "$BASELINE_PATH" ]] || return 1
-    local key value failed=0
-    while IFS='=' read -r key value; do
-        [[ -n "$key" ]] || continue
-        key_is_allowed "$key" || return 1
-        sysctl -w "$key=$value" >/dev/null 2>&1 || failed=1
-    done <"$BASELINE_PATH"
-    rm -f "$BASELINE_PATH"
-    rmdir "$RUNTIME_DIR" 2>/dev/null || true
-    return "$failed"
-}
-
-snapshot_baseline() {
-    install -d -m 0700 "$RUNTIME_DIR"
-    local pending="$BASELINE_PATH.new.$$"
-    : >"$pending"
-    chmod 0600 "$pending"
-    local key value
-    for key in "${SYSCTL_KEYS[@]}"; do
-        value="$(sysctl -n "$key" 2>/dev/null || true)"
-        [[ -n "$value" ]] || continue
-        [[ "$value" != *$'\n'* ]] || return 1
-        printf '%s=%s\n' "$key" "$value" >>"$pending"
-    done
-    mv -f "$pending" "$BASELINE_PATH"
-}
-
-case "${1:-}" in
-    prepare)
-        cleanup_rules
-        restore_baseline
-        snapshot_baseline
-        ;;
-    cleanup)
-        cleanup_rules
-        restore_baseline
-        ;;
-    *)
-        printf 'usage: %s prepare|cleanup\n' "$0" >&2
-        exit 2
-        ;;
-esac
+readonly CONFIG=/etc/wdtt
+readonly BINARY=/usr/local/bin/wdtt-server
+readonly JOURNAL="$CONFIG/.network-state.json"
+readonly LEGACY_BASELINE=/run/wdtt-server-installer-network/sysctl-baseline
+case "${1:-}" in prepare|cleanup) ;; *) exit 2 ;; esac
+if [[ -e "$JOURNAL" || -L "$JOURNAL" ]]; then
+    [[ -f "$BINARY" && ! -L "$BINARY" && -x "$BINARY" ]] || exit 2
+    "$BINARY" -config-dir "$CONFIG" -network-cleanup >/dev/null
+fi
+# Older helpers captured host-wide values without proving that they still own
+# them. Retain that recovery material; never overwrite subsequent admin edits.
+if [[ -e "$LEGACY_BASELINE" || -L "$LEGACY_BASELINE" ]]; then
+    [[ -f "$LEGACY_BASELINE" && ! -L "$LEGACY_BASELINE" ]] || exit 2
+    printf '%s\n' 'TARVIS: прежняя копия сетевых параметров сохранена для ручной проверки; общие параметры не перезаписывались.' >&2
+fi
+if [[ "${1:-}" == prepare ]] && ip link show wdtt0 >/dev/null 2>&1; then
+    printf '%s\n' 'TARVIS: найден wdtt0 без подтверждённого журнала; чужой интерфейс не удаляется.' >&2
+    exit 2
+fi
 EOF
     chmod 0700 "$target"
+}
+
+# Migrate only the exact historical helper shipped by this installer. Retain
+# its bytes before stopping the old service, so ExecStopPost cannot erase a
+# foreign nft table or replay stale host-wide sysctls during the upgrade.
+migrate_legacy_network_helper() {
+    [[ -f "$NETWORK_HELPER_PATH" && ! -L "$NETWORK_HELPER_PATH" ]] || return 0
+    local previous="a8ccff4f8e5355d3f2169465150252c93d4d86b3c3d1a07448d23b5317bd82e5" current recovery candidate
+    current="$(sha256sum "$NETWORK_HELPER_PATH" | awk '{print $1}')" || return 1
+    [[ "$current" == "$previous" ]] || return 0
+    [[ "$(stat -c %h "$NETWORK_HELPER_PATH")" == 1 &&
+       "$(stat -c %u "$NETWORK_HELPER_PATH")" == "$(id -u)" ]] || return 1
+    recovery="$STATE_DIR/network-runtime.legacy.$previous"
+    if [[ -e "$recovery" || -L "$recovery" ]]; then
+        [[ -f "$recovery" && ! -L "$recovery" && "$(stat -c %h "$recovery")" == 1 ]] &&
+            cmp -s "$recovery" "$NETWORK_HELPER_PATH" || return 1
+    else
+        install -m 0700 "$NETWORK_HELPER_PATH" "$recovery" || return 1
+        cmp -s "$recovery" "$NETWORK_HELPER_PATH" || return 1
+    fi
+    candidate="$(mktemp "$STATE_DIR/.network-safe.XXXXXXXX")" || return 1
+    if ! write_network_helper "$candidate" || ! atomic_install_file "$candidate" "$NETWORK_HELPER_PATH" 0700; then
+        rm -f -- "$candidate"; return 1
+    fi
+    rm -f -- "$candidate"
 }
 
 write_ownership() {
@@ -2469,7 +2416,32 @@ write_state_claim() {
     mv -f "$pending" "$STATE_CLAIM_PATH"
 }
 
+validate_app_update_idle() {
+    [[ ! -e "$APP_UPDATE_BACKUP_PATH" && ! -L "$APP_UPDATE_BACKUP_PATH" ]] ||
+        die "Найдена незавершённая транзакция Android/Windows. Сначала откройте восстановление обновления в приложении; ручная установка и передача управления не запущены."
+}
+
+acquire_shared_update_lock() {
+    # All deploy clients acquire this lock before any private installer lock.
+    # Do not truncate or replace it: another process may already hold its inode.
+    if [[ "$TEST_MODE" == "1" ]]; then
+        install -d -m 0700 "$(dirname "$SHARED_UPDATE_LOCK_PATH")"
+    fi
+    [[ ! -L "$SHARED_UPDATE_LOCK_PATH" ]] || die "Общий файл блокировки является ссылкой."
+    if [[ ! -e "$SHARED_UPDATE_LOCK_PATH" ]]; then
+        (set -C; : >"$SHARED_UPDATE_LOCK_PATH") 2>/dev/null || true
+    fi
+    [[ -f "$SHARED_UPDATE_LOCK_PATH" && ! -L "$SHARED_UPDATE_LOCK_PATH" &&
+        "$(stat -c '%u:%g' "$SHARED_UPDATE_LOCK_PATH")" == "$(managed_owner_pair)" &&
+        "$(stat -c '%h' "$SHARED_UPDATE_LOCK_PATH")" == "1" ]] ||
+        die "Общий файл блокировки обновления имеет небезопасный тип или владельца."
+    exec 8<"$SHARED_UPDATE_LOCK_PATH"
+    flock -n 8 || die "Другая операция Android, Windows или ручного установщика ещё выполняется."
+    validate_app_update_idle
+}
+
 prepare_state_and_lock() {
+    acquire_shared_update_lock
     local created=0
     if [[ ! -e "$STATE_DIR" ]]; then
         install -d -m 0700 "$STATE_DIR"
@@ -2682,6 +2654,7 @@ service_is_enabled() {
 }
 
 stop_owned_service() {
+    migrate_legacy_network_helper || return 1
     if [[ "$TEST_MODE" == "1" ]]; then
         rm -f "$STATE_DIR/.test-service-active"
     else
@@ -2690,6 +2663,7 @@ stop_owned_service() {
 }
 
 start_owned_service() {
+    migrate_legacy_network_helper || return 1
     if [[ "$TEST_MODE" == "1" ]]; then
         if [[ -d "$CONFIG_DIR" && ! -e "$CONFIG_DIR/wg-keys.dat" ]]; then
             printf '%s\n%s\n%s\n%s\n' \
@@ -3332,6 +3306,7 @@ restore_full_backup() {
         present)
             atomic_install_file "$ACTIVE_BACKUP/network-runtime.sh" \
                 "$NETWORK_HELPER_PATH" 0700 || return 1
+            migrate_legacy_network_helper || return 1
             ;;
         absent)
             rm -f "$NETWORK_HELPER_PATH"
@@ -3578,6 +3553,7 @@ persist_transaction_firewall_state() {
 }
 
 cleanup_managed_network_runtime() {
+    migrate_legacy_network_helper || return 1
     [[ "$TEST_MODE" == "1" ]] && return 0
     local helper=""
     if [[ -f "$NETWORK_HELPER_PATH" && ! -L "$NETWORK_HELPER_PATH" &&
@@ -3962,7 +3938,7 @@ perform_install() {
     finish_transaction
     trap - INT TERM HUP
 
-    log "Сервер WDTT Plus установлен и проверен."
+    log "Сервер TARVIS установлен и проверен."
     print_firewall_guidance
     log "SSH-данные Android-приложению для обычного подключения не требуются."
 }
@@ -4050,7 +4026,7 @@ perform_handoff_android() {
     [[ "$(detect_install_kind)" == "android" ]] ||
         die "Передача завершилась без подтверждённой Android ownership-метки."
     log "Управление сервером безопасно передано Android-деплою."
-    log "Теперь в WDTT Plus можно выполнить «Обновить с сохранением»; данные и WireGuard-ключи сохранены."
+    log "Теперь в TARVIS можно выполнить «Обновить с сохранением»; данные и WireGuard-ключи сохранены."
 }
 
 perform_check() {
@@ -4401,7 +4377,7 @@ perform_monitor() {
         load_owned_runtime_defaults
     fi
 
-    printf 'Мониторинг WDTT Plus\n'
+    printf 'Мониторинг TARVIS\n'
     status_line "Версия установщика" "$INSTALLER_VERSION"
     if [[ -x "$BINARY_PATH" && ! -L "$BINARY_PATH" ]]; then
         local live_server_version
@@ -4485,7 +4461,7 @@ perform_doctor() {
             doctor_warn "состояние установки: Android сохранил данные без службы; восстановите сервер во вкладке «Деплой» или используйте adopt-android"
             ;;
         new)
-            doctor_warn "состояние установки: чистый сервер, WDTT Plus ещё не установлен"
+            doctor_warn "состояние установки: чистый сервер, TARVIS ещё не установлен"
             ;;
         *)
             doctor_error "состояние установки: $(friendly_install_kind "$kind")"
@@ -4550,8 +4526,8 @@ perform_doctor() {
             [[ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || true)" == "1" ]] &&
                 doctor_ok "IPv4 forwarding включён" || doctor_error "IPv4 forwarding выключен"
             runtime_network_rules_are_healthy &&
-                doctor_ok "NAT/FORWARD-правила WDTT подтверждены" ||
-                doctor_error "NAT/FORWARD-правила WDTT отсутствуют или некорректны"
+                doctor_ok "NAT/FORWARD-правила TARVIS подтверждены" ||
+                doctor_error "NAT/FORWARD-правила TARVIS отсутствуют или некорректны"
         fi
     fi
 
@@ -4607,7 +4583,7 @@ perform_wizard() {
     fi
 
     cat <<EOF
-Мастер установки WDTT Plus
+Мастер установки TARVIS
 
 Он выполнит безопасный сценарий:
   1) проверит совместимость скрипта с Android-деплоем;
@@ -4632,7 +4608,7 @@ $android_state_message
 захватывать установку, созданную приложением.
 
 Что можно сделать:
-  1) оставить управление из WDTT Plus для Android и установить или обновить сервер из вкладки «Деплой»;
+  1) оставить управление из TARVIS для Android и установить или обновить сервер из вкладки «Деплой»;
   2) если хотите дальше управлять сервером этим скриптом — вернитесь в меню и
      выберите «Принять совместимый Android-деплой под ручное управление».
 
@@ -4702,7 +4678,7 @@ menu_title() {
     kind="$(detect_install_kind)"
     menu_clear
     cat <<EOF
-WDTT Plus · ручной установщик $INSTALLER_VERSION
+TARVIS · ручной установщик $INSTALLER_VERSION
 $title
 
 Состояние сервера: $(friendly_install_kind "$kind")
@@ -4971,7 +4947,7 @@ menu_clients_ready() {
     local kind
     kind="$(detect_install_kind)"
     [[ "$kind" == "owned" || "$kind" == "android" ]] || {
-        warn "Управление клиентами доступно только после установки WDTT Plus."
+        warn "Управление клиентами доступно только после установки TARVIS."
         return 1
     }
     [[ "$TEST_MODE" == "1" || "$EUID" == "0" ]] || {
@@ -5039,7 +5015,7 @@ menu_client_print_connection() {
           "Локальный порт: \($ports[2])\n" +
           "Пароль клиента: \($client.password)\n" +
           "VK-хеш: \($client.vk_hash // "")\n" +
-          "Ссылка WDTT:\nwdtt://connect?v=1&host=\($host|@uri)&dtls=\($ports[0]|@uri)&wg=\($ports[1]|@uri)&local=\($ports[2]|@uri)&password=\($client.password|@uri)&hashes=\(($client.vk_hash // "")|@uri)" +
+          "Ссылка TARVIS:\nwdtt://connect?v=1&host=\($host|@uri)&dtls=\($ports[0]|@uri)&wg=\($ports[1]|@uri)&local=\($ports[2]|@uri)&password=\($client.password|@uri)&hashes=\(($client.vk_hash // "")|@uri)" +
           (if ($client.label // "") != "" then "&name=\($client.label|@uri)" else "" end)
     ' <<<"$ADMIN_RESPONSE"
 }

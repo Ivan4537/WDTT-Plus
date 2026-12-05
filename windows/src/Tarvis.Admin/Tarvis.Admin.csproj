@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Tarvis.Core/Tarvis.Core.csproj" />
+    <PackageReference Include="SSH.NET" Version="2026.0.0" />
+  </ItemGroup>
+  <ItemGroup><EmbeddedResource Include="../../../app/src/main/assets/deploy.sh" LogicalName="Tarvis.Deploy.sh" /></ItemGroup>
+</Project>

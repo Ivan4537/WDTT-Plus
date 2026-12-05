@@ -1,0 +1,35 @@
+using Tarvis.Protocol;
+
+namespace Tarvis.Core;
+
+public static class VkAccountDiagnostics
+{
+    public static string Mode(bool authorized) => authorized ? "С аккаунтом" : "Анонимно";
+
+    public static string StartSummary(bool authorized, bool fastCalls, bool checkingHashes) =>
+        $"Режим ВК: {Mode(authorized)}; действие: {(checkingHashes ? "проверка хешей" : "подключение")}; " +
+        $"быстрые звонки: {(authorized ? "не используются" : fastCalls ? "включены настройкой" : "выключены настройкой")}.";
+
+    public static IReadOnlyList<DiagnosticFact> OperationFacts(ServiceSnapshot? state) =>
+        state?.Slot is >= 0 and <= 2
+            ? [new("Последняя операция транспорта", "Профиль", (state.Slot.GetValueOrDefault() + 1).ToString(System.Globalization.CultureInfo.InvariantCulture)),
+               new("Последняя операция транспорта", "Режим ВК при запуске", Mode(state.VkAuthorized))]
+            : [];
+
+    public static IReadOnlyList<DiagnosticFact> Facts(Profile profile, VkAccountView? view)
+    {
+        string Code(string value) => value.Length == 0 ? "нет" : VkConnectionIssue.Known(value) || value is "PAUSED" or "CHECK_COOLDOWN" or "CREATE_UNKNOWN" or "CREATE_BLOCKED" or "CREATE_BUDGET" or "VK_RESPONSE" ? value : "другой код";
+        var facts = new List<DiagnosticFact> {
+            new("Звонки ВК", "Выбранный режим", Mode(profile.VkAuthorized)),
+            new("Звонки ВК", "Локальная привязка аккаунта", profile.VkAccountId.Length > 0 ? "есть" : "нет")
+        };
+        if (view == null) { facts.Add(new("Звонки ВК", "Состояние входа", "в этом запуске не загружалось; запросы к ВК не выполнялись")); return facts; }
+        facts.Add(new("Звонки ВК", "Вход в загруженной сессии", view.Uid > 0 ? "сохранён" : "нет"));
+        facts.Add(new("Звонки ВК", "Последний код аккаунта", Code(view.Status)));
+        facts.Add(new("Звонки ВК", "Доступ для новых действий, последнее состояние", Code(view.AccessIssue)));
+        facts.Add(new("Звонки ВК", "Восстановление сессии ожидает разрешения", view.RenewalPending ? "да" : "нет"));
+        facts.Add(new("Звонки ВК", "Неизвестен результат создания", view.CreationBlocked ? "да" : "нет"));
+        facts.Add(new("Звонки ВК", "Получено хешей до применения", view.Hashes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        return facts;
+    }
+}

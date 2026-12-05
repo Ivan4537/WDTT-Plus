@@ -1,11 +1,11 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
-  - name: Скачать последний релиз
-    url: https://github.com/Ivan4537/WDTT-Plus/releases/latest
-    about: Актуальная опубликованная версия и APK для разных архитектур.
-  - name: Описание и настройка WDTT Plus
+  - name: Скачать Android или Windows
+    url: https://github.com/Ivan4537/WDTT-Plus/releases
+    about: Опубликованные APK для Android и установщик для Windows.
+  - name: Описание и настройка TARVIS
     url: https://github.com/Ivan4537/WDTT-Plus#readme
     about: Возможности приложения и инструкции для самостоятельной настройки.
   - name: Оригинальный проект WDTT
     url: https://github.com/amurcanov/proxy-turn-vk-android
-    about: WDTT Plus является форком оригинального проекта.
+    about: TARVIS является форком оригинального проекта.

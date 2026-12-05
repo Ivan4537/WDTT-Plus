@@ -25,8 +25,7 @@ class QuickToggleTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        // Реактивно подписываемся на статус активности туннеля.
-        // Плитка будет строго отражать РЕАЛЬНОЕ состояние туннеля на 100% без рассинхронизаций.
+        // A live service can be connecting, stopping or awaiting user action.
         stateJob?.cancel()
         stateJob = scope.launch {
             try {
@@ -50,6 +49,17 @@ class QuickToggleTileService : TileService() {
                     state.copy(accessLifecycle = accessLifecycle)
                 }.combine(TunnelManager.activeMode) { state, tunnelMode ->
                     state.copy(tunnelMode = tunnelMode)
+                }.combine(TunnelManager.trafficStatus) { state, trafficStatus ->
+                    state.copy(trafficStatus = trafficStatus)
+                }.combine(combine(
+                    TunnelManager.transition, TunnelManager.connectionIssue, TunnelManager.activeWorkers,
+                    TunnelManager.vpnInterfaceUp, TunnelManager.proxyReadyAddress,
+                ) { transition, issue, workers, vpnUp, proxy ->
+                    TileConnectionState(transition, issue, workers, vpnUp, !proxy.isNullOrBlank())
+                }.combine(TunnelManager.wakeRecoveryInProgress) { state, recovering ->
+                    state.copy(recovering = recovering)
+                }) { state, connection ->
+                    state.copy(connection = connection)
                 }.collect { uiState ->
                     updateTile(uiState)
                 }
@@ -92,7 +102,7 @@ class QuickToggleTileService : TileService() {
                 TunnelToggleAction.REQUEST_VPN_PERMISSION -> {
                     Toast.makeText(
                         this@QuickToggleTileService,
-                        "Откройте WDTT Plus и выдайте VPN-разрешение",
+                        "Откройте TARVIS и выдайте VPN-разрешение",
                         Toast.LENGTH_LONG
                     ).show()
                     openMainActivity()
@@ -103,7 +113,7 @@ class QuickToggleTileService : TileService() {
                         if (intent == null) {
                             Toast.makeText(
                                 this@QuickToggleTileService,
-                                "Заполните настройки подключения в WDTT Plus",
+                                "Заполните настройки подключения в TARVIS",
                                 Toast.LENGTH_LONG
                             ).show()
                             openMainActivity()
@@ -155,24 +165,33 @@ class QuickToggleTileService : TileService() {
                     !uiState.accessLifecycle.allowConnect &&
                     !running &&
                     !waiting
+            val connection = uiState.connection
+            val status = tunnelTileStatus(
+                running, waiting, connection.transition, connection.issue, uiState.trafficStatus,
+                connection.workers, uiState.tunnelMode, connection.vpnUp, connection.proxyReady,
+                connection.recovering,
+            )
             qsTile?.apply {
                 label = when {
                     waiting -> "Ожидание"
-                    !running -> "WDTT Plus"
-                    profileIsDefault -> "WDTT Plus $profileLabel"
+                    !running -> "TARVIS"
+                    profileIsDefault -> "TARVIS $profileLabel"
                     else -> profileLabel
                 }
                 icon = Icon.createWithResource(this@QuickToggleTileService, R.drawable.ic_tile_logo)
-                state = if (running && !waiting) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-                if (Build.VERSION.SDK_INT >= 29) {
-                    subtitle = when {
-                        waiting -> uiState.trustedWifi.ssid.ifBlank { "Wi-Fi" }
-                        running -> tunnelModeStatusLabel(uiState.tunnelMode)
-                        accessBlocked -> uiState.accessLifecycle.title
-                            .ifBlank { uiState.accessLifecycle.fallbackTitle() }
-                        else -> "Отключено"
-                    }
+                state = if (status.connected) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+                val detail = when {
+                    waiting -> uiState.trustedWifi.ssid.ifBlank { "Wi-Fi" }
+                    accessBlocked -> uiState.accessLifecycle.title.ifBlank { uiState.accessLifecycle.fallbackTitle() }
+                    else -> status.subtitle
                 }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    subtitle = detail
+                }
+                // Even an inactive-looking error tile still stops the running
+                // service on tap; never turn that tap into another start request.
+                contentDescription = "$label. $detail. " +
+                    if (running || waiting) "Нажмите, чтобы остановить." else "Нажмите, чтобы подключить."
                 updateTile()
             }
         }.onFailure { e ->
@@ -188,6 +207,17 @@ class QuickToggleTileService : TileService() {
         val profileNames: List<String>,
         val accessLifecycle: AccessLifecycleUiState,
         val tunnelMode: String = TUNNEL_MODE_VPN,
+        val trafficStatus: ClientTrafficStatus? = null,
+        val connection: TileConnectionState = TileConnectionState(),
+    )
+
+    private data class TileConnectionState(
+        val transition: TunnelTransition = TunnelTransition.IDLE,
+        val issue: ConnectionIssue? = null,
+        val workers: Int = 0,
+        val vpnUp: Boolean = false,
+        val proxyReady: Boolean = false,
+        val recovering: Boolean = false,
     )
 
     @SuppressLint("StartActivityAndCollapseDeprecated")

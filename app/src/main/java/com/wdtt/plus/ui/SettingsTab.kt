@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -126,6 +127,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.wdtt.plus.AppBranding
 import com.wdtt.plus.BuildConfig
 import com.wdtt.plus.CachedRemoteAction
 import com.wdtt.plus.AccessLifecycleCoordinator
@@ -151,6 +153,7 @@ import com.wdtt.plus.RemoteAccessCapability
 import com.wdtt.plus.RemoteActionCatalogGateway
 import com.wdtt.plus.RemoteDocumentGateway
 import com.wdtt.plus.RemoteLaunchTarget
+import com.wdtt.plus.RemoteProfileExchange
 import com.wdtt.plus.RemoteUiAction
 import com.wdtt.plus.RemoteUiActionLauncher
 import com.wdtt.plus.R
@@ -518,13 +521,29 @@ fun SettingsTabContent(
     val savedVkHashesState = profileSnapshot.vkHashes
     val activeFingerprint = profileSnapshot.fingerprint
     val activeClientIds = profileSnapshot.clientIds
+    var authorizedVkMode by remember(activeProfile, activeFingerprint) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(activeProfile, activeFingerprint, savedVkHashesState, wdttLink) {
+        val selected = settingsStore.localContinuationProfile(activeProfile)
+        com.wdtt.plus.vk.VkAuthorizedGateway.enabledChanges(context, selected).collect { authorizedVkMode = it }
+    }
     val customVkCredentialsEnabled = profileSnapshot.customVkCredentialsEnabled
     val customVkClientId = profileSnapshot.customVkClientId
     val customVkClientSecret = profileSnapshot.customVkClientSecret
-    val vkCallsPreflight = profileSnapshot.vkCallsPreflight
-    val rtNetwork = profileSnapshot.rtNetwork
-    val rtMasque = profileSnapshot.rtMasque
-    val rtMasqueServerBootstrap = profileSnapshot.rtMasqueServerBootstrap
+    val vkCallsSetting = rememberImmediateSetting(settingsStore to (activeProfile to "vkCalls"),
+        com.wdtt.plus.SavedUiSetting(profileSnapshot.vkCallsPreflight, profileSnapshot.uiSettingRevision))
+    val rtNetworkSetting = rememberImmediateSetting(settingsStore to (activeProfile to "rtNetwork"),
+        com.wdtt.plus.SavedUiSetting(profileSnapshot.rtNetwork, profileSnapshot.uiSettingRevision))
+    val rtMasqueSetting = rememberImmediateSetting(settingsStore to (activeProfile to "rtMasque"),
+        com.wdtt.plus.SavedUiSetting(profileSnapshot.rtMasque, profileSnapshot.uiSettingRevision))
+    val rtMasqueServerSetting = rememberImmediateSetting(settingsStore to (activeProfile to "rtMasqueServer"),
+        com.wdtt.plus.SavedUiSetting(profileSnapshot.rtMasqueServerBootstrap, profileSnapshot.uiSettingRevision))
+    val vkCallsPreflight = vkCallsSetting.value
+    val rtNetwork = rtNetworkSetting.value
+    val rtMasque = rtMasqueSetting.value
+    val rtMasqueServerBootstrap = rtMasqueServerSetting.value
+    val settingSaveFailure = {
+        Toast.makeText(context.applicationContext, "Не удалось сохранить настройку. Попробуйте ещё раз.", Toast.LENGTH_LONG).show()
+    }
     val rtMasqueServerAccess = profileSnapshot.rtMasqueServerAccessStatus
     val effectiveRtMasqueServerBootstrap =
         rtMasqueServerBootstrap && rtMasqueServerAccess.available
@@ -546,11 +565,11 @@ fun SettingsTabContent(
 
     LaunchedEffect(
         activeProfile,
-        rtMasqueServerBootstrap,
+        profileSnapshot.rtMasqueServerBootstrap,
         rtMasqueServerAccess.available,
     ) {
-        if (rtMasqueServerBootstrap && !rtMasqueServerAccess.available) {
-            settingsStore.saveRtMasqueServerBootstrap(false)
+        if (profileSnapshot.rtMasqueServerBootstrap && !rtMasqueServerAccess.available) {
+            settingsStore.saveRtMasqueServerBootstrap(false, activeProfile)
         }
     }
 
@@ -563,6 +582,7 @@ fun SettingsTabContent(
     val wakeRecoveryReadyWorkers by TunnelManager.wakeRecoveryReadyWorkers.collectAsStateWithLifecycle()
     val wakeRecoveryTargetWorkers by TunnelManager.wakeRecoveryTargetWorkers.collectAsStateWithLifecycle()
     val wakeRecoveryHeldConnection by TunnelManager.wakeRecoveryHeldConnection.collectAsStateWithLifecycle()
+    val channelRecoveryCause by TunnelManager.channelRecoveryCause.collectAsStateWithLifecycle()
     val vpnInterfaceUp by TunnelManager.vpnInterfaceUp.collectAsStateWithLifecycle()
     val activeTunnelMode by TunnelManager.activeMode.collectAsStateWithLifecycle()
     val proxyReadyAddress by TunnelManager.proxyReadyAddress.collectAsStateWithLifecycle()
@@ -573,8 +593,10 @@ fun SettingsTabContent(
     val trustedWifiWaiting = trustedWifiState.waiting
     val underlyingNetworkAvailable = rememberUnderlyingNetworkAvailable()
     val connectionIssue by TunnelManager.connectionIssue.collectAsStateWithLifecycle()
+    val trafficStatus by TunnelManager.trafficStatus.collectAsStateWithLifecycle()
     val standaloneConnectionIssue =
-        connectionIssue?.takeIf { it.isStandaloneUiIssue }
+        trafficStatus?.takeIf { tunnelRunning }?.issue
+            ?: connectionIssue?.takeIf { it.isStandaloneUiIssue }
 
     val cooldownActive by TunnelManager.cooldownActive.collectAsStateWithLifecycle()
 
@@ -618,9 +640,9 @@ fun SettingsTabContent(
             profileRemoteAction = RemoteActionCatalogGateway.fetch().at("profile")
         }
     }
-    var autoCaptchaEnabled by remember(activeProfile, savedCaptchaMode, savedCaptchaMethod) {
-        mutableStateOf(savedCaptchaMode != "wv" || savedCaptchaMethod != "manual")
-    }
+    val captchaSetting = rememberImmediateSetting(settingsStore to (activeProfile to "captcha"),
+        com.wdtt.plus.SavedUiSetting(savedCaptchaMode != "wv" || savedCaptchaMethod != "manual", profileSnapshot.uiSettingRevision))
+    val autoCaptchaEnabled = captchaSetting.value
     var manualPortsEnabled by remember(activeProfile, savedManualPortsEnabled) {
         mutableStateOf(savedManualPortsEnabled)
     }
@@ -659,7 +681,7 @@ fun SettingsTabContent(
     var socksUsername by remember(activeProfile, savedSocksUsername, savedProxyAccess) {
         mutableStateOf(
             savedSocksUsername.ifBlank {
-                if (proxyAccessNeedsAuthentication(savedProxyAccess)) "wdtt" else ""
+                if (proxyAccessNeedsAuthentication(savedProxyAccess)) AppBranding.DEFAULT_PROXY_USERNAME else ""
             },
         )
     }
@@ -730,6 +752,7 @@ fun SettingsTabContent(
         tunnelMode,
         vpnDnsSettings,
         vkCallsPreflight,
+        authorizedVkMode,
         autoCaptchaEnabled,
         rtNetwork,
         rtMasque,
@@ -739,6 +762,7 @@ fun SettingsTabContent(
             tunnelMode = tunnelMode,
             dnsSettings = vpnDnsSettings,
             vkCallsPreflight = vkCallsPreflight,
+            authorizedVkMode = authorizedVkMode,
             autoCaptchaEnabled = autoCaptchaEnabled,
             rtNetwork = rtNetwork,
             rtMasque = rtMasque,
@@ -893,7 +917,7 @@ fun SettingsTabContent(
             } else {
                 TunnelManager.reportConnectionIssue(
                     "VPN-разрешение не выдано",
-                    "Разрешите WDTT Plus создать VPN-подключение в системном окне Android и нажмите «Подключить» ещё раз."
+                    "Разрешите TARVIS создать VPN-подключение в системном окне Android и нажмите «Подключить» ещё раз."
                 )
                 TunnelManager.clearTransition()
                 Toast.makeText(context, "VPN-разрешение не выдано", Toast.LENGTH_SHORT).show()
@@ -922,6 +946,11 @@ fun SettingsTabContent(
         scope.launch {
             try {
                 val requestedProfile = activeProfile
+                vkCallsSetting.awaitSaved()
+                rtNetworkSetting.awaitSaved()
+                rtMasqueSetting.awaitSaved()
+                rtMasqueServerSetting.awaitSaved()
+                captchaSetting.awaitSaved()
                 val effectiveCaptchaMode = if (autoCaptchaEnabled) "auto" else "wv"
                 val effectiveCaptchaSolveMethod = if (autoCaptchaEnabled) "auto" else "manual"
                 val normalizedWorkers = normalizeTunnelWorkerCount(
@@ -1087,7 +1116,7 @@ fun SettingsTabContent(
                 remoteManaged = false
             )
             if (result == null) {
-                Toast.makeText(context, "Ссылка WDTT не распознана.", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Ссылка TARVIS не распознана.", Toast.LENGTH_LONG).show()
             } else {
                 userConnectionMethod = "link"
                 userLinkInput = ""
@@ -1126,7 +1155,7 @@ fun SettingsTabContent(
                 val clipboard = context.getSystemService(ClipboardManager::class.java)
                 clipboard?.setPrimaryClip(
                     ClipData.newPlainText(
-                        cachedRemoteAction.clipboardLabel.ifBlank { "WDTT Plus" },
+                        cachedRemoteAction.clipboardLabel.ifBlank { "TARVIS" },
                         cachedRemoteAction.payload,
                     )
                 )
@@ -1150,9 +1179,9 @@ fun SettingsTabContent(
             title = if (userConnectionEditor == "remote-update" || remoteManagedProfile) {
                 "Обновить маршрут"
             } else if (compactTunnelInterface) {
-                "Добавить ссылку WDTT"
+                "Добавить ссылку TARVIS"
             } else {
-                "Ссылка WDTT"
+                "Ссылка TARVIS"
             },
             subtitle = if (userConnectionEditor == "remote-update" || remoteManagedProfile) {
                 ""
@@ -1300,6 +1329,9 @@ fun SettingsTabContent(
 
     if (showLaunchParameters) {
         TunnelLaunchParametersDialog(
+            profileIndex = activeProfile,
+            settingsStore = settingsStore,
+            configuredHashes = if (wdttLinkMode) parsedLinkHashes else validHashes,
             tunnelMode = tunnelMode,
             vpnDnsSettings = vpnDnsSettings,
             onOpenDnsSettings = { showVpnDnsSettings = true },
@@ -1308,6 +1340,17 @@ fun SettingsTabContent(
             profileMaxWorkers = profileMaxWorkers,
             tunnelRunning = tunnelRunning,
             vkCallsPreflight = vkCallsPreflight,
+            authorizedVkMode = authorizedVkMode,
+            onVkModeChanged = { selected ->
+                authorizedVkMode = selected
+                if (selected && vkCallsPreflight) {
+                    vkCallsSetting.change(false, settingsStore.uiSettingWriteScope,
+                        { settingsStore.saveVkCallsPreflight(it, activeProfile) }, settingSaveFailure)
+                }
+            },
+            onVkHashesApplied = {
+                Toast.makeText(context, "ВК-хеши применены", Toast.LENGTH_SHORT).show()
+            },
             autoCaptchaEnabled = autoCaptchaEnabled,
             rtNetwork = rtNetwork,
             onWorkersChange = { selected ->
@@ -1319,12 +1362,13 @@ fun SettingsTabContent(
             onPowerHelp = { showPowerHelp = true },
             onVkCallsHelp = { showVkCallsHelp = true },
             onVkCallsChange = { enabled ->
-                scope.launch { settingsStore.saveVkCallsPreflight(enabled) }
+                vkCallsSetting.change(enabled, settingsStore.uiSettingWriteScope,
+                    { settingsStore.saveVkCallsPreflight(it, activeProfile) }, settingSaveFailure)
             },
             onAutoCaptchaHelp = { showAutoCaptchaHelp = true },
             onAutoCaptchaChange = { enabled ->
-                autoCaptchaEnabled = enabled
-                scope.launch { settingsStore.saveCaptchaPreference(enabled) }
+                captchaSetting.change(enabled, settingsStore.uiSettingWriteScope,
+                    { settingsStore.saveCaptchaPreference(it, activeProfile) }, settingSaveFailure)
             },
             onRtNetworkSettings = { showRtNetworkSettings = true },
             onDismiss = { showLaunchParameters = false },
@@ -1415,6 +1459,7 @@ fun SettingsTabContent(
 
     if (showProxyCopyDialog) {
         ProxyCopyDialog(
+            profileName = vpnProfileDisplayName(activeProfile, profileNames),
             mode = tunnelMode,
             access = proxyAccess,
             port = socksPortInput.toIntOrNull() ?: normalizeProxyPort(0, tunnelMode),
@@ -1431,12 +1476,12 @@ fun SettingsTabContent(
         SettingsHelpDialog(
             title = "Режимы работы",
             paragraphs = listOf(
-                "VPN\nWDTT Plus создаёт системный VPN Android и сам направляет трафик приложений через профиль. Это самый простой вариант, но он занимает единственный VPN-слот устройства.",
+                "VPN\nTARVIS создаёт системный VPN Android и сам направляет трафик приложений через профиль. Это самый простой вариант, но он занимает единственный VPN-слот устройства.",
                 "ПРОКСИ\nНе занимает системный VPN-слот. Доступны SOCKS5, HTTP CONNECT и «Авто»: последний принимает оба протокола на одном порту. Адрес нужно указать во внешнем приложении вручную.",
                 "SOCKS5\nРекомендуется для внешних VPN-клиентов и программ, создающих прокси-цепочки. Например: v2rayNG, NekoBox и Exclave. TCP работает всегда, а UDP — через включаемый UDP ASSOCIATE.",
                 "HTTP CONNECT\nСовместимый TCP-прокси для браузеров и программ без SOCKS5. UDP, QUIC и ICMP он не передаёт. В VPN-клиентах системный DNS и полноценный интернет через HTTP не гарантируются — для них выберите SOCKS5 с UDP.",
                 "Доступ к прокси\n«Оба» одновременно публикует прокси на 127.0.0.1 и конкретном частном адресе телефона. «Устройство» оставляет только 127.0.0.1, а «Сеть» — только Wi-Fi или точку доступа. Любой доступ к сети ограничен ближайшей подсетью и требует логин с паролем. Прокси не шифрует участок до телефона, поэтому используйте его только в доверенной сети.",
-                "Цепочка без циклов\nОбязательно исключите WDTT Plus (com.wdtt.plus) из маршрутизации внешнего VPN-клиента. Иначе он перехватит транспорт WDTT, отправит его обратно в этот же прокси, интернет пропадёт, а счётчик быстро вырастет. При обнаружении такого цикла WDTT Plus остановит прокси. После исправления настройки запустите оба соединения снова.",
+                "Цепочка без циклов\nОбязательно исключите TARVIS (com.wdtt.plus) из маршрутизации внешнего VPN-клиента. Иначе он перехватит транспорт TARVIS, отправит его обратно в этот же прокси, интернет пропадёт, а счётчик быстро вырастет. При обнаружении такого цикла TARVIS остановит прокси. После исправления настройки запустите оба соединения снова.",
                 "Ограничения\nПрокси маршрутизируют IPv4. SOCKS5 UDP-фрагментация и raw IP/ICMP не поддерживаются; обычный UDP через UDP ASSOCIATE работает.",
             ),
             highlightedParagraphIndices = setOf(4),
@@ -1991,6 +2036,7 @@ fun SettingsTabContent(
                 wakeRecoveryReadyWorkers = wakeRecoveryReadyWorkers,
                 wakeRecoveryTargetWorkers = wakeRecoveryTargetWorkers,
                 wakeRecoveryHeldConnection = wakeRecoveryHeldConnection,
+                channelRecoveryCause = channelRecoveryCause,
                 vpnInterfaceUp = if (tunnelModeUsesLocalProxy(activeTunnelMode)) {
                     proxyReadyAddress != null
                 } else {
@@ -2091,6 +2137,11 @@ fun SettingsTabContent(
                         style = MaterialTheme.typography.bodySmall,
                         color = if (issue.isError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (issue.kind == ConnectionIssueKind.VK_GUEST_AUTH_REQUIRED) {
+                        TextButton(onClick = { showLaunchParameters = true }, modifier = Modifier.align(Alignment.End)) {
+                            Text("Открыть выбор режима ВК")
+                        }
+                    }
                 }
             }
         }
@@ -2102,7 +2153,8 @@ fun SettingsTabContent(
             rtNetwork = rtNetwork,
             connectionPath = connectionPath.takeIf { tunnelRunning && activeWorkers > 0 }.orEmpty(),
             onConnectionModeChange = { stream ->
-                scope.launch { settingsStore.saveConnectionMode(stream) }
+                rtNetworkSetting.change(stream, settingsStore.uiSettingWriteScope,
+                    { settingsStore.saveConnectionMode(it, activeProfile) }, settingSaveFailure)
             },
             turnSni = rtTurnSniInput,
             turnSniValid = normalizeRtTurnSni(rtTurnSniInput) != null,
@@ -2123,11 +2175,13 @@ fun SettingsTabContent(
                 if (enabled) {
                     showRtMasqueConsent = true
                 } else {
-                    scope.launch { settingsStore.saveRtMasque(false) }
+                    rtMasqueSetting.change(false, settingsStore.uiSettingWriteScope,
+                        { settingsStore.saveRtMasque(it, activeProfile) }, settingSaveFailure)
                 }
             },
             onServerBootstrapChange = { enabled ->
-                scope.launch { settingsStore.saveRtMasqueServerBootstrap(enabled) }
+                rtMasqueServerSetting.change(enabled, settingsStore.uiSettingWriteScope,
+                    { settingsStore.saveRtMasqueServerBootstrap(it, activeProfile) }, settingSaveFailure)
             },
             onShowRtHelp = { showRtNetworkHelp = true },
             onShowMasqueHelp = { showRtMasqueHelp = true },
@@ -2148,9 +2202,9 @@ fun SettingsTabContent(
         SettingsHelpDialog(
             title = "Быстрые ВК Звонки",
             paragraphs = listOf(
-                "Первым приложение пробует современный анонимный путь ВК Звонков через системный ВК Connect. Ему не нужны ваш Client ID, Client secret или ВК Smart Captcha — обычно это самый быстрый и стабильный вариант.",
-                "Если ВК Звонки временно недоступны, приложение автоматически пробует собственные legacy-реквизиты (если они включены), затем выбранные встроенные legacy Client ID. В legacy-ветке полностью сохраняется авторешение капчи.",
-                "Переключатель отключает только первый быстрый провайдер. Для обычной работы рекомендуется оставить ВК Звонки включёнными."
+                "Настройка работает только в режиме «Анонимно». Включено — первым используется быстрый гостевой способ ВК Звонков. Выключено — используются другие анонимные способы; вход с аккаунтом от этого не включается.",
+                "Если быстрый способ недоступен, приложение может перейти к резервным реквизитам и выбранным встроенным Client ID. Для этих способов действует выбранный режим капчи.",
+                "Если ВК требует авторизацию, смена гостевого способа не гарантирует подключение. Выберите «С аккаунтом» в меню «Режим ВК» и подключите аккаунт. При этом быстрые звонки отключаются, а этот переключатель скрывается."
             ),
             onDismiss = { showVkCallsHelp = false }
         )
@@ -2159,7 +2213,7 @@ fun SettingsTabContent(
         SettingsHelpDialog(
             title = "Режим капчи",
             paragraphs = listOf(
-                "Эта настройка применяется только к резервным legacy-провайдерам: основные быстрые ВК Звонки обычно получают TURN-данные без капчи.",
+                "Эта настройка применяется только к резервным провайдерам анонимного режима. При входе с аккаунтом проверка ВК открывается отдельно и требует вашего действия.",
                 "Авто капча: каждый свежий challenge сначала решается через Auto WebView. Go v2 и ручной WebView используются как запасные этапы, если автоматический WebView не дал рабочий токен или ВК потребовал более строгую проверку.",
                 "Всегда вручную: если legacy-провайдер получил капчу, приложение сразу открывает WebView для самостоятельного прохождения проверки."
             ),
@@ -2170,9 +2224,9 @@ fun SettingsTabContent(
         SettingsHelpDialog(
             title = "Подключение",
             paragraphs = listOf(
-                "UDP\nВыбран по умолчанию. Сначала проверяет UDP; если он недоступен, подключается через TCP/TLS. Отказ одного канала не отключает остальные рабочие UDP-каналы. Когда рабочих UDP-каналов нет, новые проверки внешнего UDP откладываются на 5 минут. Рабочее резервное соединение сохраняется до следующего подключения или смены сети.",
+                "UDP\nВыбран по умолчанию. Сначала проверяет UDP; если он недоступен, подключается через TCP/TLS. Отказ одного адреса не мешает проверке других UDP-путей и не отключает рабочие каналы. После серии неудач подключение повторяется автоматически с короткой паузой. Рабочее резервное соединение сохраняется до следующего подключения или смены сети.",
                 "TCP/TLS\nПодключается через TLS и TCP, не использует внешний UDP и HTTP/3. Подходит для сетей, в которых UDP недоступен или вызывает проблемы. Приложения внутри VPN по-прежнему могут использовать UDP.",
-                "Проверка и восстановление\nВ обоих режимах приложение проверяет ответ вашего сервера и восстанавливает потерянные каналы, сохраняя рабочие. После серии неудач приостанавливает попытки до смены сети или нового подключения. Настройка сохраняется отдельно для каждого профиля.",
+                "Проверка и восстановление\nВ обоих режимах приложение проверяет ответ вашего сервера и восстанавливает потерянные каналы, сохраняя рабочие. После серии неудач действует короткая пауза с автоматическим повтором. Настройка сохраняется отдельно для каждого профиля.",
                 "Внешний SNI\nИмя домена для внешнего TLS-соединения. Применяется к TURN/TLS и MASQUE; в TURN/TCP и UDP не используется. Меняйте его, только если знаете подходящее значение для своей сети.",
                 "MASQUE\nДополнительный способ подключения через Cloudflare, если основные способы недоступны. Доступен в обоих режимах после отдельного включения и согласия с условиями Cloudflare. Может увеличить задержку и время подключения.",
                 "Регистрация по SSH\nНужна только тогда, когда первая регистрация WARP для MASQUE не проходит напрямую. Использует сервер, указанный в «Деплой» по значку ключа; весь VPN-трафик через этот SSH-канал не направляется. Если регистрация уже сохранена, SSH не нужен.",
@@ -2186,10 +2240,10 @@ fun SettingsTabContent(
             title = "MASQUE",
             paragraphs = listOf(
                 "Когда использовать\nВключите MASQUE, если обычные способы подключения недоступны. Это дополнительное соединение через Cloudflare для обоих режимов.",
-                "Как подключается\nСначала используется HTTP/2. HTTP/3 доступен только в режиме UDP и не проверяется во время паузы после отказа внешнего UDP. Режим TCP/TLS использует только HTTP/2. При новом подключении доступность проверяется снова.",
+                "Как подключается\nСначала используется HTTP/2. HTTP/3 доступен только в режиме UDP. Режим TCP/TLS использует только HTTP/2. Отказ отдельного адреса не исключает остальные пути. При новом подключении доступность проверяется снова.",
                 "Регистрация WARP\nПри первом использовании MASQUE приложение регистрирует устройство в Cloudflare WARP. Регистрация начинается только при переходе к этому резервному способу. Данные сохраняются в защищённом хранилище приложения и используются повторно.",
                 "Если регистрация не проходит\nПриложение сначала обращается к Cloudflare напрямую. Настройка «Регистрация по SSH» позволяет выполнить регистрацию через сервер из «Деплой» по значку ключа, если прямое соединение не установилось. Само подключение MASQUE через SSH не идёт.",
-                "Конфиденциальность\nCloudflare обрабатывает внешнее соединение и может видеть служебные сведения и адреса назначения. Шифрование между приложением и вашим WDTT-сервером сохраняется. Для включения нужно согласиться с условиями Cloudflare.",
+                "Конфиденциальность\nCloudflare обрабатывает внешнее соединение и может видеть служебные сведения и адреса назначения. Шифрование между приложением и вашим TARVIS-сервером сохраняется. Для включения нужно согласиться с условиями Cloudflare.",
                 "Ограничения\nMASQUE может увеличить время подключения, задержку, расход батареи и трафика. Он не гарантирует доступ, если сеть блокирует необходимые адреса или соединения с Cloudflare.",
                 "Сброс регистрации\nИспользуйте сброс только при сообщении о повреждённых или отклонённых данных WARP. Он удаляет сохранённые ключи: при следующем использовании MASQUE потребуется новая регистрация. Обычную сетевую блокировку сброс не исправляет.",
             ),
@@ -2213,11 +2267,11 @@ fun SettingsTabContent(
         SettingsHelpDialog(
             title = "Регистрация по SSH",
             paragraphs = listOf(
-                "Когда использовать\nПомогает выполнить первоначальную регистрацию WARP, если Android не может напрямую установить TLS-соединение с API Cloudflare. Настройка работает в обоих режимах с включённым MASQUE; обычный трафик WDTT, TURN и последующие соединения MASQUE через сервер не проходят.",
+                "Когда использовать\nПомогает выполнить первоначальную регистрацию WARP, если Android не может напрямую установить TLS-соединение с API Cloudflare. Настройка работает в обоих режимах с включённым MASQUE; обычный трафик TARVIS, TURN и последующие соединения MASQUE через сервер не проходят.",
                 "Настройка сервера\nНастройка доступна, если в активном профиле «Деплой» по значку ключа указан адрес сервера и выбран рабочий вход по SSH: пароль либо корректный приватный ключ. Если данных не хватает, рядом с переключателем указана точная причина.",
                 "Расположение сервера\nВероятнее всего, нужен иностранный сервер за пределами РФ — российский сервер может встретить те же ограничения доступа к Cloudflare.",
                 "Доступность SSH\nSSH-сервер должен быть доступен из текущей сети и разрешать TCP-переадресацию.",
-                "Как это работает\nНа сервер ничего не устанавливается. WDTT Plus временно использует стандартную SSH-переадресацию только для HTTPS-запросов регистрации; сертификат Cloudflare проверяется сквозным TLS. Cloudflare видит IP сервера, а владелец сервера — факт соединения и объём, но не содержимое HTTPS.",
+                "Как это работает\nНа сервер ничего не устанавливается. TARVIS временно использует стандартную SSH-переадресацию только для HTTPS-запросов регистрации; сертификат Cloudflare проверяется сквозным TLS. Cloudflare видит IP сервера, а владелец сервера — факт соединения и объём, но не содержимое HTTPS.",
                 "Порядок попыток\nСначала приложение всё равно пробует прямые безопасные HTTPS-пути. К SSH оно переходит только при сбое до отправки регистрационных данных, поэтому запрос не дублируется небезопасным образом. Ошибка SSH записывается в журнал, а незавершённая регистрация не сохраняется.",
                 "После регистрации\nПосле успешной регистрации SSH-выход закрывается, а данные WARP сохраняются в приватном хранилище. Пока сохранённая регистрация корректна, приложение не создаёт новую и регистрация по SSH не требуется — даже после перезапуска или временного выключения MASQUE."
             ),
@@ -2243,7 +2297,7 @@ fun SettingsTabContent(
             ) {
                 append("условиями Cloudflare")
             }
-            append(" и разрешаете WDTT Plus зарегистрировать отдельное устройство WARP.")
+            append(" и разрешаете TARVIS зарегистрировать отдельное устройство WARP.")
         }
         BoundedAlertDialog(
             onDismissRequest = { showRtMasqueConsent = false },
@@ -2258,7 +2312,8 @@ fun SettingsTabContent(
                 TextButton(
                     onClick = {
                         showRtMasqueConsent = false
-                        scope.launch { settingsStore.saveRtMasque(true) }
+                        rtMasqueSetting.change(true, settingsStore.uiSettingWriteScope,
+                            { settingsStore.saveRtMasque(it, activeProfile) }, settingSaveFailure)
                     },
                 ) { Text("Согласен, включить") }
             },
@@ -2348,23 +2403,23 @@ internal fun proxyAccessInstructions(
     return when (normalizedAccess) {
         PROXY_ACCESS_BOTH -> listOf(
             "Прокси одновременно доступен на этом телефоне и в текущей частной сети.",
-            "Сохраните настройки и запустите режим ПРОКСИ в WDTT Plus.",
+            "Сохраните настройки и запустите режим ПРОКСИ в TARVIS.",
             "На этом телефоне используйте 127.0.0.1:$port, а на втором устройстве — ${address ?: "локальный адрес телефона"}:$port.",
-            "В клиенте выберите $protocol. Изменение сетевого адреса WDTT Plus применит автоматически.",
+            "В клиенте выберите $protocol. Изменение сетевого адреса TARVIS применит автоматически.",
             credentials,
             protocolNote,
         )
         PROXY_ACCESS_LAN -> listOf(
             "Подключите второе устройство к той же Wi-Fi-сети или к точке доступа этого телефона.",
-            "Сохраните настройки и запустите режим ПРОКСИ в WDTT Plus.",
+            "Сохраните настройки и запустите режим ПРОКСИ в TARVIS.",
             "На втором устройстве откройте настройки прокси нужного приложения и выберите $protocol.",
             "Укажите адрес ${address ?: "телефона в локальной сети"} и порт $port. Не используйте 127.0.0.1 на втором устройстве.",
             credentials,
             protocolNote,
         )
         else -> listOf(
-            "Сохраните настройки и запустите режим ПРОКСИ в WDTT Plus.",
-            "Если прокси подключается к другому VPN-клиенту, исключите WDTT Plus (com.wdtt.plus) из маршрутизации этого VPN.",
+            "Сохраните настройки и запустите режим ПРОКСИ в TARVIS.",
+            "Если прокси подключается к другому VPN-клиенту, исключите TARVIS (com.wdtt.plus) из маршрутизации этого VPN.",
             "В нужном приложении на этом телефоне откройте его собственные настройки прокси и выберите $protocol.",
             "Укажите адрес 127.0.0.1 и порт $port.",
             credentials,
@@ -2510,9 +2565,9 @@ private fun ProxySettingsDialog(
                 "Оба — рекомендуемый вариант\nПрокси одновременно доступен приложениям телефона на 127.0.0.1 и устройствам в текущей частной сети. Если Wi-Fi или точка доступа пока не найдены, адрес телефона продолжит работать.",
                 "Устройство — для приложений на этом телефоне\nСохраните настройки, запустите ПРОКСИ, затем в самом нужном приложении выберите SOCKS5 или HTTP CONNECT и укажите 127.0.0.1 с показанным портом. Общей автоматической настройки для произвольных приложений в Android нет.",
                 "Сеть — для другого устройства\nПодключите его к той же Wi‑Fi-сети или к точке доступа телефона. Сохраните настройки и запустите ПРОКСИ. На другом устройстве укажите показанный адрес телефона, порт, логин и пароль. Адрес 127.0.0.1 там использовать нельзя.",
-                "Что приложение делает автоматически\nWDTT Plus определяет безопасный локальный адрес, создаёт пароль и позволяет скопировать весь набор настроек. Вставить их в произвольное стороннее приложение автоматически Android не позволяет.",
+                "Что приложение делает автоматически\nTARVIS определяет безопасный локальный адрес, создаёт пароль и позволяет скопировать весь набор настроек. Вставить их в произвольное стороннее приложение автоматически Android не позволяет.",
                 "Быстрый импорт\nПосле запуска ПРОКСИ нажмите значок копирования в карточке режима работы. Затем выберите во внешнем приложении импорт подключения из буфера обмена. Ссылка содержит адрес, порт и, если включены, логин с паролем.",
-                "Если на этом телефоне используется другой VPN\nВ его настройках приложений исключите WDTT Plus (com.wdtt.plus) из VPN-маршрутизации. Без исключения получается цикл: внешний VPN возвращает транспорт WDTT в тот же прокси. WDTT Plus распознаёт это состояние и останавливает прокси, чтобы не расходовать гигабайты трафика.",
+                "Если на этом телефоне используется другой VPN\nВ его настройках приложений исключите TARVIS (com.wdtt.plus) из VPN-маршрутизации. Без исключения получается цикл: внешний VPN возвращает транспорт TARVIS в тот же прокси. TARVIS распознаёт это состояние и останавливает прокси, чтобы не расходовать гигабайты трафика.",
                 "Безопасность\nДля локального доступа логин и пароль обязательны. Сам прокси не шифрует участок между другим устройством и телефоном — используйте только доверенную сеть и не передавайте пароль посторонним.",
                 "Проверка сети\nЕсли частная сеть не найдена, включите Wi‑Fi или точку доступа и нажмите маленький значок обновления рядом со статусом. Во время работы ПРОКСИ новый сетевой адрес применяется автоматически.",
             ),
@@ -2525,11 +2580,11 @@ private fun ProxySettingsDialog(
         SettingsHelpDialog(
             title = "Протокол прокси",
             paragraphs = listOf(
-                "Авто — рекомендуемый вариант\nSOCKS5 и HTTP CONNECT принимаются на одном адресе и порту. Протокол выбирает клиент в своих настройках, а WDTT Plus надёжно распознаёт его рукопожатие. SOCKS5 получает TCP и UDP, HTTP — TCP.",
+                "Авто — рекомендуемый вариант\nSOCKS5 и HTTP CONNECT принимаются на одном адресе и порту. Протокол выбирает клиент в своих настройках, а TARVIS надёжно распознаёт его рукопожатие. SOCKS5 получает TCP и UDP, HTTP — TCP.",
                 "SOCKS5\nУниверсальный и рекомендуемый вариант для внешних VPN-клиентов и программ, создающих прокси-цепочки. Например: v2rayNG, NekoBox и Exclave. Передаёт TCP, а при включённом UDP ASSOCIATE — и обычный UDP-трафик.",
                 "HTTP\nНа кнопке используется короткое название, полный режим — HTTP CONNECT. Он передаёт только TCP. Настройка удалённого DoH или DoT во внешнем VPN-клиенте сама по себе не гарантирует, что системный DNS пойдёт через этот прокси.",
                 "Что выбрать\nАвто подходит для совместного использования разными клиентами. Для строгой конфигурации выберите отдельный SOCKS5 или HTTP. В отдельном SOCKS5 можно отключить UDP ASSOCIATE.",
-                "После изменения\nОба протокола работают через WDTT без занятия системного VPN-слота Android. После смены протокола переподключите соединение.",
+                "После изменения\nОба протокола работают через TARVIS без занятия системного VPN-слота Android. После смены протокола переподключите соединение.",
             ),
             onDismiss = { showProtocolHelp = false },
         )
@@ -2656,7 +2711,7 @@ private fun ProxySettingsDialog(
                                     if (proxyAccessIncludesLan(value)) {
                                         lanBinding = findProxyLanBinding()
                                         authEnabled = true
-                                        if (username.isBlank()) username = "wdtt"
+                                        if (username.isBlank()) username = AppBranding.DEFAULT_PROXY_USERNAME
                                         if (password.isBlank()) password = generateProxyPassword()
                                     }
                                 },
@@ -2739,7 +2794,7 @@ private fun ProxySettingsDialog(
                 }
                 if (includesDevice) {
                     Text(
-                        "С другим VPN обязательно исключите WDTT Plus из его маршрутизации.",
+                        "С другим VPN обязательно исключите TARVIS из его маршрутизации.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.tertiary,
                     )
@@ -3014,6 +3069,7 @@ private fun ProxySettingsDialog(
 
 @Composable
 private fun ProxyCopyDialog(
+    profileName: String,
     mode: String,
     access: String,
     port: Int,
@@ -3026,8 +3082,8 @@ private fun ProxyCopyDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val options = remember(mode, readyAddresses, authEnabled, username, password) {
-        proxyCopyOptions(mode, readyAddresses, authEnabled, username, password)
+    val options = remember(mode, readyAddresses, authEnabled, username, password, profileName) {
+        proxyCopyOptions(mode, readyAddresses, authEnabled, username, password, profileName)
     }
     var qrDialogState by remember { mutableStateOf<Pair<ProxyCopyOption, Bitmap>?>(null) }
     var qrInProgress by remember { mutableStateOf<String?>(null) }
@@ -3126,7 +3182,7 @@ private fun ProxyCopyDialog(
                                 onClick = {
                                     copySensitiveProxyLink(
                                         context = context,
-                                        label = "WDTT-Plus ${option.protocolLabel} · ${option.accessLabel}",
+                                        label = "TARVIS ${option.protocolLabel} · ${option.accessLabel}",
                                         value = option.uri,
                                     )
                                     Toast.makeText(
@@ -3158,7 +3214,7 @@ private fun ProxyCopyDialog(
                     options.none { it.accessLabel == "Сеть" }
                 ) {
                     Text(
-                        "Локальная сеть сейчас недоступна. После подключения Wi-Fi или включения точки доступа WDTT Plus автоматически добавит сетевой адрес; 127.0.0.1 продолжает работать.",
+                        "Локальная сеть сейчас недоступна. После подключения Wi-Fi или включения точки доступа TARVIS автоматически добавит сетевой адрес; 127.0.0.1 продолжает работать.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.tertiary,
                     )
@@ -3823,6 +3879,7 @@ private fun tunnelLaunchParametersSummary(
     tunnelMode: String,
     dnsSettings: VpnDnsSettingsSnapshot,
     vkCallsPreflight: Boolean,
+    authorizedVkMode: Boolean?,
     autoCaptchaEnabled: Boolean,
     rtNetwork: Boolean,
     rtMasque: Boolean,
@@ -3838,14 +3895,20 @@ private fun tunnelLaunchParametersSummary(
         if (normalizeTunnelMode(tunnelMode) == TUNNEL_MODE_VPN) {
             add("DNS: ${dnsSettings.title}")
         }
-        add(if (vkCallsPreflight) "ВК Звонки вкл" else "ВК Звонки выкл")
-        add(if (autoCaptchaEnabled) "Капча авто" else "Капча вручную")
+        add(when (authorizedVkMode) { true -> "ВК: аккаунт"; false -> "ВК: анонимно"; null -> "ВК: загрузка режима" })
+        if (authorizedVkMode == false) {
+            add(if (vkCallsPreflight) "Быстрые звонки вкл" else "Быстрые звонки выкл")
+            add(if (autoCaptchaEnabled) "Капча авто" else "Капча вручную")
+        }
         add(rtText)
     }.joinToString(" · ")
 }
 
 @Composable
 private fun TunnelLaunchParametersDialog(
+    profileIndex: Int,
+    settingsStore: SettingsStore,
+    configuredHashes: List<String>,
     tunnelMode: String,
     vpnDnsSettings: VpnDnsSettingsSnapshot,
     onOpenDnsSettings: () -> Unit,
@@ -3854,6 +3917,9 @@ private fun TunnelLaunchParametersDialog(
     profileMaxWorkers: Int,
     tunnelRunning: Boolean,
     vkCallsPreflight: Boolean,
+    authorizedVkMode: Boolean?,
+    onVkModeChanged: (Boolean) -> Unit,
+    onVkHashesApplied: () -> Unit,
     autoCaptchaEnabled: Boolean,
     rtNetwork: Boolean,
     onWorkersChange: (Float) -> Unit,
@@ -3866,6 +3932,9 @@ private fun TunnelLaunchParametersDialog(
     onRtNetworkSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val powerWarning = remember(profileIndex, authorizedVkMode) { VkAccountPowerWarning() }
+    var showAccountPowerWarning by rememberSaveable(profileIndex) { mutableStateOf(false) }
+
     SettingsDialogLayout(title = "Параметры соединения", onDismiss = onDismiss) {
         Text(
             "Изменения сохраняются сразу и будут использованы при следующем подключении.",
@@ -3879,6 +3948,8 @@ private fun TunnelLaunchParametersDialog(
                 onClick = onOpenDnsSettings,
             )
         }
+
+        VkAuthorizedSettings(settingsStore, profileIndex, tunnelRunning, configuredHashes, onVkModeChanged, onVkHashesApplied)
 
         ConnectionSettingsCard(
             mode = when {
@@ -3936,8 +4007,14 @@ private fun TunnelLaunchParametersDialog(
 
             CompactSteppedSlider(
                 value = currentWorkersVal,
-                onValueChange = onWorkersChange,
-                onValueChangeFinished = onWorkersChangeFinished,
+                onValueChange = { selected ->
+                    powerWarning.change(currentWorkersVal)
+                    onWorkersChange(selected)
+                },
+                onValueChangeFinished = { selected ->
+                    onWorkersChangeFinished(selected)
+                    if (powerWarning.finish(selected) && authorizedVkMode == true) showAccountPowerWarning = true
+                },
                 valueRange = minWorkers..dynamicMaxWorkers,
                 stepSize = WORKERS_PER_GROUP.toFloat(),
                 enabled = !tunnelRunning && dynamicMaxWorkers > minWorkers,
@@ -3958,6 +4035,7 @@ private fun TunnelLaunchParametersDialog(
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
             )
 
+            if (authorizedVkMode == false) {
             LaunchParameterSwitchRow(
                 title = "Быстрые ВК Звонки",
                 checked = vkCallsPreflight,
@@ -3980,9 +4058,18 @@ private fun TunnelLaunchParametersDialog(
                 onHelp = onAutoCaptchaHelp,
                 helpDescription = "Как работает режим капчи",
             )
+            }
 
         }
     }
+    if (showAccountPowerWarning) BoundedAlertDialog(
+        onDismissRequest = { showAccountPowerWarning = false },
+        title = { Text("Много потоков с аккаунтом ВК") },
+        text = { Text("При работе с аккаунтом используйте больше 18 потоков с осторожностью. Большое количество потоков может увеличить риск ограничений аккаунта ВК.") },
+        confirmButton = {
+            TextButton(onClick = { showAccountPowerWarning = false }) { Text("Понятно") }
+        },
+    )
 }
 
 @Composable
@@ -4005,7 +4092,7 @@ private fun LaunchParameterSwitchRow(
         Row(
             modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             Text(
                 title,
@@ -4023,7 +4110,7 @@ private fun LaunchParameterSwitchRow(
                             onValueChange = onCheckedChange,
                         )
                     })
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                    .padding(start = 8.dp, top = 10.dp, bottom = 10.dp),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
             )
@@ -4058,6 +4145,7 @@ private fun AnimatedTunnelPowerButton(
     wakeRecoveryReadyWorkers: Int,
     wakeRecoveryTargetWorkers: Int,
     wakeRecoveryHeldConnection: Boolean,
+    channelRecoveryCause: com.wdtt.plus.ChannelRecoveryCause,
     vpnInterfaceUp: Boolean,
     targetWorkers: Int,
     cooldownActive: Boolean,
@@ -4165,12 +4253,13 @@ private fun AnimatedTunnelPowerButton(
             workerGrowthBurst.animateTo(1f, animationSpec = tween(durationMillis = 1_650))
         }
     }
-    val status = if (wakeRecoveryInProgress && running) {
+    val status = if (running && shouldShowChannelRecoveryProgress(statusState, wakeRecoveryInProgress)) {
         TunnelPowerStatus(
             wakeRecoveryStatusText(
                 wakeRecoveryReadyWorkers,
                 wakeRecoveryTargetWorkers,
                 wakeRecoveryHeldConnection,
+                channelRecoveryCause,
             ),
             primary,
         )
@@ -4488,6 +4577,9 @@ internal enum class TunnelPowerVisualState {
     CoolingDown,
 }
 
+internal fun shouldShowChannelRecoveryProgress(state: TunnelPowerVisualState, checking: Boolean): Boolean =
+    checking && (state == TunnelPowerVisualState.Connecting || state == TunnelPowerVisualState.Connected)
+
 /**
  * Системный TUN может быть создан и без внешней сети. Не называем такое
  * состояние подключённым: для этого нужен хотя бы один живой поток.
@@ -4604,7 +4696,7 @@ private fun ConnectingTunnelParticleRing(
 }
 
 @Composable
-private fun SettingsHelpDialog(
+internal fun SettingsHelpDialog(
     title: String,
     paragraphs: List<String>,
     onDismiss: () -> Unit,
@@ -4614,7 +4706,7 @@ private fun SettingsHelpDialog(
     secondaryActionEnabled: Boolean = true,
     onSecondaryActionDisabled: (() -> Unit)? = null,
 ) {
-    SettingsDialogLayout(
+    SettingsInformationDialog(
         title = title,
         onDismiss = onDismiss,
     ) {
@@ -4721,7 +4813,7 @@ private fun PowerHelpDialog(
     profileMaxWorkers: Int,
     onDismiss: () -> Unit
 ) {
-    SettingsDialogLayout(
+    SettingsInformationDialog(
         title = "Мощность",
         onDismiss = onDismiss,
     ) {
@@ -4971,55 +5063,6 @@ internal fun steppedSliderValue(
     return (range.start + steps * stepSize).coerceIn(range.start, range.endInclusive)
 }
 
-// ═══ Important Info Dialog ═══
-@Composable
-fun ImportantInfoDialog(onDismiss: () -> Unit) {
-    SettingsDialogLayout(title = "Справка", onDismiss = onDismiss) {
-        InfoSection(
-            "Туннель",
-            "VPN подключает приложения с учётом исключений. Прокси используют приложения, в которых настроен его адрес."
-        )
-        InfoSection(
-            "Подключение",
-            "UDP выбран по умолчанию: сначала UDP, затем резервные способы. TCP/TLS подходит для сетей с ограничением UDP. Оба режима восстанавливают потерянные каналы."
-        )
-        InfoSection(
-            "Параметры",
-            "DNS, режим подключения, мощность и капча — в параметрах туннеля. Начните с умеренной мощности; увеличение повышает расход батареи. ВК-хеши проверяются отдельно в настройках."
-        )
-        InfoSection(
-            "Деплой",
-            "«Установить» — первая установка или обновление. На заполненном профиле «Обновить сервер» сразу проверяет VPS; «Изменить настройки» открывает мастер. «Подключить» читает готовый сервер без изменений на нём. После первой установки SSH и параметры сохранены, пустой «Туннель» подготовлен для ручного подключения — добавьте ВК-хеши. SSH и параметры — по значкам ключа и шестерёнки."
-        )
-        InfoSection(
-            "Клиенты и сервер",
-            "В режиме «Я — админ» можно управлять доступом клиентов. Если сервер не поддерживает действие, обновите его через «Установить» с сохранением данных."
-        )
-        InfoSection(
-            "Профили и перенос",
-            "Профиль выбирается в настройках; долгое нажатие открывает переименование и очистку. Для переноса откройте «Получить или передать» и следуйте подсказкам выбранного профиля."
-        )
-        InfoSection(
-            "Если возникла проблема",
-            "Проверьте устройство в «Инфо → Действия», сервер — по лупе в «Деплой». Перед обращением включите запись в «Логи», повторите проблему и приложите журнал и нужный отчёт."
-        )
-    }
-}
-
-@Composable
-private fun InfoSection(title: String, body: String) {
-    Spacer(Modifier.height(12.dp))
-    Text(
-        title,
-        style = MaterialTheme.typography.titleMedium,
-        color = MaterialTheme.colorScheme.primary,
-        fontWeight = FontWeight.Bold
-    )
-    Spacer(Modifier.height(4.dp))
-    Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
-    Spacer(Modifier.height(4.dp))
-}
-
 // Округление до ближайшего кратного WORKERS_PER_GROUP
 private fun roundToGroup(value: Float, maxW: Float = 96f): Float {
     val rounded = (Math.round(value / WORKERS_PER_GROUP) * WORKERS_PER_GROUP).toFloat()
@@ -5088,15 +5131,18 @@ internal enum class BulkVkHashPasteMode {
 }
 
 internal const val VK_HASH_AUTO_HELP_TEXT =
-    "Войдите в ВК и подтвердите доступ, если потребуется. Если вход уже сохранён, " +
-        "проверьте имя аккаунта и нажмите «Продолжить». Для смены аккаунта выберите «Выйти из ВК».\n\n" +
-        "WDTT Plus получит четыре ВК-хеша и сохранит их в выбранном профиле. " +
-        "Дождитесь сообщения о завершении — заполнять поля вручную не нужно."
+    "Войдите в свой ВК и подтвердите доступ, если ВК попросит. Приложение само создаст " +
+        "ссылки звонков и добавит хеши в этот профиль.\n\n" +
+        "Если аккаунт уже сохранён, проверьте имя и нажмите «Продолжить». Чтобы выбрать другой, " +
+        "нажмите «Выйти из ВК». Дождитесь сообщения о завершении.\n\n" +
+        "Это получение ссылок, а не вход для использования звонков. Если ВК требует авторизацию, " +
+        "выберите режим «С аккаунтом» в параметрах соединения и подключите аккаунт. " +
+        "Прежние или восстановленные хеши можно оставить — создавать новые только из-за запрета анонимного входа не требуется."
 
 internal fun localizeVkUiText(value: String): String {
-    return value
+    return AppBranding.display(value)
         .replace("ВКонтакте", "ВК")
-        .replace(Regex("(?<![A-Za-zА-Яа-я0-9])VK(?=[-\u2011\u2013\u2014\\sЗзХх]|$)"), "ВК")
+        .replace(Regex("""(?<![A-Za-zА-Яа-я0-9])VK(?=[-‑–—\sЗзХх]|$)"""), "ВК")
 }
 
 internal fun hashAcquisitionButtonLabel(
@@ -5307,7 +5353,7 @@ private fun CompactTunnelProfileCard(
                 .clip(RoundedCornerShape(24.dp)),
         ) {
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                listOf("link" to "Ссылка WDTT", "manual" to "Вручную")
+                listOf("link" to "Ссылка TARVIS", "manual" to "Вручную")
                     .forEachIndexed { index, (mode, label) ->
                         SegmentedButton(
                             selected = connectionMethod == mode,
@@ -5706,7 +5752,7 @@ private fun UserWdttLinkDialog(
                         FullWidthFieldMessage(
                             text = when {
                                 remoteDocument ->
-                                    "Короткая ссылка откроет обновление в WDTT Plus."
+                                    "Короткая ссылка откроет обновление в TARVIS."
                                 remoteUpdateOnly ->
                                     "Вставьте короткую HTTPS-ссылку обновления."
                                 parsed == null -> validation.userMessage()
@@ -5749,7 +5795,7 @@ private fun UserWdttLinkDialog(
                         if (remoteUpdateOnly) {
                             "Ссылка предназначена только для этого профиля и устройства — не публикуйте её."
                         } else {
-                            "Ссылку также можно отправить в WDTT Plus через системное меню «Поделиться». Она содержит пароль подключения — не публикуйте её."
+                            "Ссылку также можно отправить в TARVIS через системное меню «Поделиться». Она содержит пароль подключения — не публикуйте её."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -5826,7 +5872,7 @@ private fun RemoteUpdateHelpDialog(
                     Text(
                         cachedAction.helpIntro.ifBlank {
                             ("Обычно профиль обновляется автоматически. Это меню понадобится, "
-                                + "если короткая ссылка не открыла WDTT Plus."
+                                + "если короткая ссылка не открыла TARVIS."
                             )
                         },
                         style = MaterialTheme.typography.bodyMedium,
@@ -5835,7 +5881,7 @@ private fun RemoteUpdateHelpDialog(
                     Text(
                         cachedAction.helpSteps.ifBlank {
                             ("1. Откройте полученную короткую HTTPS-ссылку на телефоне с "
-                                + "WDTT Plus.\n\n"
+                                + "TARVIS.\n\n"
                                 + "2. Если приложение не открылось автоматически, скопируйте "
                                 + "эту же ссылку, вставьте её в поле «Ссылка обновления» и "
                                 + "нажмите «Сохранить подключение».\n\n"
@@ -6118,6 +6164,7 @@ fun HashesDialog(
     var pendingBulkPasteHashes by remember { mutableStateOf<PendingBulkVkHashes?>(null) }
     var showHashesHelp by rememberSaveable { mutableStateOf(false) }
     var showAcquisitionDialog by rememberSaveable { mutableStateOf(false) }
+    var accountAcquisition by remember(profileIndex) { mutableStateOf(false) }
     var checkResults by remember { mutableStateOf<Map<Int, HashCheckResult>>(emptyMap()) }
     var detailSlot by remember { mutableStateOf<Int?>(null) }
     val dialogScrollState = rememberScrollState()
@@ -6162,6 +6209,37 @@ fun HashesDialog(
     val completedChecks = checkResults.values.count { it.status !in setOf("pending", "checking", "solving_captcha") }
     val currentCheckSlot = checkResults.entries.firstOrNull { it.value.status in setOf("checking", "solving_captcha") }?.key
     val detailResult = detailSlot?.let { slot -> checkResults[slot]?.let { slot to it } }
+    val hashCheckLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    suspend fun syncAuthorizedChecks() {
+        if (isChecking) return
+        try {
+            val selected = settingsStore.localContinuationProfile(profileIndex)
+            accountAcquisition = com.wdtt.plus.vk.VkAuthorizedGateway.enabled(context, selected)
+            if (!accountAcquisition) {
+                checkResults = checkResults.filterValues { !it.accountMode }
+                return
+            }
+            com.wdtt.plus.vk.VkAuthorizedGateway.observeHashSet(selected, currentHashes)
+            val saved = com.wdtt.plus.vk.VkAuthorizedGateway.state(context, selected).optJSONObject("hash_checks")
+            if (isChecking) return
+            checkResults = currentHashes.mapIndexedNotNull { index, hash ->
+                val record = saved?.optJSONObject(com.wdtt.plus.vk.VkAuthorizedProtocol.hashKey(hash)) ?: return@mapIndexedNotNull null
+                val code = record.optString("code")
+                (index + 1) to HashCheckResult(hash, com.wdtt.plus.vk.VkAuthorizedProtocol.previewStatus(code),
+                    if (code.isBlank()) "Соединение с сервером звонков ВК проверено. Передача трафика до вашего сервера проверяется при запуске VPN или прокси."
+                    else com.wdtt.plus.vk.VkAuthorizedProtocol.message(code), accountMode = true)
+            }.toMap()
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { checkResults = checkResults.filterValues { !it.accountMode } }
+    }
+    LaunchedEffect(profileIndex, currentHashes) { syncAuthorizedChecks() }
+    DisposableEffect(profileIndex, currentHashes, hashCheckLifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) scope.launch { syncAuthorizedChecks() }
+        }
+        hashCheckLifecycle.addObserver(observer)
+        onDispose { hashCheckLifecycle.removeObserver(observer) }
+    }
     val acquisitionScrollState = rememberScrollState()
     fun showNotice(message: String) {
         scope.launch {
@@ -6260,7 +6338,7 @@ fun HashesDialog(
                 val deviceId = settingsStore.getOrCreateConnectDeviceId()
                 val localDocument = settingsStore.remoteActionProfileDocument(profileIndex)
                 if (LocalContinuationExtensions.available && activity != null) {
-                    remoteActionMessage = "Связываемся с WDTT Plus через ещё работающее соединение..."
+                    remoteActionMessage = "Связываемся с TARVIS через ещё работающее соединение..."
                     val target = RemoteContinuationLauncher.begin(
                         context = context,
                         capability = remoteContinuation,
@@ -6326,7 +6404,7 @@ fun HashesDialog(
                     }
                     remoteActionMessage = remoteAction?.successMessage
                         ?.takeIf { it.isNotBlank() }
-                        ?: "Страница открыта. Завершите действие и вернитесь в WDTT Plus."
+                        ?: "Страница открыта. Завершите действие и вернитесь в TARVIS."
                 }
             } catch (_: LocalContinuationCancelledException) {
                 remoteActionMessage = remoteAction?.cancelledMessage
@@ -6352,7 +6430,7 @@ fun HashesDialog(
         }
     }
     fun restoreSavedProfileValues() {
-        if (isRestoreRunning) return
+        if (isRestoreRunning || restoreJob?.isActive == true) return
         cancelHashCheck()
         val expected = restoreCapability
         if (!expected.available || !expected.exchange.actionAvailable) {
@@ -6361,13 +6439,11 @@ fun HashesDialog(
             return
         }
         restoreJob?.cancel()
+        isRestoreRunning = true
+        remoteActionHasError = false
+        remoteActionMessage = "Получаем сохранённые ВК-хеши…"
         restoreJob = scope.launch {
             val runningJob = coroutineContext[Job]
-            isRestoreRunning = true
-            remoteActionHasError = false
-            remoteActionMessage = expected.exchange.message.ifBlank {
-                "Получаем сохранённые данные профиля…"
-            }
             try {
                 AccessLifecycleCoordinator.restoreProfileValues(
                     context = context,
@@ -6388,7 +6464,8 @@ fun HashesDialog(
                 restoreCapability = settingsStore
                     .accessLifecycleForProfile(profileIndex)
                     .capability
-                remoteActionMessage = "Сохранённые данные добавлены в профиль."
+                remoteActionMessage = "ВК-хеши получены и сохранены в профиле."
+                showAcquisitionDialog = false
             } catch (_: CancellationException) {
                 // Closing the dialog cancels the request. It must not escape from
                 // the UI scope or be presented as a failed restore operation.
@@ -6449,6 +6526,7 @@ fun HashesDialog(
                 val finalResults = checkVkHashes(
                     context = context,
                     hashes = checkableHashes,
+                    profileIndex = profileIndex,
                     fingerprint = activeFingerprint,
                     clientIds = activeClientIds,
                     customVkCredentialsEnabled = customVkCredentialsEnabled,
@@ -6463,14 +6541,16 @@ fun HashesDialog(
                 )
                 checkResults = checkResults + finalResults
                 val available = finalResults.values.count { it.status == "ok" }
-                showNotice("Проверка завершена: доступно $available из ${finalResults.size}.")
+                val unchecked = finalResults.values.count { it.status !in setOf("ok", "dead", "blocked", "full") }
+                showNotice(if (unchecked > 0) "Проверено успешно: $available. Не удалось проверить: $unchecked. Подробности — у хешей."
+                    else "Проверка завершена: успешно $available из ${finalResults.size}.")
             } catch (_: CancellationException) {
                 // cancelHashCheck already updates the visible state immediately.
                 // Cancellation is an expected control-flow event, not an error.
             } catch (error: Exception) {
                 val message = error.message ?: "Не удалось выполнить проверку"
                 checkResults = checkResults + checkableHashes.associate { (slot, hash) ->
-                        slot to HashCheckResult(hash = hash, status = "error", message = message)
+                        slot to HashCheckResult(hash = hash, status = if (error is com.wdtt.plus.HashCheckPaused) "cooldown" else "error", message = message)
                 }
                 showNotice("Не удалось проверить ВК-хеши: $message")
             } finally {
@@ -6489,6 +6569,43 @@ fun HashesDialog(
         onDismiss()
     }
 
+    var accountRequestOwner by remember { mutableStateOf("") }
+    val acquisitionAccountLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK && result.data?.getBooleanExtra("hashes_applied", false) == true &&
+            result.data?.getStringExtra("owner") == accountRequestOwner) {
+            scope.launch {
+                try {
+                    val selected = settingsStore.localContinuationProfile(profileIndex)
+                    if (selected.identity != accountRequestOwner) { showNotice("Профиль изменился."); return@launch }
+                    val saved = com.wdtt.plus.vk.VkAuthorizedGateway.state(context, selected)
+                    if (saved.optString("code").isNotBlank()) {
+                        showNotice(com.wdtt.plus.vk.VkAuthorizedProtocol.message(saved.getString("code")))
+                    } else {
+                        // The isolated account screen publishes the selection;
+                        // the main process must import it before this dialog closes.
+                        closeDialog()
+                    }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { showNotice("Не удалось применить сохранённые ВК-хеши. Откройте меню аккаунта ещё раз.") }
+            }
+        }
+    }
+    fun openAccountAcquisition() {
+        cancelHashCheck(updateUi = false)
+        scope.launch {
+            try {
+                val selected = settingsStore.localContinuationProfile(profileIndex)
+                if (!com.wdtt.plus.vk.VkAuthorizedGateway.enabled(context, selected)) return@launch
+                accountRequestOwner = selected.identity
+                showAcquisitionDialog = false
+                com.wdtt.plus.vk.VkAuthorizedGateway.open(context, selected, currentHashes) {
+                    acquisitionAccountLauncher.launch(it)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { showNotice("Не удалось открыть аккаунт ВК. Повторите действие.") }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             cancelHashCheck(updateUi = false)
@@ -6498,9 +6615,9 @@ fun HashesDialog(
         }
     }
 
-    LaunchedEffect(remoteActionMessage, isRemoteActionRunning, showAcquisitionDialog) {
+    LaunchedEffect(remoteActionMessage, isRemoteActionRunning, isRestoreRunning, showAcquisitionDialog) {
         val message = remoteActionMessage
-        if (!isRemoteActionRunning && !showAcquisitionDialog && !message.isNullOrBlank()) {
+        if (!isRemoteActionRunning && !isRestoreRunning && !showAcquisitionDialog && !message.isNullOrBlank()) {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(localizeVkUiText(message), duration = SnackbarDuration.Short)
         }
@@ -6534,6 +6651,16 @@ fun HashesDialog(
                 ) {
                     FlexibleButtonText("Понятно")
                 }
+            },
+            dismissButton = {
+                if (result.accountMode && result.status !in setOf("ok", "dead")) TextButton(onClick = {
+                    detailSlot = null
+                    scope.launch {
+                        val selected = settingsStore.localContinuationProfile(profileIndex)
+                        com.wdtt.plus.vk.VkAuthorizedGateway.open(context, selected,
+                            listOf(hash1, hash2, hash3, hash4).map(::stripVkUrlStatic).filter(VkJoinLink::isValidHash))
+                    }
+                }) { Text("Аккаунт ВК") }
             }
         )
     }
@@ -6663,19 +6790,24 @@ fun HashesDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        "Выберите подходящее действие. Вход ВК сохраняется в защищённом хранилище приложения.",
+                        if (accountAcquisition) "Используйте сохранённые хеши или получите новый набор через аккаунт профиля."
+                        else "Выберите подходящее действие. Вход ВК сохраняется в защищённом хранилище приложения.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
                     if (restoreCapability.exchange.actionAvailable) {
                         HashAcquisitionOptionCard(
-                            title = "Сохранённые ВК-хеши",
+                            title = localizeVkUiText(restoreCapability.exchange.label.ifBlank {
+                                "Сохранённые ВК-хеши"
+                            }),
                             description = localizeVkUiText(
                                 restoreCapability.exchange.message.ifBlank {
                                     "В профиле есть ранее сохранённые ВК-хеши. Их можно вернуть без нового входа в ВК."
                                 },
                             ),
-                            buttonText = "Вернуть сохранённые ВК-хеши",
+                            buttonText = localizeVkUiText(restoreCapability.exchange.label.ifBlank {
+                                "Вернуть сохранённые ВК-хеши"
+                            }),
                             icon = Icons.Default.Cloud,
                             busy = isRestoreRunning,
                             enabled = !isChecking && !isRemoteActionRunning && !isRestoreRunning,
@@ -6683,7 +6815,17 @@ fun HashesDialog(
                         )
                     }
 
-                    if (remoteContinuation.available) {
+                    if (accountAcquisition) {
+                        HashAcquisitionOptionCard(
+                            title = "С аккаунтом ВК",
+                            description = "Аккаунт привязан к этому профилю. Новые звонки создаются только после подтверждения.",
+                            buttonText = "Открыть аккаунт и хеши",
+                            icon = Icons.Default.Person,
+                            busy = false,
+                            enabled = !isChecking && !isRemoteActionRunning && !isRestoreRunning,
+                            onClick = { openAccountAcquisition() },
+                        )
+                    } else if (remoteContinuation.available) {
                         val hasCompleteHashes = VkJoinLink.hasCompleteHashSet(currentHashes.joinToString(","))
                         HashAcquisitionOptionCard(
                             title = if (hasCompleteHashes) "Новые ВК-хеши" else "ВК-хеши из ВК",
@@ -6750,8 +6892,8 @@ fun HashesDialog(
                         }
                     }
 
-                    Text(
-                        "Для создания ссылок нужна краткая защищённая связь с WDTT Plus. Если она временно недоступна, вход ВК останется сохранён — действие можно продолжить позже без повторной авторизации.",
+                    if (!accountAcquisition) Text(
+                        "Для создания ссылок нужна краткая защищённая связь с TARVIS. Если она временно недоступна, вход ВК останется сохранён — действие можно продолжить позже без повторной авторизации.",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -6839,7 +6981,7 @@ fun HashesDialog(
                     Text(
                         text = if (isChecking) {
                             val current = currentCheckSlot?.let { " Сейчас: ВК-хеш $it." } ?: ""
-                            "Проверено $completedChecks из ${checkableHashes.size}.$current"
+                            "Обработано $completedChecks из ${checkableHashes.size} · успешно ${checkResults.values.count { it.status == "ok" }}.$current"
                         } else if (isRemoteActionRunning) {
                             remoteActionMessage
                                 ?: remoteAction?.progressLabel?.takeIf { it.isNotBlank() }
@@ -6849,6 +6991,9 @@ fun HashesDialog(
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        minLines = 2,
+                        maxLines = if (isRemoteActionRunning) Int.MAX_VALUE else 2,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(bottom = 4.dp)
                     )
 
@@ -6868,7 +7013,7 @@ fun HashesDialog(
                             FlexibleButtonText("Вставить", fontWeight = FontWeight.SemiBold)
                         }
                         OutlinedButton(
-                            onClick = { copyVkHashesToClipboard(context, "ВК-хеши WDTT Plus", copiedHashesText) },
+                            onClick = { copyVkHashesToClipboard(context, "ВК-хеши TARVIS", copiedHashesText) },
                             modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                             shape = RoundedCornerShape(14.dp),
                             enabled = copiedHashesText.isNotBlank(),
@@ -6913,6 +7058,7 @@ fun HashesDialog(
                     lifecycle = remoteAccessLifecycle,
                 )
                 if (
+                    accountAcquisition ||
                     restoreCapability.exchange.actionAvailable ||
                     remoteContinuation.available ||
                     showManagedStatus ||
@@ -6939,7 +7085,7 @@ fun HashesDialog(
                             hashAcquisitionButtonLabel(
                                 hasCompleteHashes = VkJoinLink.hasCompleteHashSet(currentHashes.joinToString(",")),
                                 canRestore = restoreCapability.exchange.actionAvailable,
-                                canAcquire = remoteContinuation.available,
+                                canAcquire = accountAcquisition || remoteContinuation.available,
                                 busy = isRemoteActionRunning || isRestoreRunning,
                             ),
                             fontWeight = FontWeight.SemiBold,
@@ -6984,8 +7130,14 @@ fun HashesDialog(
 
     if (showHashesHelp) {
         VkHashesInstructionDialog(
-            remoteAction = remoteAction,
+            remoteAction = remoteAction.takeUnless {
+                remoteAccessLifecycle.managed ||
+                    remoteContinuation.available ||
+                    restoreCapability.exchange.actionAvailable
+            },
+            profileExchange = restoreCapability.exchange,
             automaticAvailable = remoteContinuation.available,
+            accountMode = accountAcquisition,
             onOpenProjectSupport = {
                 showHashesHelp = false
                 closeDialog()
@@ -6999,7 +7151,9 @@ fun HashesDialog(
 @Composable
 private fun VkHashesInstructionDialog(
     remoteAction: RemoteUiAction?,
+    profileExchange: RemoteProfileExchange,
     automaticAvailable: Boolean,
+    accountMode: Boolean,
     onOpenProjectSupport: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -7016,14 +7170,46 @@ private fun VkHashesInstructionDialog(
             contentColor = MaterialTheme.colorScheme.onSecondaryContainer
         ) {
             Text(
-                "ВК-хеш не нужно вычислять: это часть ссылки-приглашения в групповой звонок ВК.",
+                "ВК-хеш — часть ссылки-приглашения в звонок. Он используется в обоих режимах: «Анонимно» и «С аккаунтом».",
                 modifier = Modifier.padding(14.dp),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold
             )
         }
 
-        if (automaticAvailable) {
+        Text(
+            "Уже добавленные хеши не требуют замены только из-за запрета анонимного входа. Выберите режим в параметрах соединения и нажмите «Проверить» в меню «ВК-хеши». Проверка получает данные подключения и проверяет соединение с сервером звонков ВК. Новые звонки не создаются; передача трафика до вашего сервера проверяется при запуске VPN или прокси.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (profileExchange.actionAvailable) {
+            val label = localizeVkUiText(profileExchange.label.ifBlank { "Данные профиля" })
+            Text(
+                label,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                localizeVkUiText(profileExchange.helpText.ifBlank {
+                    profileExchange.message
+                }.ifBlank { "Сервис предлагает данные для этого профиля." }),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                "Откройте меню получения ВК-хешей и выберите «$label».",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
+        if (accountMode) {
+            Text("С аккаунтом ВК", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text("В меню получения выберите «Открыть аккаунт и хеши». Здесь можно применить сохранённый набор или подтвердить получение новых хешей.",
+                style = MaterialTheme.typography.bodyMedium)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        } else if (automaticAvailable) {
             Text(
                 "Получить автоматически",
                 style = MaterialTheme.typography.titleMedium,
@@ -7049,7 +7235,7 @@ private fun VkHashesInstructionDialog(
         VkHashInstructionStep(1, "Откройте приложение ВК или ВК Звонки.")
         VkHashInstructionStep(2, "Создайте либо откройте групповой звонок.")
         VkHashInstructionStep(3, "Нажмите приглашение участников и выберите «Поделиться ссылкой».")
-        VkHashInstructionStep(4, "В системном меню Android выберите WDTT Plus.")
+        VkHashInstructionStep(4, "В системном меню Android выберите TARVIS.")
         VkHashInstructionStep(5, "Приложение извлечёт хэш и добавит его в первое свободное поле активного профиля.")
         VkHashInstructionStep(6, "Для дополнительных хэшей повторите действия с другими звонками. Можно использовать до четырёх хэшей.")
 
@@ -7163,7 +7349,8 @@ private fun VkHashInstructionStep(number: Int, text: String) {
 private data class HashCheckResult(
     val hash: String,
     val status: String,
-    val message: String
+    val message: String,
+    val accountMode: Boolean = false,
 )
 
 @Composable
@@ -7295,10 +7482,6 @@ private fun HashInputField(
         statusColor != null -> statusColor
         else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
     }
-    val progressMessage = visibleResult
-        ?.takeIf { it.status in setOf("checking", "solving_captcha") }
-        ?.message
-
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -7361,6 +7544,8 @@ private fun HashInputField(
                             }
                         }
                     }
+                } else {
+                    Spacer(Modifier.size(34.dp))
                 }
             }
             },
@@ -7381,10 +7566,6 @@ private fun HashInputField(
                 text = "Хеш $slot имеет неверный формат",
                 color = MaterialTheme.colorScheme.error
             )
-            progressMessage != null -> FullWidthFieldMessage(
-                text = progressMessage,
-                color = borderColor
-            )
         }
     }
 }
@@ -7394,7 +7575,7 @@ private fun hashStatusColor(status: String): Color {
     return when (status) {
         "ok" -> WDTTColors.connected
         "dead", "blocked", "auth_required" -> MaterialTheme.colorScheme.error
-        "full", "captcha", "solving_captcha", "limited", "network" -> WDTTColors.warning
+        "full", "captcha", "solving_captcha", "limited", "network", "access_required", "not_checked", "cooldown" -> WDTTColors.warning
         "checking" -> MaterialTheme.colorScheme.primary
         "pending" -> MaterialTheme.colorScheme.outline
         "cancelled" -> MaterialTheme.colorScheme.outline
@@ -7404,10 +7585,13 @@ private fun hashStatusColor(status: String): Color {
 
 private fun hashStatusLabel(status: String): String {
     return when (status) {
-        "ok" -> "живой"
-        "dead" -> "закрыт"
+        "ok" -> "проверен"
+        "dead" -> "недоступен"
         "blocked" -> "вход запрещён"
         "auth_required" -> "нужен вход"
+        "access_required" -> "обновить доступ"
+        "not_checked" -> "не проверен"
+        "cooldown" -> "пауза проверки"
         "full" -> "заполнен"
         "captcha" -> "капча"
         "solving_captcha" -> "решаем капчу"
@@ -7456,6 +7640,7 @@ private suspend fun solveHashCheckCaptcha(
 private suspend fun checkVkHashes(
     context: android.content.Context,
     hashes: List<Pair<Int, String>>,
+    profileIndex: Int,
     fingerprint: String,
     clientIds: String,
     customVkCredentialsEnabled: Boolean,
@@ -7467,9 +7652,46 @@ private suspend fun checkVkHashes(
     onUpdate: (Int, HashCheckResult) -> Unit
 ): Map<Int, HashCheckResult> = withContext(Dispatchers.IO) {
     if (hashes.isEmpty()) return@withContext emptyMap()
+    val profile = SettingsStore(context).localContinuationProfile(profileIndex)
+    if (com.wdtt.plus.vk.VkAuthorizedGateway.enabled(context, profile)) {
+        com.wdtt.plus.vk.VkAuthorizedGateway.observeHashSet(profile, hashes.map { it.second })
+        val results = linkedMapOf<Int, HashCheckResult>()
+        fun renderBatch(batch: org.json.JSONObject) {
+            val items = batch.optJSONObject("items") ?: org.json.JSONObject()
+            for ((index, pair) in hashes.withIndex()) {
+                val (slot, hash) = pair
+                val item = items.optJSONObject(com.wdtt.plus.vk.VkAuthorizedProtocol.hashKey(hash))
+                val result = if (item != null) {
+                    val code = item.optString("code")
+                    HashCheckResult(hash, com.wdtt.plus.vk.VkAuthorizedProtocol.previewStatus(code),
+                        if (code.isBlank()) "Соединение с сервером звонков ВК проверено. Передача трафика до вашего сервера проверяется при запуске VPN или прокси."
+                        else com.wdtt.plus.vk.VkAuthorizedProtocol.message(code), accountMode = true)
+                } else HashCheckResult(hash,
+                    if (batch.optBoolean("running") && batch.optInt("current") == index + 1) "checking" else "pending",
+                    "Ожидает проверки", accountMode = true)
+                results[slot] = result; onUpdate(slot, result)
+            }
+        }
+        val response = com.wdtt.plus.vk.VkAuthorizedGateway.request(context, profile, "check_batch",
+            org.json.JSONObject().put("hashes", org.json.JSONArray(hashes.map { it.second })), onProgress = ::renderBatch)
+        withContext(Dispatchers.Main) {
+            if (response.optString("code").isNotBlank()) {
+                val code = response.getString("code")
+                for ((slot, hash) in hashes) {
+                    val result = HashCheckResult(hash, com.wdtt.plus.vk.VkAuthorizedProtocol.previewStatus(code), com.wdtt.plus.vk.VkAuthorizedProtocol.message(code), accountMode = true)
+                    results[slot] = result; onUpdate(slot, result)
+                }
+            } else renderBatch(response)
+        }
+        return@withContext results
+    }
+
     if (customVkCredentialsEnabled && (!isValidVkClientId(customVkClientId) || customVkClientSecret.isBlank())) {
         error("Заполните Client ID и Client secret в настройках собственных резервных реквизитов")
     }
+    val checkPermit = com.wdtt.plus.HashCheckGate.acquire(context)
+    try {
+    val checkSettings = SettingsStore(context).tunnelProfileSnapshot(profileIndex)
     val binaryPath = context.applicationInfo.nativeLibraryDir + "/libclient.so"
     val command = mutableListOf(
         binaryPath,
@@ -7481,6 +7703,7 @@ private suspend fun checkVkHashes(
         "-device-id",
         SettingsStore(context).getOrCreateTunnelDeviceId()
     )
+    command += listOf("-turn-stream-first=${checkSettings.rtNetwork}", "-turn-sni", checkSettings.rtTurnSni)
     if (fingerprint.isNotBlank()) {
         command += listOf("-fingerprint", fingerprint)
     }
@@ -7518,7 +7741,10 @@ private suspend fun checkVkHashes(
     fun cleanupCheckProcess() {
         if (!cleanedUp.compareAndSet(false, true)) return
         if (process.isAlive) {
-            process.destroyForcibly()
+            process.destroy()
+            val until = android.os.SystemClock.elapsedRealtime() + 1_500
+            while (process.isAlive && android.os.SystemClock.elapsedRealtime() < until) Thread.sleep(50)
+            if (process.isAlive) process.destroyForcibly()
         }
         ManlCaptchaWebViewManager.cancelCaptcha()
         if (startedAutoWebView && !TunnelManager.running.value) {
@@ -7530,11 +7756,17 @@ private suspend fun checkVkHashes(
         CaptchaWebViewManager.onTunnelStart(context.applicationContext)
     }
 
-    val cancellationHandle = kotlinx.coroutines.currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-        if (cause != null) {
-            cleanupCheckProcess()
-        }
-    }
+    val ownerJob = kotlinx.coroutines.currentCoroutineContext()[Job]
+    // readLine is blocking: a completion callback alone cannot stop it during
+    // cancellation. This watcher closes the process while the job is cancelling.
+    val cancellationWatcher = Thread {
+        try {
+            while (process.isAlive) {
+                if (ownerJob?.isActive == false) { cleanupCheckProcess(); break }
+                Thread.sleep(100)
+            }
+        } catch (_: InterruptedException) { }
+    }.apply { isDaemon = true; start() }
 
     val killerThread = Thread {
         try {
@@ -7649,7 +7881,7 @@ private suspend fun checkVkHashes(
 
         process.waitFor()
     } finally {
-        cancellationHandle?.dispose()
+        cancellationWatcher.interrupt()
         killerThread.interrupt()
         cleanupCheckProcess()
     }
@@ -7659,13 +7891,15 @@ private suspend fun checkVkHashes(
         val fallbackStatus = if (timedOut.get()) "network" else "error"
         slot to (parsed[slot] ?: HashCheckResult(hash = hash, status = fallbackStatus, message = fallbackMessage))
     }
+    } finally { checkPermit.close() }
 }
 
 private fun hashStatusMessage(status: String): String {
     return when (status) {
-        "ok" -> "Хеш работает, TURN-креды получены"
+        "ok" -> "Соединение с сервером звонков ВК проверено. Передача трафика до вашего сервера проверяется при подключении."
         "dead" -> "Звонок не найден или закрыт"
-        "blocked" -> "Звонок существует, но в нём запрещён анонимный вход"
+        "blocked" -> "ВК отклонил анонимный вход по этой ссылке"
+        "auth_required" -> "ВК отклонил гостевой запрос. В параметрах соединения можно включить авторизованные звонки"
         "full" -> "Звонок существует, но сейчас в нём нет свободных мест"
         "captcha" -> "ВК запросил капчу, но решить её не удалось"
         "limited" -> "ВК временно ограничил запросы"

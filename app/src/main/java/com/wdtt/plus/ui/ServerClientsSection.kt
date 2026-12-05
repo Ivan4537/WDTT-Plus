@@ -144,6 +144,7 @@ private enum class ClientWizardStep {
     Hash,
     Ports,
     Password,
+    Limits,
     Confirm
 }
 
@@ -370,6 +371,7 @@ fun ServerClientsSection(
     var pendingAction by remember { mutableStateOf<PendingClientAction?>(null) }
     var expiryClient by remember { mutableStateOf<ServerClientInfo?>(null) }
     var qrData by remember { mutableStateOf<ClientQrData?>(null) }
+    var limitsClient by remember { mutableStateOf<ServerClientInfo?>(null) }
     var detailsClient by remember { mutableStateOf<ServerClientInfo?>(null) }
     var showServerTools by rememberSaveable { mutableStateOf(false) }
     var createdClient by remember { mutableStateOf<ServerClientInfo?>(null) }
@@ -835,13 +837,13 @@ fun ServerClientsSection(
                                                 TransferFiles.writeTransferText(
                                                     context,
                                                     WdttDocument.fileName(
-                                                        "WDTT-Plus-${selectedClient.safeFileName()}"
+                                                        "TARVIS-${selectedClient.safeFileName()}"
                                                     ),
                                                     link
                                                 )
                                             }
                                         }.onSuccess {
-                                            shareUri(context, it, WdttDocument.MIME_TYPE, "Передать подключение WDTT Plus")
+                                            shareUri(context, it, WdttDocument.MIME_TYPE, "Передать подключение TARVIS")
                                         }.onFailure {
                                             Toast.makeText(context, it.message ?: "Не удалось создать файл.", Toast.LENGTH_LONG).show()
                                         }
@@ -946,6 +948,8 @@ fun ServerClientsSection(
 
     if (showCreateWizard) {
         CreateClientWizardDialog(
+            limitsSupported = (state?.clientLimitsVersion ?: 0) >= 1,
+            directionalSupported = (state?.clientLimitsVersion ?: 0) >= 2,
             defaultPorts = state?.defaultPorts ?: defaultPorts.ifBlank { "56000,56001,9000" },
             existingPasswords = state?.clients?.map { it.password }.orEmpty().toSet(),
             mainPassword = mainPassword,
@@ -1006,7 +1010,7 @@ fun ServerClientsSection(
             targetPorts = current?.defaultPorts ?: defaultPorts,
             passwordConflict = current?.clients?.any { it.password == payload.password } == true,
             mainPasswordConflict = payload.password == mainPassword,
-            limitReached = current != null && current.passwordCount >= current.maxPasswords && current.expiredCount == 0,
+            limitReached = current != null && current.passwordCount >= current.maxPasswords,
             onDismiss = { pendingImport = null },
             onConfirm = {
                 pendingImport = null
@@ -1064,8 +1068,8 @@ fun ServerClientsSection(
             ClientTransferExportDialog(
                 client = client,
                 onDismiss = { exportClient = null },
-                onCopy = { copyText(context, "Перенос клиента WDTT Plus", transfer) },
-                onShare = { shareText(context, transfer, "Передать клиента WDTT Plus") },
+                onCopy = { copyText(context, "Перенос клиента TARVIS", transfer) },
+                onShare = { shareText(context, transfer, "Передать клиента TARVIS") },
                 onQr = {
                     scope.launch {
                         runCatching { withContext(Dispatchers.Default) { TransferFiles.createQrBitmap(context, transfer) } }
@@ -1083,14 +1087,14 @@ fun ServerClientsSection(
                     scope.launch {
                         runCatching {
                             withContext(Dispatchers.IO) {
-                                TransferFiles.writeTransferText(context, "WDTT-Plus-${client.safeFileName()}.wdtt-client", transfer)
+                                TransferFiles.writeTransferText(context, "TARVIS-${client.safeFileName()}.wdtt-client", transfer)
                             }
                         }.onSuccess {
                             shareUri(
                                 context,
                                 it,
                                 WdttDocument.LEGACY_CLIENT_MIME_TYPE,
-                                "Передать клиента WDTT Plus"
+                                "Передать клиента TARVIS"
                             )
                         }.onFailure { status = "Ошибка: ${it.message ?: "файл клиента не создан"}" }
                     }
@@ -1163,8 +1167,8 @@ fun ServerClientsSection(
             missingVkHashes = client.vkHash.isBlank(),
             noLinkText = "Не удалось создать ссылку. Проверьте адрес сервера и порты клиента.",
             onDismiss = { createdClient = null },
-            onCopyPassword = { copyText(context, "Пароль WDTT", client.password) },
-            onCopyLink = { link?.let { copyText(context, "Ссылка WDTT", it) } },
+            onCopyPassword = { copyText(context, "Пароль TARVIS", client.password) },
+            onCopyLink = { link?.let { copyText(context, "Ссылка TARVIS", it) } },
             onShare = { link?.let { shareText(context, it) } },
             onQr = {
                 link?.let { value ->
@@ -1184,11 +1188,11 @@ fun ServerClientsSection(
                             withContext(Dispatchers.IO) {
                                 TransferFiles.writeTransferText(
                                     context,
-                                    WdttDocument.fileName("WDTT-Plus-${client.safeFileName()}"),
+                                    WdttDocument.fileName("TARVIS-${client.safeFileName()}"),
                                     value
                                 )
                             }
-                        }.onSuccess { shareUri(context, it, WdttDocument.MIME_TYPE, "Передать подключение WDTT Plus") }
+                        }.onSuccess { shareUri(context, it, WdttDocument.MIME_TYPE, "Передать подключение TARVIS") }
                             .onFailure { Toast.makeText(context, it.message ?: "Не удалось создать файл.", Toast.LENGTH_LONG).show() }
                     }
                 }
@@ -1211,7 +1215,7 @@ fun ServerClientsSection(
             noLinkText = "Не удалось создать ссылку. Проверьте адрес сервера и порты клиента.",
             onDismiss = { importedClient = null },
             onCopyPassword = { copyText(context, "Пароль импортированного клиента", client.password) },
-            onCopyLink = { link?.let { copyText(context, "Ссылка WDTT", it) } },
+            onCopyLink = { link?.let { copyText(context, "Ссылка TARVIS", it) } },
             onShare = { link?.let { shareText(context, it) } },
             onQr = {
                 link?.let { value ->
@@ -1231,11 +1235,11 @@ fun ServerClientsSection(
                             withContext(Dispatchers.IO) {
                                 TransferFiles.writeTransferText(
                                     context,
-                                    WdttDocument.fileName("WDTT-Plus-${client.safeFileName()}"),
+                                    WdttDocument.fileName("TARVIS-${client.safeFileName()}"),
                                     value
                                 )
                             }
-                        }.onSuccess { shareUri(context, it, WdttDocument.MIME_TYPE, "Передать подключение WDTT Plus") }
+                        }.onSuccess { shareUri(context, it, WdttDocument.MIME_TYPE, "Передать подключение TARVIS") }
                             .onFailure { status = "Ошибка: ${it.message ?: "файл не создан"}" }
                     }
                 }
@@ -1256,8 +1260,8 @@ fun ServerClientsSection(
             missingVkHashes = client.vkHash.isBlank(),
             noLinkText = "Не удалось создать ссылку. Проверьте адрес сервера и порты клиента.",
             onDismiss = { changedPasswordClient = null },
-            onCopyPassword = { copyText(context, "Новый пароль WDTT", client.password) },
-            onCopyLink = { link?.let { copyText(context, "Новая ссылка WDTT", it) } },
+            onCopyPassword = { copyText(context, "Новый пароль TARVIS", client.password) },
+            onCopyLink = { link?.let { copyText(context, "Новая ссылка TARVIS", it) } },
             onShare = { link?.let { shareText(context, it) } },
             onQr = {
                 link?.let { value ->
@@ -1277,11 +1281,11 @@ fun ServerClientsSection(
                             withContext(Dispatchers.IO) {
                                 TransferFiles.writeTransferText(
                                     context,
-                                    WdttDocument.fileName("WDTT-Plus-${client.safeFileName()}"),
+                                    WdttDocument.fileName("TARVIS-${client.safeFileName()}"),
                                     value
                                 )
                             }
-                        }.onSuccess { shareUri(context, it, WdttDocument.MIME_TYPE, "Передать новое подключение WDTT Plus") }
+                        }.onSuccess { shareUri(context, it, WdttDocument.MIME_TYPE, "Передать новое подключение TARVIS") }
                             .onFailure { status = "Ошибка: ${it.message ?: "файл не создан"}" }
                     }
                 }
@@ -1298,13 +1302,21 @@ fun ServerClientsSection(
             sourceProfileName = sourceProfileName,
             busy = busy,
             onDismiss = { detailsClient = null },
+            onLimits = { limitsClient = client; detailsClient = null },
             onSave = { label, hash, ports ->
                 detailsClient = null
                 runDirect("Обновляю клиента...") {
-                    ServerAdminClient.updateClient(target, client.password, label, hash, ports)
+                    ServerAdminClient.updateClient(target, client.password, label, hash, ports, client.revision)
                 }
             }
         )
+    }
+
+    limitsClient?.let { client ->
+        ServerClientLimitsDialog(client, busy, onDismiss = { limitsClient = null }) { limits, reset ->
+            limitsClient = null
+            runDirect("Сохраняю квоту и скорость...") { ServerAdminClient.setClientLimits(target, client, limits, reset) }
+        }
     }
 
     if (showServerTools) {
@@ -1317,7 +1329,7 @@ fun ServerClientsSection(
                 onSaveNetwork = { dns, limit, ports, publicHost ->
                     showServerTools = false
                     runDirect("Обновляю настройки сервера...") {
-                        ServerAdminClient.updateSettings(target, dns, limit, ports, publicHost)
+                        ServerAdminClient.updateSettings(target, dns, limit, ports, publicHost, current.settingsRevision)
                     }
                 },
                 onRefreshIp = {
@@ -1326,7 +1338,8 @@ fun ServerClientsSection(
                 onCleanupExpired = {
                     pendingAction = PendingClientAction(
                         "Удаляю истёкшие доступы...",
-                        "Удалить ${current.expiredCount} истёкших доступов?",
+                        "Удалить ${current.clients.count { it.canCleanupExpired() }} истёкших доступов? " +
+                            "Будут удалены их статистика и история. Записи с будущей датой удаления сохранятся.",
                         "Удалить", true
                     ) { ServerAdminClient.cleanupExpired(target) }
                 },
@@ -1346,7 +1359,7 @@ fun ServerClientsSection(
                 },
                 onRestart = {
                     pendingAction = PendingClientAction(
-                        "Перезапускаю WDTT...",
+                        "Перезапускаю TARVIS...",
                         "Перезапустить wdtt.service? Все клиенты кратко отключатся.",
                         "Перезапуск", true
                     ) { ServerAdminClient.restart(target) }
@@ -1364,17 +1377,17 @@ fun ServerClientsSection(
             onShare = {
                 scope.launch {
                     val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-                    val fileName = "WDTT-Plus-QR-${qr.title.safeQrFileName()}-$stamp.png"
+                    val fileName = "TARVIS-QR-${qr.title.safeQrFileName()}-$stamp.png"
                     runCatching {
                         withContext(Dispatchers.IO) { TransferFiles.writeQrPng(context, fileName, qr.bitmap) }
-                    }.onSuccess { shareUri(context, it, "image/png", "Передать QR-код WDTT Plus") }
+                    }.onSuccess { shareUri(context, it, "image/png", "Передать QR-код TARVIS") }
                         .onFailure { Toast.makeText(context, it.message ?: "Не удалось поделиться QR.", Toast.LENGTH_LONG).show() }
                 }
             },
             onSave = {
                 scope.launch {
                     val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-                    val fileName = "WDTT-Plus-QR-${qr.title.safeQrFileName()}-$stamp.png"
+                    val fileName = "TARVIS-QR-${qr.title.safeQrFileName()}-$stamp.png"
                     runCatching {
                         withContext(Dispatchers.IO) {
                             TransferFiles.saveQrToGallery(context, fileName, qr.bitmap)
@@ -1464,6 +1477,8 @@ private fun ServerClientCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (client.limits.restricted) Text(client.limits.summary(), style = MaterialTheme.typography.bodySmall)
+            if (client.limits.exhausted) Text("Квота исчерпана", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             if (client.vkHash.isBlank()) {
                 Text(
                     "ВК-хеш не задан: доступ можно передать, но клиенту нужно добавить свой перед запуском.",
@@ -1828,6 +1843,7 @@ private fun ClientDetailsDialog(
     sourceProfileName: String,
     busy: Boolean,
     onDismiss: () -> Unit,
+    onLimits: () -> Unit,
     onSave: (String, String, String) -> Unit
 ) {
     val context = LocalContext.current
@@ -1874,15 +1890,18 @@ private fun ClientDetailsDialog(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        OutlinedButton(onClick = { copyText(context, "Пароль WDTT", client.password) }) { Text("Копировать пароль") }
-                                        OutlinedButton(onClick = { link?.let { copyText(context, "Ссылка WDTT", it) } }, enabled = link != null) { Text("Копировать ссылку") }
+                                        OutlinedButton(onClick = { copyText(context, "Пароль TARVIS", client.password) }) { Text("Копировать пароль") }
+                                        OutlinedButton(onClick = { link?.let { copyText(context, "Ссылка TARVIS", it) } }, enabled = link != null) { Text("Копировать ссылку") }
                                     }
-                                    InfoLine("Статус", when (client.status) { "active" -> "активен"; "deactivated" -> "отключён"; "expired" -> "истёк"; else -> client.status })
+                                    InfoLine("Статус", when (client.status) { "active" -> "активен"; "deactivated" -> "отключён"; "expired", "expired_retained" -> "истёк"; else -> client.status })
                                     InfoLine("Срок", formatExpiry(client.expiresAt))
                                     InfoLine("Порты", client.ports)
                                     InfoLine("ВК-хеш", client.vkHash.ifBlank { "не задан" })
                                     HorizontalDivider()
                                     TrafficPeriodBlock(client.traffic)
+                                    Text(client.limits.summary(), style = MaterialTheme.typography.bodySmall)
+                                    OutlinedButton(onClick = onLimits, enabled = !busy && client.limitsSupported) { Text("Трафик и скорость") }
+                                    if (!client.limitsSupported) Text("Для управления ограничениями обновите сервер.", style = MaterialTheme.typography.bodySmall)
                                 }
                                 ClientDetailsStep.Device -> {
                                     val device = client.device
@@ -1929,6 +1948,7 @@ private fun ClientDetailsDialog(
                                     }
                                 }
                                 ClientDetailsStep.Edit -> {
+                                    OutlinedButton(onClick = onLimits, enabled = !busy && client.limitsSupported) { Text("Трафик и скорость") }
                                     OutlinedTextField(
                                         value = label,
                                         onValueChange = { label = it.take(40) },
@@ -2150,15 +2170,17 @@ private fun ServerToolsDialog(
                                     }
                                 }
                                 ServerToolsStep.Maintenance -> {
+                                    val cleanableClients = state.clients.filter { it.canCleanupExpired() }
                                     Text("Обслуживание", fontWeight = FontWeight.Bold)
-                                    if (state.expiredCount > 0) {
-                                        Text("Истёкшие доступы", fontWeight = FontWeight.Bold)
-                                        state.clients.filter { it.status == "expired" }.take(12).forEach { client ->
+                                    Text("Окончание доступа сохраняет клиента для продления. Очистка удаляет записи, статистику и историю.", style = MaterialTheme.typography.bodySmall)
+                                    if (cleanableClients.isNotEmpty()) {
+                                        Text("Истёкшие доступы для очистки", fontWeight = FontWeight.Bold)
+                                        cleanableClients.take(12).forEach { client ->
                                             Text("• ${client.title} · ${client.maskedPassword().removePrefix("Пароль: ")}", style = MaterialTheme.typography.bodySmall)
                                         }
-                                        if (state.expiredCount > 12) Text("…и ещё ${state.expiredCount - 12}", style = MaterialTheme.typography.bodySmall)
+                                        if (cleanableClients.size > 12) Text("…и ещё ${cleanableClients.size - 12}", style = MaterialTheme.typography.bodySmall)
                                     }
-                                    OutlinedButton(onClick = onCleanupExpired, enabled = !busy && state.expiredCount > 0, modifier = Modifier.fillMaxWidth()) { Text("Истёкшие · ${state.expiredCount}") }
+                                    OutlinedButton(onClick = onCleanupExpired, enabled = !busy && cleanableClients.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Удалить истёкшие · ${cleanableClients.size}") }
                                     if (state.orphanDeviceCount > 0) {
                                         Text("Забытые устройства", fontWeight = FontWeight.Bold)
                                         state.orphanDevices.take(12).forEach { device ->
@@ -2173,7 +2195,7 @@ private fun ServerToolsDialog(
                                         enabled = !busy,
                                         modifier = Modifier.fillMaxWidth(),
                                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                                    ) { Text("Перезапустить WDTT") }
+                                    ) { Text("Перезапустить TARVIS") }
                                     Text("Перезапуск нужен только после обновления бинарника или системных параметров. Управление клиентами работает без него.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
@@ -2231,7 +2253,7 @@ private fun StatusChip(status: String) {
     val context = LocalContext.current
     val label = when (status) {
         "active" -> "Активен"
-        "expired" -> "Истёк"
+        "expired", "expired_retained" -> "Истёк"
         "deactivated" -> "Откл."
         else -> status.ifBlank { "?" }
     }
@@ -2241,13 +2263,13 @@ private fun StatusChip(status: String) {
         color = when (status) {
             "active" -> MaterialTheme.colorScheme.primaryContainer
             "deactivated" -> MaterialTheme.colorScheme.tertiaryContainer
-            "expired" -> MaterialTheme.colorScheme.errorContainer
+            "expired", "expired_retained" -> MaterialTheme.colorScheme.errorContainer
             else -> MaterialTheme.colorScheme.surfaceVariant
         },
         contentColor = when (status) {
             "active" -> MaterialTheme.colorScheme.onPrimaryContainer
             "deactivated" -> MaterialTheme.colorScheme.onTertiaryContainer
-            "expired" -> MaterialTheme.colorScheme.onErrorContainer
+            "expired", "expired_retained" -> MaterialTheme.colorScheme.onErrorContainer
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         },
         modifier = Modifier
@@ -2259,7 +2281,7 @@ private fun StatusChip(status: String) {
                 imageVector = when (status) {
                     "active" -> Icons.Default.CheckCircle
                     "deactivated" -> Icons.Default.PauseCircle
-                    "expired" -> Icons.Default.Close
+                    "expired", "expired_retained" -> Icons.Default.Close
                     else -> Icons.Default.CheckCircle
                 },
                 contentDescription = "Статус: $label",
@@ -2385,7 +2407,7 @@ private fun SwipeHint(
 }
 
 @Composable
-private fun DialogTitle(
+internal fun DialogTitle(
     title: String,
     onDismiss: () -> Unit,
     enabled: Boolean = true
@@ -2466,7 +2488,7 @@ private fun ClientTransferExportDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Клиент: ${client.displayName()}", fontWeight = FontWeight.Bold)
-                Text("Переносятся пароль, название, ВК-хеши, срок и состояние доступа.")
+                Text("Переносятся пароль, название, ВК-хеши, срок, состояние, квота с её расходом и скорость.")
                 Text(
                     "Не переносятся устройство, WireGuard-ключи, адрес, порты, трафик и история. На новом сервере используются его настройки, а устройство привяжется при первом подключении.",
                     style = MaterialTheme.typography.bodySmall,
@@ -2539,6 +2561,8 @@ private fun ClientImportConfirmDialog(
                 InfoLine("Пароль", "${payload.password.take(3)}••••${payload.password.takeLast(3)}")
                 InfoLine("Срок", formatExpiry(payload.expiresAt))
                 InfoLine("Состояние", if (payload.deactivated) "Отключён" else "Активен")
+                Text(payload.limits.summary(), style = MaterialTheme.typography.bodySmall)
+                Text("Расход квоты: ${com.wdtt.plus.limitNumber(payload.limits.usedBytes, 1_000_000_000)} ГБ", style = MaterialTheme.typography.bodySmall)
                 InfoLine("ВК-хеши", if (payload.vkHash.isBlank()) "не заданы" else "заданы")
                 HorizontalDivider()
                 InfoLine("Новый сервер", targetHost.ifBlank { "не определён" })
@@ -2633,6 +2657,8 @@ private fun ChangeClientPasswordDialog(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun CreateClientWizardDialog(
+    limitsSupported: Boolean,
+    directionalSupported: Boolean,
     defaultPorts: String,
     existingPasswords: Set<String>,
     mainPassword: String,
@@ -2640,6 +2666,13 @@ private fun CreateClientWizardDialog(
     onDismiss: () -> Unit,
     onCreate: (ServerClientCreateRequest) -> Unit
 ) {
+    var quota by rememberSaveable { mutableStateOf("0") }
+    var down by rememberSaveable { mutableStateOf("0") }
+    var up by rememberSaveable { mutableStateOf("0") }
+    var split by rememberSaveable { mutableStateOf(false) }
+    var quotaDown by rememberSaveable { mutableStateOf("0") }
+    var quotaUp by rememberSaveable { mutableStateOf("0") }
+    val limits = limitsFromInputs(quota, down, up, split, quotaDown, quotaUp)
     var step by rememberSaveable { mutableStateOf(ClientWizardStep.Days) }
     var days by rememberSaveable { mutableStateOf(30) }
     var label by rememberSaveable { mutableStateOf("") }
@@ -2782,7 +2815,12 @@ private fun CreateClientWizardDialog(
                                         }
                                     }
                                 }
+                                ClientWizardStep.Limits -> {
+                                    if (limitsSupported) ClientLimitFields(quota, down, up, { quota = it }, { down = it }, { up = it }, split, quotaDown, quotaUp, { split = it }, { quotaDown = it }, { quotaUp = it }, directionalSupported)
+                                    else Text("Трафик и скорость не ограничены. Для настройки ограничений обновите сервер.")
+                                }
                                 ClientWizardStep.Confirm -> {
+                                    Text(limits?.summary().orEmpty(), style = MaterialTheme.typography.bodySmall)
                                     Text("Проверка", fontWeight = FontWeight.Bold)
                                     Text("Срок: ${if (days == 0) "бессрочно" else "$days дн."}")
                                     Text("Название: ${label.ifBlank { "без имени" }}")
@@ -2812,7 +2850,7 @@ private fun CreateClientWizardDialog(
                 enabled = !busy &&
                     (step != ClientWizardStep.Hash || hashError == null) &&
                     (step != ClientWizardStep.Ports || portsValid) &&
-                    (step != ClientWizardStep.Password || passwordValid),
+                    (step != ClientWizardStep.Password || passwordValid) && limits != null,
                 onClick = {
                     if (step == ClientWizardStep.Confirm) {
                         onCreate(
@@ -2821,7 +2859,8 @@ private fun CreateClientWizardDialog(
                                 label = label,
                                 vkHash = vkHash,
                                 ports = effectivePorts,
-                                password = customPassword.takeUnless { useAutoPassword }
+                                password = customPassword.takeUnless { useAutoPassword },
+                                limits = requireNotNull(limits)
                             )
                         )
                     } else {
@@ -2951,7 +2990,7 @@ private fun ClientQrDialog(
                     }
                 }
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = "QR-код WDTT Plus", modifier = Modifier.fillMaxWidth())
+                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = "QR-код TARVIS", modifier = Modifier.fillMaxWidth())
                 }
                 Text(
                     if (missingVkHashes) {
@@ -3102,8 +3141,8 @@ private fun ServerClientInfo.matchesBindingFilter(filter: ClientBindingFilter): 
 private fun ServerClientInfo.matchesExpiryFilter(filter: ClientExpiryFilter, now: Long): Boolean =
     when (filter) {
         ClientExpiryFilter.All -> true
-        ClientExpiryFilter.Valid -> expiresAt <= 0 || expiresAt >= now
-        ClientExpiryFilter.Expired -> expiresAt > 0 && expiresAt < now
+        ClientExpiryFilter.Valid -> !com.wdtt.plus.isServerClientExpired(expiresAt, now)
+        ClientExpiryFilter.Expired -> com.wdtt.plus.isServerClientExpired(expiresAt, now)
         ClientExpiryFilter.Unlimited -> expiresAt <= 0
     }
 
@@ -3219,7 +3258,7 @@ private fun String.isPortsSpec(): Boolean {
     return parts.size == 3 && parts.all { it != null && it in 1..65535 }
 }
 
-private fun shareText(context: Context, text: String, title: String = "Передать подключение WDTT Plus") {
+private fun shareText(context: Context, text: String, title: String = "Передать подключение TARVIS") {
     val intent = Intent(Intent.ACTION_SEND).apply {
         type = "text/plain"
         putExtra(Intent.EXTRA_TEXT, text)

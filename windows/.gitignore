@@ -1,0 +1,15 @@
+**/bin/
+**/obj/
+artifacts/
+TestResults/
+.vs/
+__pycache__/
+*.py[cod]
+/docs/*
+!/docs/features.md
+!/docs/full-vpn.md
+!/docs/server-management.md
+
+/scripts/acceptance.ps1
+/installer/test-msi.ps1
+/installer/rollback-fixture.wxs

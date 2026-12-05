@@ -51,7 +51,9 @@ internal object VkHttp {
     }
 
     // Also exercised against a local fake server. No logging, interceptors or generic app proxy.
-    internal fun request(client: OkHttpClient, endpoint: String, fields: Map<String, String>): JSONObject {
+    internal fun request(client: OkHttpClient, endpoint: String, fields: Map<String, String>, allowEmptyHangup: Boolean = false): JSONObject {
+        require(!allowEmptyHangup || fields["method"] == "vchat.hangupConversation" &&
+            VkAuthorizedProtocol.sdkEndpoint(endpoint) == endpoint)
         val body = FormBody.Builder().apply { fields.forEach { (k, v) -> add(k, v) } }.build()
         val request = Request.Builder().url(endpoint).post(body)
             .header("Connection", "close").header("Cache-Control", "no-store").build()
@@ -59,7 +61,11 @@ internal object VkHttp {
             if (!response.isSuccessful) throw VkHttpFailure(response.code)
             val bytes = response.body?.byteStream()?.use { it.readBytesBounded() }
                 ?: throw IllegalStateException("Empty response")
-            return JSONObject(bytes.toString(Charsets.UTF_8))
+            val text = bytes.toString(Charsets.UTF_8)
+            // The official web client's exit beacon receives HTTP 200 with an
+            // empty body. Only this non-creation operation permits that response.
+            if (allowEmptyHangup && text.isBlank()) return JSONObject()
+            return JSONObject(text)
         }
     }
 

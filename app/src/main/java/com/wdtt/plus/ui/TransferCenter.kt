@@ -128,7 +128,7 @@ private fun ManagedProfileTransferExplanation(
                 "не переносит привязку к устройству.\n\n" +
                 "Откройте этот сервис под своим аккаунтом, выберите нужный профиль и " +
                 "воспользуйтесь сменой устройства. После подтверждения получите новую " +
-                "ссылку и откройте её в WDTT Plus на новом устройстве."
+                "ссылку и откройте её в TARVIS на новом устройстве."
         },
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -248,7 +248,7 @@ fun TransferCenterDialog(
                     cameraLauncher.launch(
                         ScanOptions()
                             .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                            .setPrompt("Наведите камеру на QR-код WDTT Plus")
+                            .setPrompt("Наведите камеру на QR-код TARVIS")
                             .setBeepEnabled(false)
                             .setCaptureActivity(QrCaptureActivity::class.java)
                             .setOrientationLocked(false)
@@ -299,12 +299,12 @@ fun TransferCenterDialog(
                             TransferFiles.writeTransferText(
                                 context,
                                 WdttDocument.fileName(
-                                    "WDTT-Plus-${activeProfileLabel.safeTransferFileName()}"
+                                    "TARVIS-${activeProfileLabel.safeTransferFileName()}"
                                 ),
                                 link
                             )
                         }
-                        shareUri(context, uri, WdttDocument.MIME_TYPE, "Передать подключение WDTT Plus")
+                        shareUri(context, uri, WdttDocument.MIME_TYPE, "Передать подключение TARVIS")
                     }
                 }
             }
@@ -366,13 +366,13 @@ fun TransferCenterDialog(
                         AdminExportAction.File -> {
                             val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
                             val uri = withContext(Dispatchers.IO) {
-                                TransferFiles.writeTransferText(context, "WDTT-Plus-admin-$stamp.wdtt-backup", encrypted)
+                                TransferFiles.writeTransferText(context, "TARVIS-admin-$stamp.wdtt-backup", encrypted)
                             }
                             shareUri(
                                 context,
                                 uri,
                                 WdttDocument.LEGACY_TRANSFER_MIME_TYPE,
-                                "Передать настройки WDTT Plus"
+                                "Передать настройки TARVIS"
                             )
                         }
                     }
@@ -389,17 +389,17 @@ fun TransferCenterDialog(
             onShare = {
                 runCatchingUi {
                     val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-                    val fileName = "WDTT-Plus-QR-${title.safeQrFileName()}-$stamp.png"
+                    val fileName = "TARVIS-QR-${title.safeQrFileName()}-$stamp.png"
                     val uri = withContext(Dispatchers.IO) {
                         TransferFiles.writeQrPng(context, fileName, bitmap)
                     }
-                    shareUri(context, uri, "image/png", "Передать QR-код WDTT Plus")
+                    shareUri(context, uri, "image/png", "Передать QR-код TARVIS")
                 }
             },
             onSave = {
                 scope.launch {
                     val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-                    val fileName = "WDTT-Plus-QR-${title.safeQrFileName()}-$stamp.png"
+                    val fileName = "TARVIS-QR-${title.safeQrFileName()}-$stamp.png"
                     runCatching {
                         withContext(Dispatchers.IO) {
                             TransferFiles.saveQrToGallery(context, fileName, bitmap)
@@ -436,7 +436,7 @@ fun AdminImportDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (decrypted == null) {
-                    Text("Источник: WDTT Plus ${preview?.sourceVersion ?: "?"}. Для расшифровки введите пароль, заданный при передаче.")
+                    Text("Источник: TARVIS ${preview?.sourceVersion ?: "?"}. Для расшифровки введите пароль, заданный при передаче.")
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it; error = null },
@@ -559,7 +559,7 @@ private fun QrDisplayDialog(
                         Icon(Icons.Default.Close, contentDescription = "Закрыть", modifier = Modifier.size(20.dp))
                     }
                 }
-                Image(bitmap = bitmap.asImageBitmap(), contentDescription = "QR-код WDTT Plus", modifier = Modifier.fillMaxWidth())
+                Image(bitmap = bitmap.asImageBitmap(), contentDescription = "QR-код TARVIS", modifier = Modifier.fillMaxWidth())
                 Text("QR содержит секретные данные. Не публикуйте изображение.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -609,7 +609,7 @@ private fun shareText(context: Context, text: String) {
         type = "text/plain"
         putExtra(Intent.EXTRA_TEXT, text)
     }
-    context.startActivity(Intent.createChooser(intent, "Передать подключение WDTT Plus"))
+    context.startActivity(Intent.createChooser(intent, "Передать подключение TARVIS"))
 }
 
 private fun String.safeQrFileName(): String =

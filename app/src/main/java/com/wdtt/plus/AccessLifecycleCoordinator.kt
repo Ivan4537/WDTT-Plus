@@ -68,11 +68,13 @@ object AccessLifecycleCoordinator {
             )
         }
         return profileLocks[profile].withLock {
-            val current = store.accessLifecycleForProfile(profile)
+            var current = store.accessLifecycleForProfile(profile)
             val currentNow = System.currentTimeMillis()
             if (!current.capability.available) return@withLock AccessLifecycleRefreshResult.Unmanaged
             if (current.status?.continuationAvailable != false) {
                 syncPendingProfileValues(appContext, store, profile, current.capability)
+                current = store.accessLifecycleForProfile(profile)
+                if (!current.capability.available) return@withLock AccessLifecycleRefreshResult.Unmanaged
             }
             if (
                 !force &&
@@ -104,7 +106,9 @@ object AccessLifecycleCoordinator {
                     exchange = received.exchange ?: current.capability.exchange,
                 )
                 if (effectiveCapability != current.capability) {
-                    store.saveRemoteAccessCapability(effectiveCapability, profile)
+                    if (!store.saveRemoteAccessCapability(
+                            effectiveCapability, profile, expectedCapability = current.capability,
+                        )) return@withLock AccessLifecycleRefreshResult.Unmanaged
                 }
                 val effectiveCurrent = current.copy(capability = effectiveCapability)
                 // Статус доступа самодостаточен: сохраняем его даже если отдельное
@@ -365,32 +369,34 @@ object AccessLifecycleCoordinator {
             .distinct()
             .take(4)
         val store = SettingsStore(context.applicationContext)
-        val current = store.accessLifecycleForProfile(profile)
-        val exchange = current.capability.exchange
-        if (
-            !current.capability.available ||
-            !exchange.submitAvailable ||
-            exchange.submitToken.isBlank()
-        ) {
-            return false
+        return profileLocks[profile].withLock {
+            val current = store.accessLifecycleForProfile(profile)
+            val exchange = current.capability.exchange
+            if (
+                !current.capability.available ||
+                !exchange.submitAvailable ||
+                exchange.submitToken.isBlank()
+            ) {
+                return@withLock false
+            }
+            store.markProfileValuesSyncPending(profile)
+            val updatedExchange = AccessLifecycleGateway.submitProfileValues(
+                context = context.applicationContext,
+                capability = current.capability,
+                token = exchange.submitToken,
+                device = store.getOrCreateConnectDeviceId(),
+                client = BuildConfig.VERSION_NAME,
+                system = Build.VERSION.RELEASE.orEmpty(),
+                timezone = TimeZone.getDefault().id,
+                values = cleaned,
+            )
+            return@withLock store.saveRemoteAccessCapability(
+                current.capability.copy(exchange = updatedExchange),
+                profile,
+                expectedCapability = current.capability,
+                syncedValues = cleaned,
+            )
         }
-        store.markProfileValuesSyncPending(profile)
-        val updatedExchange = AccessLifecycleGateway.submitProfileValues(
-            context = context.applicationContext,
-            capability = current.capability,
-            token = exchange.submitToken,
-            device = store.getOrCreateConnectDeviceId(),
-            client = BuildConfig.VERSION_NAME,
-            system = Build.VERSION.RELEASE.orEmpty(),
-            timezone = TimeZone.getDefault().id,
-            values = cleaned,
-        )
-        store.saveRemoteAccessCapability(
-            current.capability.copy(exchange = updatedExchange),
-            profile,
-        )
-        store.clearProfileValuesSyncPending(profile)
-        return true
     }
 
     suspend fun restoreProfileValues(
@@ -404,13 +410,9 @@ object AccessLifecycleCoordinator {
         return profileLocks[profile].withLock {
             val current = store.accessLifecycleForProfile(profile)
             require(
-                current.capability.available &&
-                    expectedCapability.available &&
-                    current.capability.key == expectedCapability.key &&
-                    current.capability.url == expectedCapability.url &&
-                    current.capability.binding == expectedCapability.binding
+                current.capability.permitsSameAction(expectedCapability)
             ) {
-                "Сохранённые данные относятся к другому профилю."
+                "Профиль или доступное действие изменились. Повторите выбор способа."
             }
             val exchange = current.capability.exchange
             require(
@@ -438,7 +440,7 @@ object AccessLifecycleCoordinator {
                 context = appContext,
             )
             require(delivery.kind == RemoteDocumentKind.UPDATE) {
-                "WDTT Plus вернул неподходящее обновление профиля."
+                "TARVIS вернул неподходящее обновление профиля."
             }
             require(
                 current.capability.binding.isNotBlank() &&
@@ -455,8 +457,8 @@ object AccessLifecycleCoordinator {
                 ),
                 delivery = delivery,
                 isBoundUpdate = true,
+                clearValuesSyncPending = true,
             ) ?: throw IllegalStateException("Не удалось применить обновление профиля.")
-            store.clearProfileValuesSyncPending(profile)
             requestTunnelProfileRuntimeUpdate(profile)
             applied
         }
@@ -491,9 +493,11 @@ object AccessLifecycleCoordinator {
             store.saveRemoteAccessCapability(
                 capability.copy(exchange = updatedExchange),
                 profile,
+                expectedCapability = capability,
+                syncedValues = values,
             )
-        }.onSuccess {
-            store.clearProfileValuesSyncPending(profile)
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
         }
     }
 
@@ -516,7 +520,7 @@ object AccessLifecycleCoordinator {
             context = appContext,
         )
         require(delivery.kind == RemoteDocumentKind.UPDATE) {
-            "WDTT Plus вернул неподходящее обновление профиля."
+            "TARVIS вернул неподходящее обновление профиля."
         }
         val binding = store.remoteAccessBindingForProfile(profile)
         require(binding.isNotBlank() && delivery.binding == binding) {

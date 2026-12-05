@@ -13,14 +13,15 @@ const (
 )
 
 type clientTransferPayload struct {
-	Format      string `json:"format"`
-	Version     int    `json:"version"`
-	CreatedAt   int64  `json:"created_at"`
-	Password    string `json:"password"`
-	Label       string `json:"label,omitempty"`
-	VkHash      string `json:"vk_hash,omitempty"`
-	ExpiresAt   int64  `json:"expires_at"`
-	Deactivated bool   `json:"deactivated"`
+	Limits      *ClientLimits `json:"limits,omitempty"`
+	Format      string        `json:"format"`
+	Version     int           `json:"version"`
+	CreatedAt   int64         `json:"created_at"`
+	Password    string        `json:"password"`
+	Label       string        `json:"label,omitempty"`
+	VkHash      string        `json:"vk_hash,omitempty"`
+	ExpiresAt   int64         `json:"expires_at"`
+	Deactivated bool          `json:"deactivated"`
 }
 
 func encodeClientTransfer(password string, entry *PasswordEntry) (string, error) {
@@ -40,6 +41,14 @@ func encodeClientTransfer(password string, entry *PasswordEntry) (string, error)
 		VkHash:      strings.TrimSpace(entry.VkHash),
 		ExpiresAt:   entry.ExpiresAt,
 		Deactivated: entry.IsDeactivated,
+	}
+	if entry.Limits.split() || entry.Limits.DownloadUsedBytes != 0 || entry.Limits.UploadUsedBytes != 0 || entry.Limits.DownloadQuotaBytes != 0 || entry.Limits.UploadQuotaBytes != 0 || entry.Limits.QuotaBytes != 0 || entry.Limits.DownloadKbps != 0 || entry.Limits.UploadKbps != 0 || entry.Limits.UsedBytes != 0 || entry.Limits.QuotaHeld {
+		limits := entry.Limits
+		limits.Events = nil
+		payload.Version, payload.Limits = 2, &limits
+		if limits.split() || limits.DownloadUsedBytes != 0 || limits.UploadUsedBytes != 0 || limits.DownloadQuotaBytes != 0 || limits.UploadQuotaBytes != 0 {
+			payload.Version = 3
+		}
 	}
 	if payload.VkHash != "" {
 		normalized, err := normalizeTransferVKHashes(payload.VkHash)
@@ -63,8 +72,19 @@ func decodeClientTransfer(value string) (clientTransferPayload, error) {
 	if payload.Format != clientTransferFormat {
 		return payload, errors.New("это не перенос клиента WDTT Plus")
 	}
-	if payload.Version != clientTransferVersion {
+	if payload.Version != clientTransferVersion && payload.Version != 2 && payload.Version != 3 {
 		return payload, errors.New("версия переноса клиента не поддерживается")
+	}
+	if payload.Version >= 2 && payload.Limits == nil {
+		return payload, errors.New("в переносе отсутствуют ограничения клиента")
+	}
+	if payload.Limits != nil {
+		if clientStateVersion(*payload.Limits) == 2 && payload.Version < 3 {
+			return payload, errors.New("направленные квоты требуют версию переноса 3")
+		}
+		if err := payload.Limits.validate(); err != nil {
+			return payload, err
+		}
 	}
 	password, err := normalizeClientPassword(payload.Password)
 	if err != nil {
@@ -102,4 +122,15 @@ func normalizeTransferVKHashes(value string) (string, error) {
 		}
 	}
 	return normalized, nil
+}
+
+func transferClientLimits(payload clientTransferPayload) ClientLimits {
+	if payload.Limits == nil {
+		return ClientLimits{}
+	}
+	limits := *payload.Limits
+	limits.checkpoint()
+	limits.Revision = 0
+	limits.Events = nil
+	return limits
 }

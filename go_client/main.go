@@ -12,8 +12,12 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
+	"runtime"
+
+	"golang.zx2c4.com/wireguard/conn"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,12 +33,13 @@ type CaptchaResult struct {
 const startupConfigPrefix = "START_CONFIG|"
 
 type nativeStartupSecrets struct {
-	VKHashes             string `json:"vk_hashes"`
-	ConnectionPassword   string `json:"connection_password"`
-	CustomVKClientID     string `json:"custom_vk_client_id"`
-	CustomVKClientSecret string `json:"custom_vk_client_secret"`
-	SocksUsername        string `json:"socks_username,omitempty"`
-	SocksPassword        string `json:"socks_password,omitempty"`
+	VKHashes             string         `json:"vk_hashes"`
+	ConnectionPassword   string         `json:"connection_password"`
+	CustomVKClientID     string         `json:"custom_vk_client_id"`
+	CustomVKClientSecret string         `json:"custom_vk_client_secret"`
+	SocksUsername        string         `json:"socks_username,omitempty"`
+	SocksPassword        string         `json:"socks_password,omitempty"`
+	Routing              *systemRouting `json:"routing,omitempty"`
 }
 
 type nativeStartupConfigResult struct {
@@ -43,13 +48,17 @@ type nativeStartupConfigResult struct {
 }
 
 func decodeNativeStartupSecrets(payload string) (nativeStartupSecrets, error) {
-	const maxEncodedStartupConfig = 32 * 1024
+	const maxStartupConfigBytes = 32 * 1024
+	maxEncodedStartupConfig := base64.RawURLEncoding.EncodedLen(maxStartupConfigBytes)
 	if payload == "" || len(payload) > maxEncodedStartupConfig {
 		return nativeStartupSecrets{}, fmt.Errorf("invalid startup config size")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(payload)
 	if err != nil {
 		return nativeStartupSecrets{}, fmt.Errorf("decode startup config: %w", err)
+	}
+	if len(raw) > maxStartupConfigBytes {
+		return nativeStartupSecrets{}, fmt.Errorf("invalid startup config size")
 	}
 	var secrets nativeStartupSecrets
 	if err := json.Unmarshal(raw, &secrets); err != nil {
@@ -119,31 +128,81 @@ func normalizeBooleanFlagArgs(args []string, flagName string) []string {
 	return result
 }
 
-func runHashChecks(ctx context.Context, hashes []string) {
+func runHashChecks(ctx context.Context, hashes []string, streamOnly bool, sni string) {
+	runHashChecksUsing(ctx, hashes, streamOnly, sni, GetCreds, probeHashTURN)
+}
+
+func runHashChecksUsing(ctx context.Context, hashes []string, streamOnly bool, sni string,
+	fetch func(context.Context, string, int) (string, string, []string, error),
+	probe func(context.Context, hashTURNProbeInput) (string, error),
+) {
+	if len(hashes) > 4 {
+		hashes = hashes[:4]
+	}
 	log.Printf("[CHECK] Проверка VK-хешей: %d", len(hashes))
+	var sharedErr error
 	for i, hash := range hashes {
-		fmt.Printf("HASH_CHECK_START|%d|%s\n", i+1, hash)
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+		printPlatformHashCheckStart(i+1, hash)
 		checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		_, _, turnURLs, err := GetCreds(checkCtx, hash, 9000+i)
+		var user, pass string
+		var turnURLs []string
+		err := sharedErr
+		if err == nil {
+			user, pass, turnURLs, err = fetch(checkCtx, hash, (i+1)*100)
+		}
+		path := ""
+		if err == nil {
+			path, err = probe(checkCtx, hashTURNProbeInput{Username: user, Password: pass, Addresses: turnURLs, StreamFirst: streamOnly, SNI: sni})
+		}
 		cancel()
 
 		status, message := classifyHashCheckError(err)
 		if err == nil {
 			status = "ok"
-			message = fmt.Sprintf("TURN urls=%d", len(turnURLs))
+			message = "Соединение с ВК проверено (" + path + "). Передача трафика до вашего сервера проверяется при подключении VPN или прокси."
+		} else if code := hashTURNCode(err); strings.HasPrefix(code, "TURN_") {
+			var probe *hashTURNError
+			if errors.As(err, &probe) {
+				status = "network"
+				message = "ВК выдал данные подключения, но соединение с TURN не подтверждено. Хеш не помечен закрытым. Повторите проверку позже."
+				if probe.code == "TURN_LIMIT" {
+					status = "limited"
+					message = "Сервер звонков временно ограничил подключения. Подождите и повторите проверку."
+				}
+			}
 		}
-		fmt.Printf("HASH_CHECK|%d|%s|%s|%s\n", i+1, hash, status, sanitizeHashCheckMessage(message))
+		if status == "limited" || status == "captcha" || authorizedVKNeedsAction(err) {
+			sharedErr = err
+		}
+		printPlatformHashCheck(i+1, hash, status, sanitizeHashCheckMessage(message))
 	}
 }
 
 func classifyHashCheckError(err error) (string, string) {
+	if status, message, ok := classifyAuthorizedVKError(err); ok {
+		return status, message
+	}
 	if err == nil {
 		return "ok", ""
 	}
 	text := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(text, "error_code:9005") || strings.Contains(text, "call requires auth"):
-		return "auth_required", "Звонок требует входа в ВК и не подходит для подключения"
+	case strings.Contains(text, "error_code:9005") || strings.Contains(text, "error_code:960") || strings.Contains(text, "call requires auth"):
+		code := ""
+		for _, candidate := range []string{"960", "9005"} {
+			if strings.Contains(text, "error_code:"+candidate) {
+				code = " (код " + candidate + ")"
+				break
+			}
+		}
+		return "auth_required", "VK требует вход" + code + "; настройка звонка может разрешать анонимный вход"
 	case strings.Contains(text, "captcha_required") || strings.Contains(text, "captcha_wait_required"):
 		return "captcha", "VK просит капчу"
 	case strings.Contains(text, "invalid_join_link") ||
@@ -155,7 +214,7 @@ func classifyHashCheckError(err error) (string, string) {
 		strings.Contains(text, "error_code:9008"):
 		return "dead", "Звонок не найден или закрыт"
 	case strings.Contains(text, "anon_blocked") || strings.Contains(text, "anonymous join is disabled"):
-		return "blocked", "В звонке запрещён анонимный вход"
+		return "blocked", "VK отклонил анонимный вход по этой ссылке"
 	case strings.Contains(text, "call_full") || strings.Contains(text, "call is full"):
 		return "full", "В звонке сейчас нет свободных мест"
 	case strings.Contains(text, "flood") || strings.Contains(text, "rate limit") || strings.Contains(text, "error_code:29"):
@@ -173,7 +232,11 @@ func sanitizeHashCheckMessage(message string) string {
 	message = strings.ReplaceAll(message, "\r", " ")
 	message = strings.ReplaceAll(message, "|", "/")
 	if len(message) > 180 {
-		return message[:180]
+		end := 180
+		for end > 0 && message[end]&0xc0 == 0x80 {
+			end--
+		}
+		return message[:end]
 	}
 	return message
 }
@@ -254,14 +317,32 @@ func enqueueCaptchaResult(result CaptchaResult) {
 	}
 }
 
+// The Windows service sends this only after it has secured the active private hotspot.
+var activateMobileHost = make(chan struct{}, 1)
+
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--sharing-guard" {
+		if runSharingGuard() != nil {
+			fmt.Fprintln(os.Stderr, "SHARING_GUARD_V1|failed")
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stdout, "SHARING_GUARD_V1|ok")
+		return
+	}
+	if printRuntimeInfo() {
+		return
+	}
+	if runTURNCheckCLI() {
+		return
+	}
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+	configurePlatformLogs()
 	os.Args = normalizeBooleanFlagArgs(os.Args, "-vkcalls-preflight")
 	os.Args = normalizeBooleanFlagArgs(os.Args, "-turn-stream-first")
 	os.Args = normalizeBooleanFlagArgs(os.Args, "-rt-masque")
 	os.Args = normalizeBooleanFlagArgs(os.Args, "-rt-masque-accept-tos")
 
-	setupGlobalResolver()
+	setupPlatformNetwork()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -274,7 +355,18 @@ func main() {
 	var pauseFlag int32
 	var activeDispatcher atomic.Pointer[Dispatcher]
 	var transportLifecycleMu sync.Mutex
-	deviceSleeping := false
+	transportSleeping := false
+	var transportSleepTimer *time.Timer
+	var transportSleepGeneration uint64
+	// Called only with transportLifecycleMu held. A stale timer must never
+	// put a woken device or an explicitly held connection back to sleep.
+	cancelTransportSleepTimer := func() {
+		transportSleepGeneration++
+		if transportSleepTimer != nil {
+			transportSleepTimer.Stop()
+			transportSleepTimer = nil
+		}
+	}
 	startupConfigCh := make(chan nativeStartupConfigResult, 1)
 
 	var connectionController atomic.Pointer[connectionPolicy]
@@ -287,11 +379,27 @@ func main() {
 		scanner.Buffer(make([]byte, 4096), 48*1024)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
-			if controller := connectionController.Load(); controller != nil {
+			if acceptAuthorizedVKResult(line) {
+				continue
+			}
+			deviceSleepCommand := line == "DEVICE_SLEEP" || line == "DEVICE_SLEEP_HOLD" ||
+				line == "DEVICE_SLEEP_STARTUP" || line == "DEVICE_WAKE"
+			if controller := connectionController.Load(); controller != nil && !deviceSleepCommand {
 				controller.command(line)
 			}
 			switch {
-			case line == "CONNECTION_NETWORK" || line == "CONNECTION_OFFLINE" || line == "CONNECTION_ONLINE":
+			case runtime.GOOS == "windows" && line == "MOBILE_HOST_ACTIVATE":
+				select {
+				case activateMobileHost <- struct{}{}:
+				default:
+				}
+			case line == "CONNECTION_NETWORK" || line == "CONNECTION_OFFLINE":
+			case line == "CONNECTION_ONLINE" || line == "CONNECTION_RECOVERED":
+				transportLifecycleMu.Lock()
+				if dispatcher := activeDispatcher.Load(); dispatcher != nil && !transportSleeping {
+					dispatcher.noteDeviceWake(time.Now())
+				}
+				transportLifecycleMu.Unlock()
 			case strings.HasPrefix(line, startupConfigPrefix):
 				secrets, err := decodeNativeStartupSecrets(strings.TrimPrefix(line, startupConfigPrefix))
 				select {
@@ -307,15 +415,51 @@ func main() {
 				atomic.StoreInt32(&pauseFlag, 0)
 			case line == "DEVICE_SLEEP":
 				transportLifecycleMu.Lock()
-				deviceSleeping = true
+				cancelTransportSleepTimer()
+				connectionController.Load().command(line)
+				transportSleeping = true
 				if dispatcher := activeDispatcher.Load(); dispatcher != nil {
 					dispatcher.noteDeviceSleep()
 				}
 				transportLifecycleMu.Unlock()
 				log.Printf("[STDIN] Экран выключен, контроль сетевых тайм-аутов приостановлен")
+			case line == "DEVICE_SLEEP_HOLD" || line == "DEVICE_SLEEP_STARTUP":
+				transportLifecycleMu.Lock()
+				cancelTransportSleepTimer()
+				connectionController.Load().command(line)
+				wasSleeping := transportSleeping
+				transportSleeping = false
+				if dispatcher := activeDispatcher.Load(); dispatcher != nil && wasSleeping {
+					dispatcher.noteDeviceWake(time.Now())
+				}
+				if line == "DEVICE_SLEEP_STARTUP" {
+					generation := transportSleepGeneration
+					transportSleepTimer = time.AfterFunc(connectionScreenOffStartupWindow, func() {
+						transportLifecycleMu.Lock()
+						defer transportLifecycleMu.Unlock()
+						if generation != transportSleepGeneration {
+							return
+						}
+						transportSleepTimer = nil
+						transportSleeping = true
+						connectionController.Load().command("DEVICE_SLEEP")
+						if dispatcher := activeDispatcher.Load(); dispatcher != nil {
+							dispatcher.noteDeviceSleep()
+						}
+						log.Print("[STDIN] Окно запуска во сне завершено; обычная политика сна восстановлена")
+					})
+				}
+				transportLifecycleMu.Unlock()
+				if line == "DEVICE_SLEEP_STARTUP" {
+					log.Print("[STDIN] Экран выключен; короткое окно запуска транспорта без постоянного удержания")
+				} else {
+					log.Print("[STDIN] Экран выключен; удержание и восстановление каналов продолжаются")
+				}
 			case line == "DEVICE_WAKE":
 				transportLifecycleMu.Lock()
-				deviceSleeping = false
+				cancelTransportSleepTimer()
+				connectionController.Load().command(line)
+				transportSleeping = false
 				if dispatcher := activeDispatcher.Load(); dispatcher != nil {
 					dispatcher.noteDeviceWake(time.Now())
 				}
@@ -392,6 +536,7 @@ func main() {
 				log.Printf("[STDIN] Неизвестная команда проигнорирована")
 			}
 		}
+		platformStdinClosed(cancel)
 	}()
 
 	ppid := os.Getppid()
@@ -429,6 +574,7 @@ func main() {
 	transportSessionFlag := flag.String("transport-session", "", "поколение текущего запуска транспорта")
 	connPassword := flag.String("password", "", "пароль подключения")
 	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
+	vkAuthorized := flag.Bool("vk-authorized", false, "получать TURN через локальную авторизованную сессию Android")
 	vkCallsPreflight := flag.Bool("vkcalls-preflight", true, "пробовать VKCalls до captcha-цепочки")
 	connectionUDPBackoff := flag.Int("connection-udp-backoff", 0, "пауза после недавнего отказа UDP, секунды")
 	turnStreamFirst := flag.Bool(
@@ -497,7 +643,16 @@ func main() {
 			return
 		}
 	}
+	if err := preparePlatformNetwork(*checkHashes); err != nil {
+		log.Fatal("[UNDERLAY] Physical network unavailable")
+	}
+	if err := configurePlatformRouting(startupSecrets.Routing); err != nil {
+		log.Fatal("VPN_ERROR|routing")
+	}
 	normalizedClientMode := strings.ToLower(strings.TrimSpace(*clientMode))
+	if err := validatePlatformMode(normalizedClientMode, *checkHashes); err != nil {
+		log.Fatal(err)
+	}
 	if normalizedClientMode != "vpn" && normalizedClientMode != "auto" && normalizedClientMode != "socks5" && normalizedClientMode != "http" {
 		log.Fatal("[КЛИЕНТ] Режим должен быть vpn, auto, socks5 или http")
 	}
@@ -528,6 +683,7 @@ func main() {
 	}
 	activeCaptchaMode := setCaptchaMode(*captchaMode)
 	setVKCallsPreflight(*vkCallsPreflight)
+	authorizedVKEnabled.Store(*vkAuthorized)
 	normalizedTurnSNI, turnSNIErr := normalizeTURNFrontSNI(*turnSNI)
 	if turnSNIErr != nil {
 		log.Fatalf("[КЛИЕНТ] Некорректный TURN SNI: %v", turnSNIErr)
@@ -559,7 +715,7 @@ func main() {
 	if *clientIdsFlag != "" {
 		SetActiveClientIds(*clientIdsFlag)
 	}
-	if customClientID != "" || customClientSecret != "" {
+	if !authorizedVKEnabled.Load() && (customClientID != "" || customClientSecret != "") {
 		if err := SetCustomVKCredentials(customClientID, customClientSecret); err != nil {
 			log.Fatalf("[КЛИЕНТ] Некорректные пользовательские реквизиты VK: %v", err)
 		}
@@ -572,7 +728,7 @@ func main() {
 
 	if *checkHashes {
 		SetHashCheckMode(true)
-		runHashChecks(ctx, hashes)
+		runHashChecks(ctx, hashes, *turnStreamFirst, normalizedTurnSNI)
 		return
 	}
 
@@ -604,9 +760,8 @@ func main() {
 	}
 
 	// Лимит воркеров
-	maxWorkers := 108
-	if *numW > maxWorkers {
-		*numW = maxWorkers
+	if *numW > maxClientWorkers {
+		*numW = maxClientWorkers
 	}
 	if *numW < workersPerGroup {
 		*numW = workersPerGroup
@@ -655,7 +810,7 @@ func main() {
 		tp.Auto.configure("", *turnStreamFirst)
 		tp.Auto.deferUDP(time.Duration(max(0, min(300, *connectionUDPBackoff))) * time.Second)
 		transportLifecycleMu.Lock()
-		if deviceSleeping {
+		if transportSleeping {
 			tp.Auto.command("DEVICE_SLEEP")
 		}
 		if atomic.LoadInt32(&pauseFlag) != 0 {
@@ -732,11 +887,22 @@ func main() {
 	}()
 	go stats.RunLoop(shutdownCh)
 
-	disp := NewDispatcher(ctx, localConn, stats, *experiment)
+	var localPackets relayPacketIO = localConn
+	var wireguardBind conn.Bind
+	// Keep the selected port reserved for the advertised endpoint. On Windows
+	// the peer lives inside this process; exchanging these packets needs no OS routing.
+	if addr, parseErr := netip.ParseAddrPort(localConn.LocalAddr().String()); runtime.GOOS == "windows" && parseErr == nil && addr.Addr().IsLoopback() {
+		relay := newEmbeddedRelay(ctx, addr)
+		localPackets, wireguardBind = relay, relay
+	} else {
+		wireguardBind = conn.NewDefaultBind()
+	}
+	disp := NewDispatcher(ctx, localPackets, stats, *experiment)
+	configurePlatformTelemetry(disp, *numW)
 	disp.setUnansweredUserTrafficHealthEnabled(normalizedClientMode == "vpn")
 	transportLifecycleMu.Lock()
 	activeDispatcher.Store(disp)
-	if deviceSleeping {
+	if transportSleeping {
 		disp.noteDeviceSleep()
 	}
 	transportLifecycleMu.Unlock()
@@ -764,7 +930,7 @@ func main() {
 				finalConf = strings.Join(newLines, "\n")
 			}
 			if normalizedClientMode == "auto" || normalizedClientMode == "socks5" || normalizedClientMode == "http" {
-				wgDevice, tunnelNetwork, err := startSocksWireGuard(finalConf)
+				wgDevice, tunnelNetwork, err := startSocksWireGuard(finalConf, wireguardBind, stats)
 				if err != nil {
 					log.Printf("PROXY_ERROR|Не удалось запустить userspace WireGuard: %v", err)
 					cancel()
@@ -815,16 +981,9 @@ func main() {
 				}
 				return
 			}
-			fmt.Println()
-			fmt.Println("╔══════════════ WireGuard Конфиг ══════════════╗")
-			for _, line := range strings.Split(finalConf, "\n") {
-				fmt.Printf("║ %-44s ║\n", line)
-			}
-			fmt.Println("╚══════════════════════════════════════════════╝")
-			if err := os.WriteFile("wg-turn.conf", []byte(finalConf+"\n"), 0600); err != nil {
-				log.Printf("[КОНФИГ] Ошибка сохранения: %v", err)
-			} else {
-				log.Println("[КОНФИГ] Сохранён в wg-turn.conf")
+			if err := runPlatformVPN(ctx, finalConf, localConn.LocalAddr().String(), wireguardBind, stats); err != nil && ctx.Err() == nil {
+				log.Println("VPN_ERROR|runtime")
+				cancel()
 			}
 		case <-ctx.Done():
 		}

@@ -508,6 +508,12 @@ private data class ExistingInstallInfo(
     val accessDbExists: Boolean,
     val wgKeysExist: Boolean,
     val active: Boolean,
+    val installationTraceExists: Boolean = configDirExists,
+    val alternateServiceExists: Boolean = false,
+    val interfaceExists: Boolean = false,
+    val installerStateExists: Boolean = false,
+    val runtimeSocketExists: Boolean = false,
+    val sysctlExists: Boolean = false,
     val standaloneManaged: Boolean = false,
     val androidDeployManaged: Boolean = false,
     val legacyAndroidDeployCandidate: Boolean = false,
@@ -521,7 +527,8 @@ private data class ExistingInstallInfo(
         get() = serviceExists && binaryExists && accessDbExists && wgKeysExist
 
     val hasAnyTrace: Boolean
-        get() = serviceExists || binaryExists || configDirExists || accessDbExists || wgKeysExist || active
+        get() = serviceExists || binaryExists || installationTraceExists || accessDbExists || wgKeysExist || active ||
+            alternateServiceExists || interfaceExists || runtimeSocketExists
 }
 
 internal data class ServerUpdateRollbackMarkers(
@@ -742,7 +749,7 @@ internal data class OutboundServerSnapshot(
 
     val routeConflictMessage: String?
         get() = if (hasRouteConflict) {
-            "На сервере одновременно остались несколько маршрутов внешнего выхода WDTT: ${activeRouteLabels.joinToString(" и ")}. Это может нарушить интернет у клиентов; нажмите «Вернуть прямой выход», затем включите только один режим."
+            "На сервере одновременно остались несколько маршрутов внешнего выхода TARVIS: ${activeRouteLabels.joinToString(" и ")}. Это может нарушить интернет у клиентов; нажмите «Вернуть прямой выход», затем включите только один режим."
         } else {
             null
         }
@@ -900,7 +907,7 @@ private fun OutboundServerSnapshot.outboundModeMismatchWarning(): String? = when
     mode == "direct" && (externalProxyRoutingPresent || wireGuardRoutingPresent || tunRoutingPresent) ->
         "записан прямой выход, но на сервере остались внешние службы или правила маршрутизации. Нажмите «Вернуть прямой выход» для полной очистки."
     mode == "external_proxy" && externalProxyServiceActive && !externalProxyRouteActive ->
-        "служба внешнего TCP-прокси запущена, но правило перенаправления трафика WDTT отсутствует."
+        "служба внешнего TCP-прокси запущена, но правило перенаправления трафика TARVIS отсутствует."
     mode == "external_proxy" && !externalProxyServiceActive && externalProxyRouteActive ->
         "правило внешнего TCP-прокси осталось, но его служба не запущена; TCP-трафик клиентов может не работать."
     mode == "external_proxy" && externalProxyActive && !externalProxyServiceEnabled ->
@@ -915,7 +922,7 @@ private fun OutboundServerSnapshot.outboundModeMismatchWarning(): String? = when
         "режим записан как ${modeLabel}, но не все компоненты WireGuard-маршрута запущены."
     mode == "tun_interface" && tunHealthy.not() ->
         if (tunFailClosedActive) {
-            "внешний TUN недоступен; аварийная блокировка защищает трафик WDTT от прямого выхода."
+            "внешний TUN недоступен; аварийная блокировка защищает трафик TARVIS от прямого выхода."
         } else {
             "режим записан как существующий TUN-интерфейс, но интерфейс, служба или управляемые маршруты запущены не полностью."
         }
@@ -955,7 +962,7 @@ private fun outboundServerStateHint(snapshot: OutboundServerSnapshot): String {
     return buildString {
         append("Конфликтных режимов не найдено.")
         if (snapshot.localProxyActive) {
-            append(" Прокси на этом VPS запущен отдельно и не переключает выход WDTT-клиентов.")
+            append(" Прокси на этом VPS запущен отдельно и не переключает выход TARVIS-клиентов.")
             if (!snapshot.localProxyServiceEnabled) {
                 append(" Его автозапуск выключен.")
             }
@@ -971,12 +978,12 @@ private fun outboundServerStateHint(snapshot: OutboundServerSnapshot): String {
 
 private fun outboundServerStateSummary(snapshot: OutboundServerSnapshot): String {
     val parts = mutableListOf<String>()
-    parts += "Состояние выхода WDTT прочитано с сервера: ${outboundServerShortState(snapshot)}."
+    parts += "Состояние выхода TARVIS прочитано с сервера: ${outboundServerShortState(snapshot)}."
     snapshot.routeConflictMessage?.let { parts += it }
     snapshot.outboundModeMismatchWarning()?.takeIf { it != snapshot.routeConflictMessage }?.let { parts += it }
     if (snapshot.localProxyActive) {
         parts += if (snapshot.localProxyServiceEnabled) {
-            "Прокси на этом VPS запущен отдельно; он не конфликтует с маршрутизацией выхода WDTT."
+            "Прокси на этом VPS запущен отдельно; он не конфликтует с маршрутизацией выхода TARVIS."
         } else {
             "Прокси на этом VPS работает, но его автозапуск выключен."
         }
@@ -1090,26 +1097,26 @@ private fun outboundDialogServerStateSummary(snapshot: OutboundServerSnapshot, d
             else -> parts += "Настройки прокси на сервере не найдены."
         }
         OutboundDialog.ExternalProxy -> when {
-            snapshot.externalProxyActive -> parts += "Маршрутизация обычного TCP-трафика WDTT через внешний прокси включена."
+            snapshot.externalProxyActive -> parts += "Маршрутизация обычного TCP-трафика TARVIS через внешний прокси включена."
             snapshot.externalProxyRoutingPresent -> parts +=
                 "Служба или правило внешнего прокси запущены не полностью. Нажмите «Отключить» для очистки либо включите режим заново."
             snapshot.externalProxyPresent -> parts += "Настройки внешнего прокси найдены, но маршрутизация сейчас не активна."
             snapshot.externalProxyProfileSaved -> parts +=
-                "На сервере сохранены только поля внешнего прокси для повторного включения; его служба и маршрутизация WDTT не настроены."
+                "На сервере сохранены только поля внешнего прокси для повторного включения; его служба и маршрутизация TARVIS не настроены."
             else -> parts += "Внешний TCP-прокси на сервере не настроен."
         }
         OutboundDialog.TunInterface -> when {
             snapshot.mode == "tun_interface" && snapshot.tunHealthy ->
-                parts += "Маршрутизация WDTT через ${snapshot.tunInterface.ifBlank { "выбранный TUN-интерфейс" }} активна."
+                parts += "Маршрутизация TARVIS через ${snapshot.tunInterface.ifBlank { "выбранный TUN-интерфейс" }} активна."
             snapshot.mode == "tun_interface" && snapshot.tunFailClosedActive -> parts +=
-                "Внешний TUN сейчас недоступен. Аварийная блокировка не позволяет трафику WDTT уйти через прямой выход; восстановите TUN или нажмите «Отключить»."
+                "Внешний TUN сейчас недоступен. Аварийная блокировка не позволяет трафику TARVIS уйти через прямой выход; восстановите TUN или нажмите «Отключить»."
             snapshot.tunRoutingPresent -> parts +=
                 "Служба или правила TUN-выхода запущены не полностью. Нажмите «Отключить» для очистки либо включите режим заново."
             snapshot.tunPresent -> parts +=
                 "Настройка TUN-интерфейса сохранена, но маршрутизация сейчас не активна."
             snapshot.tunProfileSaved -> parts +=
-                "На сервере сохранено только имя TUN-интерфейса для повторного включения; маршрутизация WDTT через него не настроена."
-            else -> parts += "TUN-интерфейс для выхода WDTT на сервере не настроен."
+                "На сервере сохранено только имя TUN-интерфейса для повторного включения; маршрутизация TARVIS через него не настроена."
+            else -> parts += "TUN-интерфейс для выхода TARVIS на сервере не настроен."
         }
         OutboundDialog.WireGuardVps -> when {
             snapshot.mode == "wireguard_vps" && snapshot.wireGuardHealthy -> parts += "WireGuard-выход через другой сервер активен."
@@ -1439,7 +1446,7 @@ fun DeployTab(
     var localProxyLoginInput by rememberSaveable(activeProfile) {
         mutableStateOf(
             storedOutboundForms.forms.localProxyLogin.takeIf(String::isNotBlank)
-                ?: "wdtt_${randomToken(5).lowercase()}"
+                ?: "tarvis_${randomToken(5).lowercase()}"
         )
     }
     var localProxyPasswordInput by rememberSaveable(activeProfile) {
@@ -2040,6 +2047,7 @@ fun DeployTab(
                             ownerProfile = restoredConnection.adminProfile.copy(listenPort = restoredPorts.third)
                         )
                     }
+                    if (shouldInitializeServerProfilesAfterDeploy(mode, importPlan != null)) {
                     val ownerProfile = restoredConnection?.adminProfile ?: deployOwnerProfile
                     DeployManager.updateProgress(
                         0.97f,
@@ -2085,6 +2093,9 @@ fun DeployTab(
                         DeployManager.writeError("Outbound profile sync after deploy error: ${it.message}")
                         TunnelManager.addDeployErrorLog("Профиль выходного IP после деплоя: ${friendlyDeployError(it, "сохранение")}")
                     }
+                    } else {
+                        DeployManager.updateProgress(0.985f, "Профиль владельца и настройки выходного IP сохранены на сервере без изменений...")
+                    }
                     if (mode == DeployMode.FreshInstall && importPlan == null) {
                         settingsStore.saveServerSetup(deployProfile, request.host, request.user, request.pass, request.sshPort,
                             request.privateKey, request.keyPassphrase, if (request.allowPasswordAuthentication) "password" else "key",
@@ -2097,8 +2108,8 @@ fun DeployTab(
                     kotlinx.coroutines.delay(DEPLOY_READY_HOLD_MS)
                     DeployManager.stopDeploy("success")
                     TunnelManager.addDeploySuccessLog(
-                        "Деплой успешно завершён. Серверная часть WDTT Plus " +
-                            "${DeployManager.installedServerVersion.value}, сервис активен."
+                        "Деплой успешно завершён. Серверная часть TARVIS " +
+                            "${DeployManager.installedServerVersion.value}; состояние службы сохранено согласно выбранной операции."
                     )
                     successProfile = deployProfile
                     firstInstallTunnelProfile = null
@@ -2804,7 +2815,7 @@ fun DeployTab(
                 }
             }
             Text(
-                if (serverAction == "install") "Установка или обновление WDTT на своём сервере."
+                if (serverAction == "install") "Установка или обновление TARVIS на своём сервере."
                 else "Получение настроек готового сервера без его изменения.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2858,7 +2869,7 @@ fun DeployTab(
                             fontWeight = FontWeight.Bold,
                         )
                     }
-                    Text("Мастер поможет установить WDTT и проверит, есть ли на VPS прежние данные. Готовый сервер можно подключить кнопкой «Подключить» выше.", style = MaterialTheme.typography.bodySmall)
+                    Text("Мастер поможет установить TARVIS и проверит, есть ли на VPS прежние данные. Готовый сервер можно подключить кнопкой «Подключить» выше.", style = MaterialTheme.typography.bodySmall)
                 } else Button(
                     onClick = {
                         if (!primarySshAccessReady || !deploySecretsReady) return@Button
@@ -3202,7 +3213,7 @@ fun DeployTab(
                         info.standaloneManaged, info.androidDeployManaged, info.legacyAndroidDeployCandidate,
                         info.preservedAndroidData, info.incompleteAndroidDeployCandidate),
                         info.updateRollbackState !is ServerUpdateRollbackState.None)
-                        ?: error("Найдены компоненты WDTT неизвестного происхождения. Автоматическая установка заблокирована. Проверьте сервер по значку лупы; готовый сервер можно подключить без установки.")
+                        ?: error("Найдены компоненты TARVIS неизвестного происхождения. Автоматическая установка заблокирована. Проверьте сервер по значку лупы; готовый сервер можно подключить без установки.")
                 },
                 onReview = { draft, kind ->
                     check(currentActiveProfile == setupProfile) { "Выбран другой профиль. Откройте настройку заново." }
@@ -3393,8 +3404,8 @@ fun DeployTab(
                 onOpen = { openOutboundDialog(it) },
                 onRestore = { restoreOutboundFromServer() },
                 onRefreshState = { refreshOutboundSnapshot(showStatus = true) },
-                onStatus = { runOutboundAction("Проверяю текущий выход WDTT") { readOutboundStatus(it) } },
-                onDirect = { runOutboundAction("Возвращаю прямой выход WDTT") { disableOutboundExit(it) } }
+                onStatus = { runOutboundAction("Проверяю текущий выход TARVIS") { readOutboundStatus(it) } },
+                onDirect = { runOutboundAction("Возвращаю прямой выход TARVIS") { disableOutboundExit(it) } }
             )
         }
 
@@ -3498,7 +3509,7 @@ fun DeployTab(
                         }
                     },
                     onDisable = {
-                        runOutboundAction("Возвращаю прямой выход WDTT") { disableOutboundExit(it) }
+                        runOutboundAction("Возвращаю прямой выход TARVIS") { disableOutboundExit(it) }
                     },
                     onDelete = {
                         runOutboundAction(
@@ -3559,7 +3570,7 @@ fun DeployTab(
                         }
                     },
                     onDisable = {
-                        runOutboundAction("Возвращаю прямой выход WDTT") { disableOutboundExit(it) }
+                        runOutboundAction("Возвращаю прямой выход TARVIS") { disableOutboundExit(it) }
                     },
                     onDelete = {
                         runOutboundAction(
@@ -3633,7 +3644,7 @@ fun DeployTab(
                         }
                     },
                     onDisable = {
-                        runOutboundAction("Возвращаю прямой выход WDTT") { disableOutboundExit(it) }
+                        runOutboundAction("Возвращаю прямой выход TARVIS") { disableOutboundExit(it) }
                     },
                     onDelete = {
                         val foreignHost = wireGuardExitHostInput.trim()
@@ -3710,7 +3721,7 @@ fun DeployTab(
                         runOutboundAction("Сбрасываю регистрацию WARP") { resetFreeWarpRegistration(it) }
                     },
                     onDisable = {
-                        runOutboundAction("Возвращаю прямой выход WDTT") { disableOutboundExit(it) }
+                        runOutboundAction("Возвращаю прямой выход TARVIS") { disableOutboundExit(it) }
                     },
                     onDelete = {
                         runOutboundAction("Удаляю бесплатный WARP и возвращаю прямой выход") {
@@ -3735,7 +3746,7 @@ fun DeployTab(
                     onDismiss = { outboundDialog = null },
                     onValidate = { config ->
                         outboundStatus = validateWireGuardConfigText(config).fold(
-                            onSuccess = { "Файл подходит: WDTT Plus применит его как VPN/WireGuard-выход только для WDTT-пользователей, включая собственный WARP/WARP+ WireGuard-конфиг; обычный интернет сервера не изменится." },
+                            onSuccess = { "Файл подходит: TARVIS применит его как VPN/WireGuard-выход только для TARVIS-пользователей, включая собственный WARP/WARP+ WireGuard-конфиг; обычный интернет сервера не изменится." },
                             onFailure = { "Ошибка VPN/WireGuard-файла: ${it.message}" }
                         )
                         outboundStatusOwner = OutboundDialog.ImportedWireGuard.name
@@ -3750,7 +3761,7 @@ fun DeployTab(
                         }
                     },
                     onDisable = {
-                        runOutboundAction("Возвращаю прямой выход WDTT") { disableOutboundExit(it) }
+                        runOutboundAction("Возвращаю прямой выход TARVIS") { disableOutboundExit(it) }
                     },
                     onServerCheck = {
                         runOutboundAction("Проверяю установленный VPN/WireGuard-выход") {
@@ -3779,8 +3790,8 @@ fun DeployTab(
                     progress = deployProgress,
                     cleanupEnabled = canReturnDirect(outboundSnapshot),
                     onDismiss = { outboundDialog = null },
-                    onRun = { runOutboundAction("Собираю диагностику выхода WDTT") { readOutboundDiagnostics(it) } },
-                    onCleanup = { runOutboundAction("Возвращаю прямой выход WDTT") { disableOutboundExit(it) } }
+                    onRun = { runOutboundAction("Собираю диагностику выхода TARVIS") { readOutboundDiagnostics(it) } },
+                    onCleanup = { runOutboundAction("Возвращаю прямой выход TARVIS") { disableOutboundExit(it) } }
                 )
             }
         }
@@ -3807,14 +3818,14 @@ fun DeployTab(
             DeviceCompatibilityDialog(
                 report = report,
                 title = "Диагностика сервера",
-                subtitle = "Состояние выбранного VPS: служба WDTT, порты, маршрутизация, система и доступ сервера к интернету. При недоступном SSH проверка через работающий WDTT показывает только основные сведения.",
+                subtitle = "Состояние выбранного VPS: служба TARVIS, порты, маршрутизация, система и доступ сервера к интернету. При недоступном SSH проверка через работающий TARVIS показывает только основные сведения.",
                 note = "Пароли, приватные ключи и токены не включаются в отчёт. Недоступные проверки отмечены отдельно; неполный ответ не подтверждает исправность сервера.",
                 onDismiss = { serverDiagnosticsReport = null },
                 onCopy = {
                     val clipboard = context.getSystemService(ClipboardManager::class.java)
                     clipboard?.setPrimaryClip(
                         ClipData.newPlainText(
-                            "WDTT Server Diagnostics",
+                            "TARVIS Server Diagnostics",
                             serverDiagnosticsPlainText(report)
                         )
                     )
@@ -4152,7 +4163,7 @@ fun DeployTab(
                     pendingExportDocument = document
                     migrationStatus = "Защищённый бэкап подготовлен. Выберите место сохранения."
                     val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
-                    exportLauncher.launch("WDTT-Backup-$stamp.wdtt-backup")
+                    exportLauncher.launch("TARVIS-Backup-$stamp.wdtt-backup")
                 },
                 onError = { message ->
                     migrationStatus = "Ошибка защиты экспорта: $message"
@@ -4232,15 +4243,14 @@ fun DeployTab(
                 onDismiss = { showUninstallDialog = false },
                 onConfirm = { uninstallMode ->
                     showUninstallDialog = false
+                    val uninstallHost = ip.trim()
                     val effectiveLogin = if (login.isBlank()) "root" else login
-                    val effectiveDtlsPort = if (savedManualPorts) savedServerDtlsPort.coerceIn(1, 65535) else 56000
-                    val effectiveWgPort = if (savedManualPorts) savedServerWgPort.coerceIn(1, 65535) else 56001
                     DeployManager.scope.launch {
                         try {
                             DeployManager.startDeploy()
                             performUninstall(
-                                host = ip.trim(), user = effectiveLogin, credentials = sshCredentials, port = primarySshPort,
-                                dtlsPort = effectiveDtlsPort, wgPort = effectiveWgPort,
+                                context = context.applicationContext,
+                                host = uninstallHost, user = effectiveLogin, credentials = sshCredentials, port = primarySshPort,
                                 mode = uninstallMode,
                                 onProgress = { p, s -> DeployManager.updateProgress(p, s) }
                             )
@@ -4521,7 +4531,7 @@ private fun DeploySuccessBanner(successCountdown: Int, serverVersion: String, op
                 )
                 Text(
                     text = if (openTunnelAfterCountdown) "Переход на вкладку «Туннель» через $successCountdown с"
-                    else "Серверная часть: WDTT Plus $serverVersion",
+                    else "Серверная часть: TARVIS $serverVersion",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall
                 )
@@ -4615,7 +4625,7 @@ private fun OutboundRoutingSection(
             ) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.30f))
                 Text(
-                    "Выбирает IP, который видят сайты и сервисы у пользователей WDTT. Сам адрес WDTT-сервера, входящие DTLS/SSH и ссылка подключения этим не скрываются.",
+                    "Выбирает IP, который видят сайты и сервисы у пользователей TARVIS. Сам адрес TARVIS-сервера, входящие DTLS/SSH и ссылка подключения этим не скрываются.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -4625,7 +4635,7 @@ private fun OutboundRoutingSection(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    "Отдельного переключателя режимов нет: кнопка включения или установки внутри выбранного варианта делает его текущим и отключает прежний выход. «Вернуть прямой выход» принудительно отключает все внешние маршруты WDTT, но сохраняет их настройки для повторного включения.",
+                    "Отдельного переключателя режимов нет: кнопка включения или установки внутри выбранного варианта делает его текущим и отключает прежний выход. «Вернуть прямой выход» принудительно отключает все внешние маршруты TARVIS, но сохраняет их настройки для повторного включения.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.tertiary
                 )
@@ -4657,7 +4667,7 @@ private fun OutboundRoutingSection(
                     }
                     OutboundModeButton(
                         title = "Существующий TUN-интерфейс",
-                        description = "Направляет весь трафик WDTT в уже настроенный на сервере TUN, например созданный Xray или sing-box.",
+                        description = "Направляет весь трафик TARVIS в уже настроенный на сервере TUN, например созданный Xray или sing-box.",
                         enabled = enabled,
                         indicator = outboundModeIndicator(snapshot, OutboundDialog.TunInterface)
                     ) {
@@ -5155,7 +5165,7 @@ private fun ExternalProxyDialog(
     OutboundDialogFrame("Внешний TCP-прокси", status, progressTitle, progress, onDismiss, feedback) {
         OutboundDialogStateBanner(indicator)
         Text(
-            "WDTT будет отправлять обычные TCP-подключения пользователей через выбранный прокси. UDP, QUIC и часть голосового/звонкового трафика могут идти напрямую.",
+            "TARVIS будет отправлять обычные TCP-подключения пользователей через выбранный прокси. UDP, QUIC и часть голосового/звонкового трафика могут идти напрямую.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -5210,7 +5220,7 @@ private fun ExternalProxyDialog(
             InlineActionMessage(credentialsIssue)
         }
         Text(
-            "При включении прежний внешний выход WDTT будет выключен, затем начнёт работать этот прокси. Это маскирует только поддерживаемый TCP-трафик пользователей; обычный интернет самого сервера не меняется.",
+            "При включении прежний внешний выход TARVIS будет выключен, затем начнёт работать этот прокси. Это маскирует только поддерживаемый TCP-трафик пользователей; обычный интернет самого сервера не меняется.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error
         )
@@ -5321,7 +5331,7 @@ private fun WireGuardExitVpsDialog(
     OutboundDialogFrame("Выход через другой сервер", status, progressTitle, progress, onDismiss, feedback) {
         OutboundDialogStateBanner(indicator)
         Text(
-            "WDTT Plus подключит текущий сервер к другому VPS по WireGuard и будет выпускать пользователей WDTT в интернет через этот второй сервер. Это самый понятный вариант для отдельного выходного IP.",
+            "TARVIS подключит текущий сервер к другому VPS по WireGuard и будет выпускать пользователей TARVIS в интернет через этот второй сервер. Это самый понятный вариант для отдельного выходного IP.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -5422,12 +5432,12 @@ private fun WireGuardExitVpsDialog(
             shape = RoundedCornerShape(16.dp)
         )
         Text(
-            "Если настройка не получится, WDTT Plus восстановит прежние настройки на обоих VPS. DNS-параметры профиля здесь не применяются: DNS для клиентов задаётся в основных настройках WDTT. Приватный SSH-ключ дополнительного VPS хранится только на этом Android-устройстве; после переустановки приложения его потребуется добавить снова.",
+            "Если настройка не получится, TARVIS восстановит прежние настройки на обоих VPS. DNS-параметры профиля здесь не применяются: DNS для клиентов задаётся в основных настройках TARVIS. Приватный SSH-ключ дополнительного VPS хранится только на этом Android-устройстве; после переустановки приложения его потребуется добавить снова.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error
         )
         Text(
-            "«Отключить» возвращает прямой выход на текущем VPS и оставляет WireGuard на дополнительном VPS готовым для повторного включения. «Удалить» очищает созданную WDTT-конфигурацию на обоих VPS.",
+            "«Отключить» возвращает прямой выход на текущем VPS и оставляет WireGuard на дополнительном VPS готовым для повторного включения. «Удалить» очищает созданную TARVIS-конфигурацию на обоих VPS.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -5478,7 +5488,7 @@ private fun WireGuardExitVpsDialog(
             title = { Text("Удалить выход через другой сервер?") },
             text = {
                 Text(
-                    "Текущий VPS сначала вернётся на прямой выход. Затем на дополнительном VPS будут удалены созданные WDTT WireGuard-служба, конфигурация, ключи и правила firewall. Потребуется рабочий SSH-доступ к обоим серверам."
+                    "Текущий VPS сначала вернётся на прямой выход. Затем на дополнительном VPS будут удалены созданные TARVIS WireGuard-служба, конфигурация, ключи и правила firewall. Потребуется рабочий SSH-доступ к обоим серверам."
                 )
             },
             confirmButton = {
@@ -5530,7 +5540,7 @@ private fun FreeWarpDialog(
     OutboundDialogFrame("Бесплатный WARP", status, progressTitle, progress, onDismiss, feedback) {
         OutboundDialogStateBanner(indicator)
         Text(
-            "WDTT Plus автоматически зарегистрирует бесплатный Cloudflare WARP и направит через него только трафик WDTT-пользователей. Второй сервер и готовый конфиг не нужны.",
+            "TARVIS автоматически зарегистрирует бесплатный Cloudflare WARP и направит через него только трафик TARVIS-пользователей. Второй сервер и готовый конфиг не нужны.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -5540,7 +5550,7 @@ private fun FreeWarpDialog(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
-            "Для регистрации используется неофициальный wgcf $WGCF_VERSION. WDTT Plus скачивает закреплённую Linux amd64-сборку и перед запуском проверяет её SHA-256. Ключи и профиль остаются на сервере с правами 600.",
+            "Для регистрации используется неофициальный wgcf $WGCF_VERSION. TARVIS скачивает закреплённую Linux amd64-сборку и перед запуском проверяет её SHA-256. Ключи и профиль остаются на сервере с правами 600.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -5724,7 +5734,7 @@ private fun FreeWarpDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("Удалить бесплатный WARP?") },
             text = {
-                Text("Регистрация, ключи, WireGuard-профиль и автоматическая проверка WARP будут удалены с сервера. Трафик WDTT вернётся на прямой выход через VPS.")
+                Text("Регистрация, ключи, WireGuard-профиль и автоматическая проверка WARP будут удалены с сервера. Трафик TARVIS вернётся на прямой выход через VPS.")
             },
             confirmButton = {
                 Button(onClick = {
@@ -5769,12 +5779,12 @@ private fun TunInterfaceDialog(
     OutboundDialogFrame("Существующий TUN-интерфейс", status, progressTitle, progress, onDismiss, feedback) {
         OutboundDialogStateBanner(indicator)
         Text(
-            "Использует уже подготовленный на сервере TUN. WDTT Plus добавляет только собственные маршруты клиентской подсети и не меняет конфигурацию Xray, sing-box или другой службы.",
+            "Использует уже подготовленный на сервере TUN. TARVIS добавляет только собственные маршруты клиентской подсети и не меняет конфигурацию Xray, sing-box или другой службы.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
-            "Пока это окно открыто, состояние сервера обновляется автоматически каждые 10 секунд. Если TUN пропадёт, здесь появится предупреждение, а прямой выход трафика WDTT будет заблокирован.",
+            "Пока это окно открыто, состояние сервера обновляется автоматически каждые 10 секунд. Если TUN пропадёт, здесь появится предупреждение, а прямой выход трафика TARVIS будет заблокирован.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -5920,10 +5930,10 @@ private fun TunInterfaceDialog(
             onDismiss = { showSetupHelp = false },
         ) {
             Text("1. Создайте и запустите TUN-интерфейс в Xray, sing-box или другом приложении на этом сервере.")
-            Text("2. Настройте правила маршрутизации внутри этого приложения. Для правил по доменам включите распознавание доменов там же. WDTT Plus не меняет эти настройки.")
+            Text("2. Настройте правила маршрутизации внутри этого приложения. Для правил по доменам включите распознавание доменов там же. TARVIS не меняет эти настройки.")
             Text("3. Вернитесь сюда, обновите кандидатов и выберите имя поднятого интерфейса. Если его нет в списке, введите точное имя вручную. Системные интерфейсы сервера использовать нельзя.")
-            Text("4. После включения проверьте выход. Если внешний TUN остановится, клиентский трафик WDTT будет заблокирован до его восстановления или возврата в прямой режим.")
-            Text("5. Пока открыт блок или окно TUN, WDTT Plus перечитывает состояние сервера каждые 10 секунд. Если внешний TUN пропадёт, приложение покажет предупреждение, а трафик WDTT останется заблокированным до восстановления TUN или возврата в прямой режим.")
+            Text("4. После включения проверьте выход. Если внешний TUN остановится, клиентский трафик TARVIS будет заблокирован до его восстановления или возврата в прямой режим.")
+            Text("5. Пока открыт блок или окно TUN, TARVIS перечитывает состояние сервера каждые 10 секунд. Если внешний TUN пропадёт, приложение покажет предупреждение, а трафик TARVIS останется заблокированным до восстановления TUN или возврата в прямой режим.")
         }
     }
     if (confirmDelete) {
@@ -5931,7 +5941,7 @@ private fun TunInterfaceDialog(
             onDismissRequest = { if (!busy) confirmDelete = false },
             title = { Text("Удалить настройку TUN-выхода?") },
             text = {
-                Text("WDTT Plus удалит только собственную службу, маршруты и сохранённое имя интерфейса. Сам TUN-интерфейс и создавшее его приложение останутся без изменений.")
+                Text("TARVIS удалит только собственную службу, маршруты и сохранённое имя интерфейса. Сам TUN-интерфейс и создавшее его приложение останутся без изменений.")
             },
             confirmButton = {
                 Button(
@@ -5982,7 +5992,7 @@ private fun ImportedWireGuardDialog(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
-            "WDTT Plus применит файл только к пользователям WDTT и не поменяет обычный интернет самого сервера. Перед включением приложение проверит, что на сервере нет конфликтующего выходного маршрута.",
+            "TARVIS применит файл только к пользователям TARVIS и не поменяет обычный интернет самого сервера. Перед включением приложение проверит, что на сервере нет конфликтующего выходного маршрута.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -6076,7 +6086,7 @@ private fun ImportedWireGuardDialog(
             title = { Text("Удалить VPN/WireGuard-файл?") },
             text = {
                 Text(
-                    "Рабочий файл и его сохранённая копия на текущем сервере будут удалены, а выход WDTT вернётся на прямой. Для повторного включения потребуется выбрать файл заново."
+                    "Рабочий файл и его сохранённая копия на текущем сервере будут удалены, а выход TARVIS вернётся на прямой. Для повторного включения потребуется выбрать файл заново."
                 )
             },
             confirmButton = {
@@ -6108,9 +6118,9 @@ private fun OutboundDiagnosticsDialog(
     onRun: () -> Unit,
     onCleanup: () -> Unit
 ) {
-    OutboundDialogFrame("Диагностика выхода WDTT", status, progressTitle, progress, onDismiss, feedback) {
+    OutboundDialogFrame("Диагностика выхода TARVIS", status, progressTitle, progress, onDismiss, feedback) {
         Text(
-            "Диагностика показывает, какой выход сейчас включён, какой внешний IP видит сервер и какие сетевые правила применены для WDTT.",
+            "Диагностика показывает, какой выход сейчас включён, какой внешний IP видит сервер и какие сетевые правила применены для TARVIS.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -6550,7 +6560,7 @@ internal fun serverDiagnosticsScript(
       fi
       trace="${'$'}(wdtt_routed_https "${'$'}source_ip" "wg-wdtt-exit" https://www.cloudflare.com/cdn-cgi/trace || true)"
       if [ -z "${'$'}trace" ]; then
-        echo "не пройдена: HTTPS через маршрут WDTT не отвечает"
+        echo "не пройдена: HTTPS через маршрут TARVIS не отвечает"
         return 1
       fi
       exit_ip="${'$'}(printf '%s\n' "${'$'}trace" | sed -n 's/^ip=//p' | head -n 1)"
@@ -6567,7 +6577,7 @@ internal fun serverDiagnosticsScript(
             ;;
         esac
       fi
-      echo "пройдена: HTTPS через маршрут WDTT отвечает, выходной IPv4 ${'$'}{exit_ip:-определён}"
+      echo "пройдена: HTTPS через маршрут TARVIS отвечает, выходной IPv4 ${'$'}{exit_ip:-определён}"
       return 0
     }
 
@@ -6587,7 +6597,7 @@ internal fun serverDiagnosticsScript(
     else
       PID1="${'$'}(ps -p 1 -o comm= 2>/dev/null | head -n 1)"
       INIT_STATUS="systemctl не найден"
-      INIT_DETAILS="PID 1: ${'$'}{PID1:-не определён}. Деплой WDTT Plus управляет службами через systemd; на такой системе установка может быть ограничена."
+      INIT_DETAILS="PID 1: ${'$'}{PID1:-не определён}. Деплой TARVIS управляет службами через systemd; на такой системе установка может быть ограничена."
       INIT_SEVERITY="WARNING"
     fi
     wdtt_diag_emit "${'$'}INIT_SEVERITY" "Init и службы" "${'$'}INIT_STATUS" "${'$'}INIT_DETAILS" "Для полной автоматической установки нужен systemd/systemctl."
@@ -6660,7 +6670,7 @@ internal fun serverDiagnosticsScript(
       STACK_STATUS="есть ограничения"
     fi
     STACK_DETAILS="TUN: ${'$'}TUN_STATE. net.ipv4.ip_forward=${'$'}{IP_FORWARD:-не прочитано}. ${'$'}WG_KERNEL. wg: ${'$'}(wdtt_diag_cmd wg && echo есть || echo нет), wg-quick: ${'$'}(wdtt_diag_cmd wg-quick && echo есть || echo нет)."
-    wdtt_diag_emit "${'$'}STACK_SEVERITY" "Сетевой стек WDTT" "${'$'}STACK_STATUS" "${'$'}STACK_DETAILS" "Для WDTT и режимов выхода нужны TUN, маршрутизация IPv4 и рабочий WireGuard-стек. На VPS с урезанным ядром WARP/VPN-выход может не подняться."
+    wdtt_diag_emit "${'$'}STACK_SEVERITY" "Сетевой стек TARVIS" "${'$'}STACK_STATUS" "${'$'}STACK_DETAILS" "Для TARVIS и режимов выхода нужны TUN, маршрутизация IPv4 и рабочий WireGuard-стек. На VPS с урезанным ядром WARP/VPN-выход может не подняться."
 
     MEM_INFO=""
     if wdtt_diag_cmd free; then
@@ -6732,7 +6742,7 @@ internal fun serverDiagnosticsScript(
     [ "${'$'}(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = "1" ] && TUN_IP_FORWARD_ACTIVE=1
     if wdtt_diag_cmd iptables; then
       NAT_RULES="${'$'}(iptables -t nat -S 2>/dev/null | grep -c 'WDTT\\|wdtt\\|MASQUERADE' 2>/dev/null)"
-      FIREWALL_DETAILS="iptables найден; NAT-правил WDTT/MASQUERADE: ${'$'}NAT_RULES."
+      FIREWALL_DETAILS="iptables найден; NAT-правил TARVIS/MASQUERADE: ${'$'}NAT_RULES."
       FIREWALL_SEVERITY="OK"
       FIREWALL_STATUS="iptables доступен"
       iptables -t nat -S POSTROUTING 2>/dev/null |
@@ -6747,7 +6757,7 @@ internal fun serverDiagnosticsScript(
         grep -q -- '--to-ports 12345' && EXTERNAL_PROXY_REDIRECT_ACTIVE=1
       LOCAL_PROXY_FIREWALL_RULES="${'$'}(iptables -S INPUT 2>/dev/null | grep -c -- '--comment WDTT_LOCAL_PROXY' 2>/dev/null)"
     elif wdtt_diag_cmd nft; then
-      FIREWALL_DETAILS="iptables не найден, nft найден. Часть скриптов WDTT Plus ожидает iptables-совместимый интерфейс."
+      FIREWALL_DETAILS="iptables не найден, nft найден. Часть скриптов TARVIS ожидает iptables-совместимый интерфейс."
       FIREWALL_SEVERITY="WARNING"
       FIREWALL_STATUS="только nft"
     else
@@ -6884,7 +6894,7 @@ internal fun serverDiagnosticsScript(
       FIREWALL_SEVERITY="ERROR"
       FIREWALL_STATUS="остались компоненты TUN-выхода"
     fi
-    wdtt_diag_emit "${'$'}FIREWALL_SEVERITY" "Маршрутизация и NAT" "${'$'}FIREWALL_STATUS" "${'$'}FIREWALL_DETAILS" "Для WARP/VPN нужны активные интерфейс и служба, правило ip rule, маршрут таблицы 100, NAT WDTT_EXIT и успешный HTTPS-выход. Для существующего TUN нужны интерфейс, служба WDTT, таблица 110, помеченные FORWARD-правила и успешный HTTPS-выход. Для внешнего TCP-прокси нужны активные redsocks, автозапуск, локальный порт и оба правила перенаправления. Откройте выбранный режим в «Выходной IP и прокси» и повторите включение."
+    wdtt_diag_emit "${'$'}FIREWALL_SEVERITY" "Маршрутизация и NAT" "${'$'}FIREWALL_STATUS" "${'$'}FIREWALL_DETAILS" "Для WARP/VPN нужны активные интерфейс и служба, правило ip rule, маршрут таблицы 100, NAT WDTT_EXIT и успешный HTTPS-выход. Для существующего TUN нужны интерфейс, служба TARVIS, таблица 110, помеченные FORWARD-правила и успешный HTTPS-выход. Для внешнего TCP-прокси нужны активные redsocks, автозапуск, локальный порт и оба правила перенаправления. Откройте выбранный режим в «Выходной IP и прокси» и повторите включение."
 
     EXTERNAL_PROXY_PRESENT=0
     if [ "${'$'}EXTERNAL_PROXY_CONFIG_PRESENT" = "1" ] ||
@@ -6915,7 +6925,7 @@ internal fun serverDiagnosticsScript(
 
     LOCAL_PROXY_DETAILS="конфиг=${'$'}LOCAL_PROXY_PRESENT, служба=${'$'}LOCAL_PROXY_SERVICE_ACTIVE, автозапуск=${'$'}LOCAL_PROXY_SERVICE_ENABLED, SOCKS5-порт=${'$'}{LOCAL_PROXY_PORT:-не определён}, порт слушается=${'$'}LOCAL_PROXY_LISTEN_ACTIVE, правил доступа=${'$'}LOCAL_PROXY_FIREWALL_RULES. Учётные данные диагностикой не читаются и не выводятся."
     if [ "${'$'}LOCAL_PROXY_PRESENT" != "1" ]; then
-      wdtt_diag_emit "INFO" "Прокси на этом VPS (3proxy)" "не установлен" "Локальный SOCKS5/HTTP-прокси не настроен; на работу выбранного выхода WDTT это не влияет." ""
+      wdtt_diag_emit "INFO" "Прокси на этом VPS (3proxy)" "не установлен" "Локальный SOCKS5/HTTP-прокси не настроен; на работу выбранного выхода TARVIS это не влияет." ""
     elif [ "${'$'}LOCAL_PROXY_SERVICE_ACTIVE" = "1" ] &&
          [ "${'$'}LOCAL_PROXY_SERVICE_ENABLED" = "1" ] &&
          [ "${'$'}LOCAL_PROXY_LISTEN_ACTIVE" = "1" ] &&
@@ -6926,10 +6936,45 @@ internal fun serverDiagnosticsScript(
     elif [ "${'$'}LOCAL_PROXY_SERVICE_ENABLED" = "1" ]; then
       wdtt_diag_emit "WARNING" "Прокси на этом VPS (3proxy)" "автозапуск включён, служба не работает" "${'$'}LOCAL_PROXY_DETAILS" "Проверьте журнал wdtt-3proxy.service и повторите установку 3proxy или выключите его."
     else
-      wdtt_diag_emit "INFO" "Прокси на этом VPS (3proxy)" "настроен, но остановлен" "${'$'}LOCAL_PROXY_DETAILS" "Это не влияет на маршрут клиентов WDTT; включите прокси только если он нужен как отдельная служба."
+      wdtt_diag_emit "INFO" "Прокси на этом VPS (3proxy)" "настроен, но остановлен" "${'$'}LOCAL_PROXY_DETAILS" "Это не влияет на маршрут клиентов TARVIS; включите прокси только если он нужен как отдельная служба."
     fi
 
     WDTT_SERVICE="${'$'}(wdtt_diag_service_state wdtt.service)"
+    ${serverInstallationDiagnosticsScript()}
+    ${serverBackupMetadataDiagnosticsScript()}
+    WDTT_LIFECYCLE="${'$'}(systemctl show wdtt.service --property=ActiveState,SubState,UnitFileState,MainPID,NRestarts,Result,ExecMainCode,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,ExecMainExitTimestamp,MemoryCurrent,CPUUsageNSec,TasksCurrent --no-pager 2>/dev/null)"
+    wdtt_diag_emit "INFO" "Состояние службы TARVIS" "${'$'}WDTT_SERVICE" "${'$'}{WDTT_LIFECYCLE:-systemd не вернул сведения о службе}" "NRestarts — автоматические рестарты systemd; MemoryCurrent — память всей службы, CPUUsageNSec — накопленное время CPU. Недоступные счётчики не означают нулевую нагрузку."
+    WDTT_HOST_CPU="${'$'}(nproc 2>/dev/null)"
+    WDTT_HOST_LOAD="${'$'}(awk '{print ${'$'}1, ${'$'}2, ${'$'}3}' /proc/loadavg 2>/dev/null)"
+    wdtt_diag_emit "INFO" "Нагрузка VPS" "моментальный снимок" "vCPU=${'$'}{WDTT_HOST_CPU:-недоступно}; load average=${'$'}{WDTT_HOST_LOAD:-недоступно}." "Load average не является процентом загрузки CPU."
+    WDTT_CHECK_TIME="${'$'}(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null)"
+    WDTT_UPTIME="${'$'}(cut -d ' ' -f 1 /proc/uptime 2>/dev/null)"
+    wdtt_diag_emit "INFO" "Время проверки на сервере" "${'$'}{WDTT_CHECK_TIME:-не определено}" "Uptime устройства: ${'$'}{WDTT_UPTIME:-недоступно} с. Время включает смещение часового пояса VPS." "Сопоставляйте время сервера и телефона с учётом часовых поясов."
+    WDTT_ROLLBACK_PROBE=""
+    if wdtt_diag_cmd bash && wdtt_diag_cmd timeout; then
+      WDTT_ROLLBACK_PROBE="${'$'}(timeout 5 bash -c ${shellQuote(serverUpdateRollbackProbeScript())} 2>/dev/null)"
+    fi
+    WDTT_ROLLBACK_STATUS="${'$'}(printf '%s\n' "${'$'}WDTT_ROLLBACK_PROBE" | sed -n 's/^WDTT_UPDATE_BACKUP_STATUS=//p')"
+    case "${'$'}WDTT_ROLLBACK_STATUS" in
+      none) WDTT_ROLLBACK_LABEL="нет" ;;
+      preparation_incomplete) WDTT_ROLLBACK_LABEL="подготовка не завершена" ;;
+      prepared_valid) WDTT_ROLLBACK_LABEL="проверена и готова" ;;
+      prepared_corrupted) WDTT_ROLLBACK_LABEL="повреждена или небезопасна" ;;
+      committed_valid) WDTT_ROLLBACK_LABEL="обновление завершено" ;;
+      unknown_state) WDTT_ROLLBACK_LABEL="неизвестное состояние" ;;
+      *) WDTT_ROLLBACK_STATUS="недоступно"; WDTT_ROLLBACK_LABEL="проверка не завершена" ;;
+    esac
+    wdtt_diag_emit "INFO" "Страховочная копия обновления" "${'$'}WDTT_ROLLBACK_LABEL" "Код состояния: ${'$'}WDTT_ROLLBACK_STATUS. Проверка ограничена пятью секундами и не восстанавливает или удаляет файлы." "При незавершённом обновлении откройте управление обновлением сервера."
+    WDTT_PERMISSIONS=""
+    for WDTT_PATH in /etc/wdtt /etc/wdtt/passwords.json /etc/wdtt/wg-keys.dat; do
+      if [ -L "${'$'}WDTT_PATH" ]; then
+        WDTT_MODE="ссылка, не читается"
+      else
+        WDTT_MODE="${'$'}(stat -c '%a:%u:%g' "${'$'}WDTT_PATH" 2>/dev/null)"
+      fi
+      WDTT_PERMISSIONS="${'$'}WDTT_PERMISSIONS ${'$'}WDTT_PATH=${'$'}{WDTT_MODE:-недоступно};"
+    done
+    wdtt_diag_emit "INFO" "Права файлов TARVIS" "режим:UID:GID" "${'$'}WDTT_PERMISSIONS Содержимое базы и ключей не включается в отчёт." ""
     WDTT_BIN="${'$'}(wdtt_diag_file_state /usr/local/bin/wdtt-server)"
     WDTT_CONFIG="${'$'}(wdtt_diag_file_state /etc/wdtt)"
     WDTT_ACCESS="${'$'}(wdtt_diag_file_state /etc/wdtt/passwords.json)"
@@ -6944,13 +6989,13 @@ internal fun serverDiagnosticsScript(
     case "${'$'}WDTT_SERVICE" in
       active)
         if [ "${'$'}WDTT_ADMIN_SOCKET" = "не найден" ]; then
-          wdtt_diag_emit "WARNING" "WDTT сервер" "служба активна, admin-сокет не найден" "${'$'}WDTT_DETAILS" "Управление клиентами из приложения может не работать. Выполните обновление сервера с сохранением данных или проверьте журналы wdtt.service."
+          wdtt_diag_emit "WARNING" "TARVIS сервер" "служба активна, admin-сокет не найден" "${'$'}WDTT_DETAILS" "Управление клиентами из приложения может не работать. Выполните обновление сервера с сохранением данных или проверьте журналы wdtt.service."
         else
-          wdtt_diag_emit "OK" "WDTT сервер" "служба активна" "${'$'}WDTT_DETAILS" ""
+          wdtt_diag_emit "OK" "TARVIS сервер" "служба активна" "${'$'}WDTT_DETAILS" ""
         fi
         ;;
-      inactive|failed) wdtt_diag_emit "WARNING" "WDTT сервер" "служба не активна" "${'$'}WDTT_DETAILS" "Если сервер уже установлен, проверьте установку или журналы systemd. Если установка ещё не выполнялась — это нормально." ;;
-      *) wdtt_diag_emit "INFO" "WDTT сервер" "${'$'}WDTT_SERVICE" "${'$'}WDTT_DETAILS" "Если установка ещё не выполнялась — это нормально." ;;
+      inactive|failed) wdtt_diag_emit "WARNING" "TARVIS сервер" "служба не активна" "${'$'}WDTT_DETAILS" "Если сервер уже установлен, проверьте установку или журналы systemd. Если установка ещё не выполнялась — это нормально." ;;
+      *) wdtt_diag_emit "INFO" "TARVIS сервер" "${'$'}WDTT_SERVICE" "${'$'}WDTT_DETAILS" "Если установка ещё не выполнялась — это нормально." ;;
     esac
 
     PORT_EXPECT_DETAILS="Активный профиль приложения ожидает DTLS UDP ${'$'}WDTT_EXPECTED_DTLS_PORT и серверный WireGuard UDP ${'$'}WDTT_EXPECTED_WG_PORT. Локальный порт Android-клиента ${'$'}WDTT_EXPECTED_CLIENT_PORT проверяется на телефоне, а не на VPS. Режим TCP/TLS на телефоне не отменяет UDP на сервере; доступность портов извне здесь не проверяется."
@@ -6985,7 +7030,7 @@ internal fun serverDiagnosticsScript(
     if wdtt_diag_cmd ss; then
       LISTEN_INFO="${'$'}(ss -lntu 2>/dev/null | awk 'NR>1 && (${'$'}5 ~ /:(22|56000|56001|9000|1080|12345|51820)${'$'}/) {printf "%s %s; ", ${'$'}1, ${'$'}5}' | head -c 600)"
     fi
-    wdtt_diag_emit "INFO" "Порты" "${'$'}{LISTEN_INFO:-не удалось проверить}" "Показаны только типичные порты SSH/WDTT/WireGuard/прокси без имён процессов и без секретов." ""
+    wdtt_diag_emit "INFO" "Порты" "${'$'}{LISTEN_INFO:-не удалось проверить}" "Показаны только типичные порты SSH/TARVIS/WireGuard/прокси без имён процессов и без секретов." ""
 
     WG_TOOLS="wg: ${'$'}(wdtt_diag_cmd wg && echo есть || echo нет), wg-quick: ${'$'}(wdtt_diag_cmd wg-quick && echo есть || echo нет)"
     WG_IFACES=""
@@ -7126,10 +7171,10 @@ private fun parseServerDiagnosticsItems(output: String): List<DeviceCheckItem> =
             val parts = line.split("|", limit = 6)
             if (parts.size < 6) return@mapNotNull null
             DeviceCheckItem(
-                title = parts[2].ifBlank { "Пункт диагностики" },
-                status = parts[3].ifBlank { "нет данных" },
-                details = parts[4].ifBlank { "Сервер не вернул подробности по этому пункту." },
-                recommendation = parts[5],
+                title = com.wdtt.plus.sanitizeSupportDiagnosticText(parts[2]).ifBlank { "Пункт диагностики" },
+                status = com.wdtt.plus.sanitizeSupportDiagnosticText(parts[3]).ifBlank { "нет данных" },
+                details = com.wdtt.plus.sanitizeSupportDiagnosticText(parts[4]).ifBlank { "Сервер не вернул подробности по этому пункту." },
+                recommendation = com.wdtt.plus.sanitizeSupportDiagnosticText(parts[5]),
                 severity = serverDiagnosticSeverity(parts[1])
             )
         }
@@ -7223,15 +7268,17 @@ private fun serverProfileDiagnosticItem(profileName: String, profileIndex: Int?)
 }
 
 private fun serverDiagnosticsPlainText(report: DeviceCompatibilityReport): String {
-    val formatter = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.ROOT)
+    val formatter = SimpleDateFormat("dd.MM.yyyy HH:mm:ss Z", Locale.ROOT)
     fun label(severity: DeviceCheckSeverity): String = when (severity) {
         DeviceCheckSeverity.Ok -> "OK"
         DeviceCheckSeverity.Info -> "INFO"
         DeviceCheckSeverity.Warning -> "WARN"
         DeviceCheckSeverity.Error -> "ERROR"
     }
-    return buildString {
-        appendLine("Диагностика сервера WDTT Plus")
+    return com.wdtt.plus.sanitizeSupportReportText(buildString {
+        appendLine("Диагностика сервера TARVIS")
+        appendLine("Платформа приложения: Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT}")
+        appendLine("Отчёт создан приложением: ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
         appendLine("Проверено: ${formatter.format(Date(report.checkedAt))}")
         appendLine("Итог: ${report.overallStatus}")
         report.items.forEach { item ->
@@ -7242,7 +7289,7 @@ private fun serverDiagnosticsPlainText(report: DeviceCompatibilityReport): Strin
                 appendLine("Рекомендация: ${item.recommendation}")
             }
         }
-    }.trim()
+    }.trim())
 }
 
 private suspend fun collectServerDiagnostics(
@@ -7272,12 +7319,17 @@ private suspend fun collectServerDiagnostics(
     localItems += DeviceCheckItem(
         title = "Границы проверки",
         status = "проверяется сервер, а не сеть оператора",
-        details = "Режимы «UDP» и «TCP/TLS» относятся к внешнему пути телефона. Оба проверяют ответ сервера и восстанавливают потерянные каналы. На WDTT-сервере UDP-порты по-прежнему нужны. Прослушивание порта не доказывает его доступность извне или работу пути через TURN/MASQUE.",
+        details = "Режимы «UDP» и «TCP/TLS» относятся к внешнему пути телефона. Оба проверяют ответ сервера и восстанавливают потерянные каналы. На TARVIS-сервере UDP-порты по-прежнему нужны. Прослушивание порта не доказывает его доступность извне или работу пути через TURN/MASQUE.",
         recommendation = "Для проверки пути запустите подключение и откройте «Логи». «Проверить устройство» проверяет сеть телефона. Эта диагностика не определяет блокировку SIM.",
         severity = DeviceCheckSeverity.Info,
     )
     var directInspection = false
     val inspectionStartedAt = System.nanoTime()
+    var clockStartedAt = System.currentTimeMillis()
+    var clockStartedNanos = System.nanoTime()
+    var clockEndedAt = clockStartedAt
+    var clockElapsedMs = 0L
+    var clockOutput = ""
     val output = runSafeInspection(
         target = target,
         relayOperation = listOf(
@@ -7289,7 +7341,7 @@ private suspend fun collectServerDiagnostics(
         timeout = 80_000L,
     ) { ssh ->
         directInspection = true
-        ssh.exec(
+        val diagnosticsOutput = ssh.exec(
             rootShCommand(
                 serverDiagnosticsScript(
                     expectedDtlsPort = expectedDtlsPort,
@@ -7301,14 +7353,33 @@ private suspend fun collectServerDiagnostics(
             timeout = (85_000L - (System.nanoTime() - inspectionStartedAt) / 1_000_000L).coerceAtLeast(1_000L),
             preservePartialOnFailure = true,
         )
+        // A short separate read avoids treating the full network diagnostic duration
+        // as clock accuracy. Failure never discards the main report.
+        clockStartedAt = System.currentTimeMillis()
+        clockStartedNanos = System.nanoTime()
+        val remainingClockBudget = 80_000L - (System.nanoTime() - inspectionStartedAt) / 1_000_000L
+        clockOutput = if (remainingClockBudget > 1_000L) runCatching {
+            ssh.exec("printf 'WDTT_DIAG_CLOCK_MS=%s000\\n' \"${'$'}(date +%s)\"",
+                timeout = minOf(2_000L, remainingClockBudget - 500L), preservePartialOnFailure = true)
+        }.getOrDefault("") else ""
+        clockElapsedMs = (System.nanoTime() - clockStartedNanos) / 1_000_000L
+        clockEndedAt = System.currentTimeMillis()
+        diagnosticsOutput
     }.trim()
-    val remoteItems = parseServerDiagnosticsItems(output)
+    if (!directInspection) {
+        clockOutput = output
+        clockElapsedMs = (System.nanoTime() - clockStartedNanos) / 1_000_000L
+        clockEndedAt = System.currentTimeMillis()
+    }
+    localItems += com.wdtt.plus.serverClockDiagnosticItem(clockOutput, clockStartedAt, clockEndedAt, clockElapsedMs)
+    val parsedRemoteItems = parseServerDiagnosticsItems(output)
+    val remoteItems = if (parsedRemoteItems.isEmpty()) emptyList() else withServerIdentityDiagnostics(parsedRemoteItems)
     val outputIssue = serverDiagnosticsOutputIssue(output)
     if (!directInspection) {
         localItems[1] = DeviceCheckItem(
             title = "Доступ к серверу",
-            status = "через работающий WDTT",
-            details = "Прямое SSH-подключение не ответило. Сведения получены через безопасную проверку серверной части WDTT.",
+            status = "через работающий TARVIS",
+            details = "Прямое SSH-подключение не ответило. Сведения получены через безопасную проверку серверной части TARVIS.",
             recommendation = "Для расширенной диагностики нужен прямой SSH-доступ к выбранному VPS.",
             severity = DeviceCheckSeverity.Info,
         )
@@ -7431,7 +7502,7 @@ private suspend fun runSafeInspection(
 
     TunnelManager.noteDeployNetworkRoute(
         key = "deploy_safe_inspect_relay",
-        message = "Прямая проверка не ответила; читаем состояние сервера через активный WDTT.",
+        message = "Прямая проверка не ответила; читаем состояние сервера через активный TARVIS.",
         warning = false,
     )
     try {
@@ -7443,7 +7514,7 @@ private suspend fun runSafeInspection(
         ) {
             TunnelManager.noteDeployNetworkRoute(
                 key = "deploy_safe_inspect_legacy",
-                message = "Старая серверная часть не поддерживает безопасную проверку через WDTT; повторяем прямое SSH-подключение.",
+                message = "Старая серверная часть не поддерживает безопасную проверку через TARVIS; повторяем прямое SSH-подключение.",
                 warning = true,
             )
             var legacySession: Session? = null
@@ -7455,7 +7526,7 @@ private suspend fun runSafeInspection(
             }
         }
         throw IllegalStateException(
-            "Безопасная проверка не выполнена через активный WDTT: ${relayMessage.ifBlank { "сервер не ответил" }}. " +
+            "Безопасная проверка не выполнена через активный TARVIS: ${relayMessage.ifBlank { "сервер не ответил" }}. " +
                 "Прямая попытка: ${directFailure?.message.orEmpty()}",
             relayError,
         )
@@ -7647,7 +7718,7 @@ private class SSHClient(private val session: Session, private val pass: String) 
     }
 }
 
-private fun shellQuote(value: String): String {
+internal fun shellQuote(value: String): String {
     return "'" + value.replace("'", "'\"'\"'") + "'"
 }
 
@@ -7715,7 +7786,7 @@ private suspend fun runRootScript(
     val scriptFile = File(context.cacheDir, "wdtt-outbound-${System.currentTimeMillis()}.sh")
     val remotePath = "/tmp/${scriptFile.name}"
     try {
-        scriptFile.writeText(script.trimIndent() + "\n")
+        scriptFile.writeText(com.wdtt.plus.guardServerScript(script.trimIndent() + "\n", safeReadOnly))
         session = if (safeReadOnly) {
             createSafeReadOnlySshSession(target)
         } else {
@@ -7763,7 +7834,7 @@ private suspend fun runCheckedRootScript(
             createCriticalSshSession(target)
         }
         val output = SSHClient(session, target.pass)
-            .exec(rootCommand(script), timeout = timeout)
+            .exec(rootCommand(com.wdtt.plus.guardServerScript(script, safeReadOnly)), timeout = timeout)
             .trim()
         markerValue(output, "WDTT_ERROR")?.let {
             throw IllegalStateException(rootScriptErrorExcerpt(output))
@@ -8001,8 +8072,14 @@ private fun outboundReadPrelude(): String = """
 """.trimIndent()
 
 internal fun outboundStatusScript(): String = shellScript(
-    outboundShellPrelude(),
+    outboundReadPrelude(),
+    outboundProbeFunctions(),
     """
+    WDTT_SUBNET="${'$'}(ip -4 route show dev wdtt0 scope link 2>/dev/null | awk '{print ${'$'}1; exit}')"
+    [ -n "${'$'}WDTT_SUBNET" ] || WDTT_SUBNET="10.66.66.0/24"
+    wdtt_test_source() {
+      ip -4 -o addr show dev "${'$'}WDTT_IFACE" scope global 2>/dev/null | awk '{split(${'$'}4, value, "/"); print value[1]; exit}'
+    }
     MODE="direct"
     if [ -f /etc/wdtt/outbound.json ]; then
       MODE="${'$'}(grep -o '"outboundMode"[[:space:]]*:[[:space:]]*"[^"]*"' /etc/wdtt/outbound.json | sed 's/.*"outboundMode"[[:space:]]*:[[:space:]]*"//;s/".*//' | head -1)"
@@ -8018,13 +8095,13 @@ internal fun outboundStatusScript(): String = shellScript(
       *) MODE_LABEL="${'$'}MODE";;
     esac
     SERVER_IP="${'$'}(curl -4fsS --max-time 8 https://api.ipify.org 2>/dev/null || echo 'не удалось определить')"
-    echo "Текущий выход WDTT: ${'$'}MODE_LABEL"
-    echo "Подсеть клиентов WDTT: ${'$'}WDTT_SUBNET"
+    echo "Текущий выход TARVIS: ${'$'}MODE_LABEL"
+    echo "Подсеть клиентов TARVIS: ${'$'}WDTT_SUBNET"
     echo "Интерфейс клиентов: ${'$'}WDTT_IFACE"
     echo "Внешний IP самого сервера: ${'$'}SERVER_IP"
     case "${'$'}MODE" in
       direct)
-        echo "Проверочный выход WDTT: ${'$'}SERVER_IP (прямой выход)"
+        echo "Проверочный выход TARVIS: ${'$'}SERVER_IP (прямой выход)"
         ;;
       warp_free|imported_wg|wireguard_vps|tun_interface)
         TEST_SOURCE="${'$'}(wdtt_test_source)"
@@ -8033,13 +8110,13 @@ internal fun outboundStatusScript(): String = shellScript(
         WDTT_EXIT_IP=""
         [ -n "${'$'}TEST_SOURCE" ] && WDTT_EXIT_IP="${'$'}(wdtt_routed_public_ip "${'$'}TEST_SOURCE" "${'$'}STATUS_EXIT_IFACE" || true)"
         if [ -n "${'$'}WDTT_EXIT_IP" ]; then
-          echo "Проверочный выход WDTT: ${'$'}WDTT_EXIT_IP"
+          echo "Проверочный выход TARVIS: ${'$'}WDTT_EXIT_IP"
         else
           if [ "${'$'}MODE" = "tun_interface" ]; then
             TUN_STATUS_IFACE="${'$'}(cat "${'$'}WDTT_TUN_CONFIG_FILE" 2>/dev/null | head -n 1)"
-            echo "Проверочный выход WDTT: не удалось проверить через TUN-интерфейс ${'$'}{TUN_STATUS_IFACE:-не указан}"
+            echo "Проверочный выход TARVIS: не удалось проверить через TUN-интерфейс ${'$'}{TUN_STATUS_IFACE:-не указан}"
           else
-            echo "Проверочный выход WDTT: не удалось проверить через ${'$'}WDTT_WG_IFACE"
+            echo "Проверочный выход TARVIS: не удалось проверить через ${'$'}WDTT_WG_IFACE"
           fi
         fi
         if [ "${'$'}MODE" = "warp_free" ]; then
@@ -8057,28 +8134,28 @@ internal fun outboundStatusScript(): String = shellScript(
         fi
         ;;
       external_proxy)
-        echo "Проверочный выход WDTT: через внешний TCP-прокси; точный IP смотрите при проверке/диагностике прокси"
+        echo "Проверочный выход TARVIS: через внешний TCP-прокси; точный IP смотрите при проверке/диагностике прокси"
         ;;
       *)
-        echo "Проверочный выход WDTT: режим не распознан"
+        echo "Проверочный выход TARVIS: режим не распознан"
         ;;
     esac
     if systemctl is-active wdtt-3proxy >/dev/null 2>&1; then echo "Прокси на этом VPS: служба запущена"; else echo "Прокси на этом VPS: служба остановлена"; fi
     if systemctl is-enabled wdtt-3proxy >/dev/null 2>&1; then echo "Автозапуск прокси на этом VPS: включён"; else echo "Автозапуск прокси на этом VPS: выключен"; fi
-    if systemctl is-active wdtt-redsocks >/dev/null 2>&1; then echo "Служба внешнего TCP-прокси для WDTT: запущена"; else echo "Служба внешнего TCP-прокси для WDTT: остановлена"; fi
+    if systemctl is-active wdtt-redsocks >/dev/null 2>&1; then echo "Служба внешнего TCP-прокси для TARVIS: запущена"; else echo "Служба внешнего TCP-прокси для TARVIS: остановлена"; fi
     if systemctl is-enabled wdtt-redsocks >/dev/null 2>&1; then echo "Автозапуск внешнего TCP-прокси: включён"; else echo "Автозапуск внешнего TCP-прокси: выключен"; fi
     if command -v iptables >/dev/null 2>&1 &&
        iptables -t nat -C PREROUTING -i "${'$'}WDTT_IFACE" -p tcp -j WDTT_PROXY_OUT 2>/dev/null; then
-      echo "Маршрут обычного TCP-трафика WDTT через внешний прокси: применён"
+      echo "Маршрут обычного TCP-трафика TARVIS через внешний прокси: применён"
     else
-      echo "Маршрут обычного TCP-трафика WDTT через внешний прокси: отсутствует"
+      echo "Маршрут обычного TCP-трафика TARVIS через внешний прокси: отсутствует"
     fi
     if systemctl is-active wdtt-wg-exit.service >/dev/null 2>&1; then echo "Служба WireGuard-выхода: запущена"; else echo "Служба WireGuard-выхода: остановлена"; fi
     if systemctl is-enabled wdtt-wg-exit.service >/dev/null 2>&1; then echo "Автозапуск WireGuard-выхода: включён"; else echo "Автозапуск WireGuard-выхода: выключен"; fi
     if ip rule show 2>/dev/null | grep -Eq "from [^ ]+ lookup ${'$'}WDTT_TABLE([[:space:]]|${'$'})|from [^ ]+ lookup wdtt-exit([[:space:]]|${'$'})"; then
-      echo "Правило маршрутизации подсети WDTT: применено"
+      echo "Правило маршрутизации подсети TARVIS: применено"
     else
-      echo "Правило маршрутизации подсети WDTT: отсутствует"
+      echo "Правило маршрутизации подсети TARVIS: отсутствует"
     fi
     if ip route show table "${'$'}WDTT_TABLE" 2>/dev/null | grep -Eq "^default([[:space:]].*)? dev ${'$'}WDTT_WG_IFACE([[:space:]]|${'$'})"; then
       echo "Маршрут по умолчанию через WireGuard: применён"
@@ -8088,9 +8165,9 @@ internal fun outboundStatusScript(): String = shellScript(
     if command -v iptables >/dev/null 2>&1 &&
        iptables -t nat -S POSTROUTING 2>/dev/null |
          grep -q -- "-o ${'$'}WDTT_WG_IFACE .*--comment WDTT_EXIT .*MASQUERADE"; then
-      echo "NAT WireGuard-выхода для подсети WDTT: применён"
+      echo "NAT WireGuard-выхода для подсети TARVIS: применён"
     else
-      echo "NAT WireGuard-выхода для подсети WDTT: отсутствует"
+      echo "NAT WireGuard-выхода для подсети TARVIS: отсутствует"
     fi
     if command -v wg >/dev/null 2>&1 && wg show "${'$'}WDTT_WG_IFACE" >/dev/null 2>&1; then
       echo "WireGuard ${'$'}WDTT_WG_IFACE:"
@@ -8099,7 +8176,7 @@ internal fun outboundStatusScript(): String = shellScript(
       echo "WireGuard ${'$'}WDTT_WG_IFACE: не запущен"
     fi
     TUN_STATUS_IFACE="${'$'}(cat "${'$'}WDTT_TUN_CONFIG_FILE" 2>/dev/null | head -n 1)"
-    echo "TUN-интерфейс выхода WDTT: ${'$'}{TUN_STATUS_IFACE:-не настроен}"
+    echo "TUN-интерфейс выхода TARVIS: ${'$'}{TUN_STATUS_IFACE:-не настроен}"
     if [ -n "${'$'}TUN_STATUS_IFACE" ] && [ -d "/sys/class/net/${'$'}TUN_STATUS_IFACE" ]; then
       echo "Состояние TUN-интерфейса: ${'$'}(cat "/sys/class/net/${'$'}TUN_STATUS_IFACE/operstate" 2>/dev/null || echo неизвестно)"
     else
@@ -8110,9 +8187,9 @@ internal fun outboundStatusScript(): String = shellScript(
     if [ "${'$'}(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = "1" ]; then echo "Пересылка IPv4-пакетов: включена"; else echo "Пересылка IPv4-пакетов: выключена"; fi
     if [ -n "${'$'}TUN_STATUS_IFACE" ] &&
        ip rule show 2>/dev/null | grep -Eq "from [^ ]+ lookup ${'$'}WDTT_TUN_TABLE([[:space:]]|${'$'})"; then
-      echo "Правило маршрутизации WDTT через TUN: применено"
+      echo "Правило маршрутизации TARVIS через TUN: применено"
     else
-      echo "Правило маршрутизации WDTT через TUN: отсутствует"
+      echo "Правило маршрутизации TARVIS через TUN: отсутствует"
     fi
     if [ -n "${'$'}TUN_STATUS_IFACE" ] &&
        ip route show table "${'$'}WDTT_TUN_TABLE" 2>/dev/null |
@@ -8202,7 +8279,7 @@ private fun outboundProfileSaveScript(forms: OutboundProfileForms): String {
         // root-доступ к нему на основном сервере.
         b64Line("WG_VPS_PASSWORD_B64", ""),
         line("WG_VPS_PORT", port(forms.wireGuardExitPort)),
-        // DNS для клиентов задаётся в основных настройках WDTT, а не в
+        // DNS для клиентов задаётся в основных настройках TARVIS, а не в
         // policy-routed WireGuard-выходе.
         b64Line("WG_VPS_DNS_B64", ""),
         b64Line("IMPORTED_WG_CONFIG_B64", forms.importedWireGuardConfig),
@@ -8569,7 +8646,7 @@ internal fun outboundSnapshotScript(): String = shellScript(
     [ "${'$'}(cat "${'$'}WDTT_TUN_OWNER_FILE" 2>/dev/null | head -n 1)" = WDTT_TUN_EXIT_V1 ] && TUN_OWNED=1
     TUN_PRESENT=0
     # Сохранённое поле имени нужно лишь для повторного включения. Оно не
-    # означает, что WDTT уже настроил маршрутизацию через внешний TUN.
+    # означает, что TARVIS уже настроил маршрутизацию через внешний TUN.
     if [ "${'$'}TUN_OWNED" = 1 ]; then
       TUN_PRESENT=1
     fi
@@ -8757,7 +8834,7 @@ private fun outboundRestoreSummary(snapshot: OutboundServerSnapshot): String {
     if (snapshot.externalProxyPresent) {
         parts += if (snapshot.externalProxyActive) "Внешний TCP-прокси включён." else "Поля внешнего TCP-прокси заполнены."
     } else if (snapshot.externalProxyProfileSaved) {
-        parts += "Сохранены только поля внешнего TCP-прокси; служба и маршрутизация WDTT не настроены."
+        parts += "Сохранены только поля внешнего TCP-прокси; служба и маршрутизация TARVIS не настроены."
     }
     if (snapshot.wireGuardPresent) {
         parts += if (snapshot.wireGuardActive) "WireGuard-выход найден и запущен." else "Поля WireGuard-выхода заполнены."
@@ -8769,7 +8846,7 @@ private fun outboundRestoreSummary(snapshot: OutboundServerSnapshot): String {
             "Настройка TUN-интерфейса ${snapshot.tunInterface.ifBlank { "без имени" }} найдена, но маршрут сейчас не активен."
         }
     } else if (snapshot.tunProfileSaved) {
-        parts += "Сохранено только имя TUN-интерфейса для повторного включения; маршрутизация WDTT через него не настроена."
+        parts += "Сохранено только имя TUN-интерфейса для повторного включения; маршрутизация TARVIS через него не настроена."
     }
     if (snapshot.mode == "warp_free") {
         parts += if (snapshot.wireGuardActive) {
@@ -8811,7 +8888,7 @@ private suspend fun checkWireGuardExit(
               direct) MODE_LABEL="прямой выход";;
               *) MODE_LABEL="${'$'}MODE";;
             esac
-            echo "Активный режим WDTT: ${'$'}MODE_LABEL"
+            echo "Активный режим TARVIS: ${'$'}MODE_LABEL"
             if [ "${'$'}MODE" != ${shellQuote(expectedMode)} ]; then
               echo "Предупреждение: сейчас включён не режим «$expectedLabel»."
             fi
@@ -8846,20 +8923,20 @@ private suspend fun readOutboundDiagnostics(target: OutboundSshTarget): String =
             outboundStatusScript(),
             """
             echo
-            echo "Правила, которые выбирают выход для WDTT-пользователей:"
+            echo "Правила, которые выбирают выход для TARVIS-пользователей:"
             ROUTE_RULES="${'$'}(ip rule show | grep -E 'lookup (100|110|wdtt)|10\.66\.66' || true)"
             if [ -n "${'$'}ROUTE_RULES" ]; then
               printf '%s\n' "${'$'}ROUTE_RULES"
             else
-              echo "Отдельных правил выбора маршрута для WDTT сейчас нет."
+              echo "Отдельных правил выбора маршрута для TARVIS сейчас нет."
             fi
             echo
-            echo "Маршрутные таблицы WDTT-пользователей:"
+            echo "Маршрутные таблицы TARVIS-пользователей:"
             WDTT_ROUTES="${'$'}({ ip route show table 100 2>/dev/null; ip route show table 110 2>/dev/null; } || true)"
             if [ -n "${'$'}WDTT_ROUTES" ]; then
               printf '%s\n' "${'$'}WDTT_ROUTES"
             else
-              echo "Маршрутная таблица WDTT сейчас пуста."
+              echo "Маршрутная таблица TARVIS сейчас пуста."
             fi
             echo
             echo "Правила перенаправления через прокси, WireGuard или TUN:"
@@ -8867,13 +8944,13 @@ private suspend fun readOutboundDiagnostics(target: OutboundSshTarget): String =
             if [ -n "${'$'}REDIRECT_RULES" ]; then
               printf '%s\n' "${'$'}REDIRECT_RULES"
             else
-              echo "Управляемых правил WDTT через прокси, WireGuard или TUN сейчас нет."
+              echo "Управляемых правил TARVIS через прокси, WireGuard или TUN сейчас нет."
             fi
             echo
-            echo "Служба внешнего TCP-прокси WDTT:"
+            echo "Служба внешнего TCP-прокси TARVIS:"
             systemctl status wdtt-redsocks --no-pager -l 2>/dev/null | sed -n '1,12p' || echo "Служба wdtt-redsocks не найдена или systemctl недоступен."
             echo
-            echo "Служба существующего TUN-интерфейса WDTT:"
+            echo "Служба существующего TUN-интерфейса TARVIS:"
             systemctl status wdtt-tun-exit --no-pager -l 2>/dev/null | sed -n '1,12p' || echo "Служба wdtt-tun-exit не найдена или systemctl недоступен."
             echo
             echo "Локальный порт redsocks:"
@@ -8882,7 +8959,7 @@ private suspend fun readOutboundDiagnostics(target: OutboundSshTarget): String =
               if [ -n "${'$'}REDSOCKS_LISTEN" ]; then
                 printf '%s\n' "${'$'}REDSOCKS_LISTEN"
                 if printf '%s\n' "${'$'}REDSOCKS_LISTEN" | grep -q '127\\.0\\.0\\.1:12345'; then
-                  echo "Внимание: redsocks слушает только 127.0.0.1. Для трафика WDTT из PREROUTING нужен 0.0.0.0:12345, иначе пинги могут работать, а сайты у пользователей не открываться."
+                  echo "Внимание: redsocks слушает только 127.0.0.1. Для трафика TARVIS из PREROUTING нужен 0.0.0.0:12345, иначе пинги могут работать, а сайты у пользователей не открываться."
                 fi
               else
                 echo "redsocks сейчас не слушает порт 12345."
@@ -8900,7 +8977,7 @@ private suspend fun readOutboundDiagnostics(target: OutboundSshTarget): String =
         ssh.exec(rootCommand(script), timeout = 30000L)
     }.trim()
     DeployManager.updateProgress(1f, "Диагностика собрана.")
-    output
+    com.wdtt.plus.sanitizeSupportReportText(output)
 }
 
 internal fun disableOutboundExitScript(): String = shellScript(
@@ -8947,7 +9024,7 @@ internal fun disableOutboundExitScript(): String = shellScript(
     echo "WDTT_PROGRESS|0.75|Сохраняю режим прямого выхода через текущий сервер..."
     wdtt_write_mode "direct" "прямой выход"
     echo "WDTT_PROGRESS|1.0|Прямой выход включён."
-    echo "Внешний TCP-прокси, WireGuard- и TUN-выход отключены. WDTT-пользователи снова идут напрямую через текущий сервер."
+    echo "Внешний TCP-прокси, WireGuard- и TUN-выход отключены. TARVIS-пользователи снова идут напрямую через текущий сервер."
     """
 )
 
@@ -8989,7 +9066,7 @@ internal fun buildTunInterfaceExitScript(interfaceName: String): String {
           [ "${'$'}TUN_COLLISION" = 0 ] || { echo WDTT_ERROR=tun_exit_ownership_conflict; exit 2; }
         fi
 
-        echo "WDTT_PROGRESS|0.20|Отключаю прежний внешний выход WDTT..."
+        echo "WDTT_PROGRESS|0.20|Отключаю прежний внешний выход TARVIS..."
         wdtt_clear_external_out
         TUN_COMMITTED=0
         tun_rollback() {
@@ -9109,7 +9186,7 @@ internal fun buildTunInterfaceExitScript(interfaceName: String): String {
           if command -v logger >/dev/null 2>&1; then
             case "${'$'}new_state" in
               active) logger -t wdtt-tun-exit "TUN route is active";;
-              blocked) logger -t wdtt-tun-exit "TUN unavailable; WDTT direct exit is blocked";;
+              blocked) logger -t wdtt-tun-exit "TUN unavailable; TARVIS direct exit is blocked";;
               error) logger -t wdtt-tun-exit "TUN unavailable; fail-closed route could not be confirmed";;
             esac
           fi
@@ -9139,7 +9216,7 @@ internal fun buildTunInterfaceExitScript(interfaceName: String): String {
 
         cat >/etc/systemd/system/wdtt-tun-exit.service <<'WDTT_TUN_SERVICE'
         [Unit]
-        Description=WDTT Plus policy-routed existing TUN exit
+        Description=TARVIS policy-routed existing TUN exit
         After=network-online.target wdtt.service
         Wants=network-online.target
 
@@ -9180,7 +9257,7 @@ internal fun buildTunInterfaceExitScript(interfaceName: String): String {
           exit 3
         fi
         rm -f /tmp/wdtt-tun-exit-start.log
-        echo "WDTT_PROGRESS|0.78|Проверяю реальный выход трафика WDTT через ${'$'}TUN_IFACE..."
+        echo "WDTT_PROGRESS|0.78|Проверяю реальный выход трафика TARVIS через ${'$'}TUN_IFACE..."
         TEST_SOURCE="${'$'}(wdtt_test_source)"
         [ -n "${'$'}TEST_SOURCE" ] || {
           wdtt_clear_tun_out
@@ -9200,7 +9277,7 @@ internal fun buildTunInterfaceExitScript(interfaceName: String): String {
         TUN_COMMITTED=1
         trap - EXIT
         echo "WDTT_PROGRESS|1.0|Выход через TUN-интерфейс включён."
-        echo "TUN-выход включён только для WDTT-пользователей. Интерфейс: ${'$'}TUN_IFACE. Проверочный IP: ${'$'}EXIT_IP"
+        echo "TUN-выход включён только для TARVIS-пользователей. Интерфейс: ${'$'}TUN_IFACE. Проверочный IP: ${'$'}EXIT_IP"
         """
     )
 }
@@ -9253,12 +9330,12 @@ internal fun deleteTunInterfaceExitScript(): String = shellScript(
     """
     MODE="${'$'}(sed -n 's/.*"outboundMode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /etc/wdtt/outbound.json 2>/dev/null | head -n 1)"
     wdtt_require_tun_cleanup_ownership || { echo WDTT_ERROR=tun_exit_not_owned; exit 3; }
-    echo "WDTT_PROGRESS|0.25|Останавливаю управляемый TUN-выход WDTT..."
+    echo "WDTT_PROGRESS|0.25|Останавливаю управляемый TUN-выход TARVIS..."
     wdtt_clear_tun_out
     if [ "${'$'}MODE" = "tun_interface" ]; then
       wdtt_write_mode "direct" "прямой выход"
     fi
-    echo "WDTT_PROGRESS|0.55|Удаляю только файлы маршрутизации WDTT..."
+    echo "WDTT_PROGRESS|0.55|Удаляю только файлы маршрутизации TARVIS..."
     rm -f /etc/systemd/system/wdtt-tun-exit.service \
       /usr/local/lib/wdtt/tun-exit-route \
       /usr/local/lib/wdtt/tun-exit-watch \
@@ -9291,7 +9368,7 @@ internal fun deleteTunInterfaceExitScript(): String = shellScript(
       exit 3
     fi
     echo "WDTT_PROGRESS|1.0|Настройка TUN-выхода удалена."
-    echo "Служба и маршруты WDTT удалены. Сам TUN-интерфейс и создавшее его приложение не изменялись."
+    echo "Служба и маршруты TARVIS удалены. Сам TUN-интерфейс и создавшее его приложение не изменялись."
     """
 )
 
@@ -9460,7 +9537,7 @@ internal fun buildLocalProxyInstallScript(
         wdtt_progress 0.82 "Настраиваю службу wdtt-3proxy..."
         cat >/etc/systemd/system/wdtt-3proxy.service <<EOF
         [Unit]
-        Description=WDTT Plus authenticated proxy
+        Description=TARVIS authenticated proxy
         After=network-online.target
         Wants=network-online.target
 
@@ -9743,13 +9820,13 @@ private suspend fun enableExternalProxy(
         wdtt_install_redsocks_tools || true
         REDSOCKS_BIN="${'$'}(command -v redsocks || true)"
         [ -n "${'$'}REDSOCKS_BIN" ] || { echo WDTT_ERROR=redsocks_not_installed; exit 2; }
-        wdtt_progress 0.30 "Проверяю сетевые инструменты и интерфейс WDTT..."
+        wdtt_progress 0.30 "Проверяю сетевые инструменты и интерфейс TARVIS..."
         command -v iptables >/dev/null 2>&1 || { echo WDTT_ERROR=iptables_required; exit 2; }
         [ -d /sys/class/net/"${'$'}WDTT_IFACE" ] || { echo WDTT_ERROR=wdtt_iface_not_found; exit 2; }
         wdtt_progress 0.45 "Определяю адрес внешнего прокси..."
         PROXY_IP="${'$'}(getent ahostsv4 "${'$'}PROXY_HOST" | awk '{print ${'$'}1; exit}')"
         [ -n "${'$'}PROXY_IP" ] || PROXY_IP="${'$'}PROXY_HOST"
-        wdtt_progress 0.55 "Отключаю прежний внешний выход WDTT..."
+        wdtt_progress 0.55 "Отключаю прежний внешний выход TARVIS..."
         wdtt_clear_external_out
         wdtt_progress 0.65 "Записываю настройки внешнего прокси..."
         cat >/etc/wdtt/redsocks.conf <<EOF
@@ -9780,10 +9857,10 @@ private suspend fun enableExternalProxy(
         printf '%s' ${shellQuote(routesScriptBase64)} | base64 -d >/usr/local/lib/wdtt/redsocks-routes ||
           { echo WDTT_ERROR=external_proxy_helper_write_failed; exit 2; }
         chmod 700 /usr/local/lib/wdtt/redsocks-routes
-        wdtt_progress 0.76 "Настраиваю службу перенаправления WDTT..."
+        wdtt_progress 0.76 "Настраиваю службу перенаправления TARVIS..."
         cat >/etc/systemd/system/wdtt-redsocks.service <<EOF
         [Unit]
-        Description=WDTT Plus external proxy redirector
+        Description=TARVIS external proxy redirector
         After=network-online.target wdtt.service
         Wants=network-online.target
 
@@ -9809,10 +9886,10 @@ private suspend fun enableExternalProxy(
           echo WDTT_ERROR=external_proxy_service_inactive
           exit 3
         fi
-        wdtt_progress 0.92 "Направляю обычные TCP-подключения WDTT через внешний TCP-прокси..."
+        wdtt_progress 0.92 "Направляю обычные TCP-подключения TARVIS через внешний TCP-прокси..."
         /usr/local/lib/wdtt/redsocks-routes up "${'$'}PROXY_IP" ||
           { echo WDTT_ERROR=external_proxy_route_install_failed; wdtt_clear_external_out; wdtt_write_mode "direct" "rollback after external proxy route error"; exit 3; }
-        wdtt_progress 0.96 "Проверяю путь WDTT через внешний TCP-прокси..."
+        wdtt_progress 0.96 "Проверяю путь TARVIS через внешний TCP-прокси..."
         if ! wdtt_test_redsocks_path "${'$'}PROXY_IP"; then
           wdtt_clear_external_out
           wdtt_write_mode "direct" "rollback after external proxy error"
@@ -9820,8 +9897,8 @@ private suspend fun enableExternalProxy(
         fi
         wdtt_write_mode "external_proxy" "${'$'}PROXY_KIND://${'$'}PROXY_HOST:${'$'}PROXY_PORT"
         wdtt_progress 1.0 "Внешний TCP-прокси включён."
-        echo "Внешний TCP-прокси включён для обычных TCP-подключений WDTT-пользователей. UDP, QUIC и голосовой трафик через него не перенаправляются."
-        echo "Подсеть клиентов WDTT: ${'$'}WDTT_SUBNET"
+        echo "Внешний TCP-прокси включён для обычных TCP-подключений TARVIS-пользователей. UDP, QUIC и голосовой трафик через него не перенаправляются."
+        echo "Подсеть клиентов TARVIS: ${'$'}WDTT_SUBNET"
         echo "Прокси: ${'$'}PROXY_KIND://${'$'}PROXY_HOST:${'$'}PROXY_PORT"
         """
     )
@@ -9977,7 +10054,7 @@ internal fun wireGuardPolicyScript(mode: String, detail: String): String = shell
     command -v wg-quick >/dev/null 2>&1 || { echo WDTT_ERROR=wireguard_tools_required; exit 2; }
     command -v iptables >/dev/null 2>&1 || { echo WDTT_ERROR=iptables_required; exit 2; }
     sed -i -E '/^[[:space:]]*DNS[[:space:]]*=/Id' /etc/wireguard/wg-wdtt-exit.conf
-    echo "WDTT_PROGRESS|0.72|Отключаю прежний внешний выход WDTT..."
+    echo "WDTT_PROGRESS|0.72|Отключаю прежний внешний выход TARVIS..."
     wdtt_clear_external_out
     echo "WDTT_PROGRESS|0.78|Создаю постоянную службу WireGuard-выхода..."
     mkdir -p /usr/local/lib/wdtt /etc/wdtt-plus/wg-exit
@@ -10038,7 +10115,7 @@ internal fun wireGuardPolicyScript(mode: String, detail: String): String = shell
     chmod 700 /usr/local/lib/wdtt/wg-exit-up /usr/local/lib/wdtt/wg-exit-down
     cat >/etc/systemd/system/wdtt-wg-exit.service <<'WDTT_WG_SERVICE'
     [Unit]
-    Description=WDTT Plus policy-routed WireGuard exit
+    Description=TARVIS policy-routed WireGuard exit
     After=network-online.target wdtt.service
     Wants=network-online.target
 
@@ -10052,7 +10129,7 @@ internal fun wireGuardPolicyScript(mode: String, detail: String): String = shell
     WantedBy=multi-user.target
     WDTT_WG_SERVICE
     systemctl daemon-reload
-    echo "WDTT_PROGRESS|0.84|Поднимаю WireGuard-интерфейс и маршруты WDTT..."
+    echo "WDTT_PROGRESS|0.84|Поднимаю WireGuard-интерфейс и маршруты TARVIS..."
     if ! systemctl enable --now wdtt-wg-exit.service >/tmp/wdtt-wg-exit-start.log 2>&1 ||
        ! systemctl is-active --quiet wdtt-wg-exit.service; then
       echo "WireGuard-служба не запустилась; очищаю частично созданный интерфейс и маршруты."
@@ -10077,12 +10154,12 @@ internal fun wireGuardPolicyScript(mode: String, detail: String): String = shell
         exit 3
       fi
     fi
-    echo "WDTT_PROGRESS|0.95|Сохраняю новый режим выхода WDTT..."
+    echo "WDTT_PROGRESS|0.95|Сохраняю новый режим выхода TARVIS..."
     wdtt_write_mode ${shellQuote(mode)} ${shellQuote(detail)}
     sleep 1
     echo "WDTT_PROGRESS|1.0|WireGuard-выход включён."
-    echo "Выход через WireGuard включён только для WDTT-пользователей."
-    echo "Подсеть клиентов WDTT: ${'$'}WDTT_SUBNET"
+    echo "Выход через WireGuard включён только для TARVIS-пользователей."
+    echo "Подсеть клиентов TARVIS: ${'$'}WDTT_SUBNET"
     wg show "${'$'}WDTT_WG_IFACE" | sed -E 's/(private key: ).*/\1(скрыт)/' || true
     """
 )
@@ -10249,7 +10326,7 @@ private fun freeWarpWatchdogInstallScript(): String = """
     chmod 700 /usr/local/lib/wdtt/warp-watchdog
     cat >/etc/systemd/system/wdtt-warp-watchdog.service <<'WDTT_WARP_WATCHDOG_SERVICE'
     [Unit]
-    Description=WDTT Plus free WARP health check
+    Description=TARVIS free WARP health check
     After=network-online.target wdtt-wg-exit.service
 
     [Service]
@@ -10258,7 +10335,7 @@ private fun freeWarpWatchdogInstallScript(): String = """
     WDTT_WARP_WATCHDOG_SERVICE
     cat >/etc/systemd/system/wdtt-warp-watchdog.timer <<'WDTT_WARP_WATCHDOG_TIMER'
     [Unit]
-    Description=Check WDTT Plus free WARP every five minutes
+    Description=Check TARVIS free WARP every five minutes
 
     [Timer]
     OnBootSec=2min
@@ -10546,7 +10623,7 @@ internal fun buildFreeWarpInstallScript(mtu: Int = 1280): String {
         fi
         if [ "${'$'}NEED_REGISTER" = 1 ]; then
           echo "WDTT_PROGRESS|0.46|Регистрирую бесплатный профиль Cloudflare WARP..."
-          if ! /usr/local/bin/wgcf --config "${'$'}ACCOUNT" register --accept-tos --name "WDTT Plus" --model "WDTT Plus Server" >/tmp/wdtt-wgcf-register.log 2>&1; then
+          if ! /usr/local/bin/wgcf --config "${'$'}ACCOUNT" register --accept-tos --name "TARVIS" --model "TARVIS Server" >/tmp/wdtt-wgcf-register.log 2>&1; then
             if [ ! -f "${'$'}ACCOUNT" ] || ! /usr/local/bin/wgcf --config "${'$'}ACCOUNT" status >/dev/null 2>&1; then
               REGISTER_ERROR="${'$'}(wdtt_wgcf_registration_error /tmp/wdtt-wgcf-register.log)"
               rm -f /tmp/wdtt-wgcf-register.log
@@ -10599,7 +10676,7 @@ internal fun buildFreeWarpInstallScript(mtu: Int = 1280): String {
           exit 3
         fi
         echo "WDTT_PROGRESS|1.0|Бесплатный WARP установлен и проверен."
-        echo "Бесплатный WARP включён только для WDTT-пользователей."
+        echo "Бесплатный WARP включён только для TARVIS-пользователей."
         echo "Подобрано: MTU ${'$'}WARP_SELECTED_MTU, endpoint ${'$'}WARP_SELECTED_ENDPOINT."
         [ -n "${'$'}WARP_LAST_EXIT_IP" ] && echo "Проверочный выходной IP Cloudflare: ${'$'}WARP_LAST_EXIT_IP"
         [ -n "${'$'}WARP_LAST_HANDSHAKE" ] && [ "${'$'}WARP_LAST_HANDSHAKE" != 0 ] && echo "WireGuard-рукопожатие WARP получено."
@@ -10733,7 +10810,7 @@ private suspend fun resetFreeWarpRegistration(target: OutboundSshTarget): String
             echo "WDTT_PROGRESS|0.20|Останавливаю WARP и автопроверку..."
             systemctl disable --now wdtt-warp-watchdog.timer wdtt-warp-watchdog.service 2>/dev/null || true
             if [ "${'$'}MODE" = "warp_free" ] || [ "${'$'}WARP_OWNS_ACTIVE_WG" = 1 ]; then
-              echo "WDTT_PROGRESS|0.45|Возвращаю прямой выход WDTT..."
+              echo "WDTT_PROGRESS|0.45|Возвращаю прямой выход TARVIS..."
               wdtt_clear_wireguard_out
               wdtt_write_mode "direct" "WARP registration reset"
             fi
@@ -10757,9 +10834,9 @@ private suspend fun resetFreeWarpRegistration(target: OutboundSshTarget): String
             echo "WDTT_PROGRESS|1.0|Регистрация WARP сброшена."
             echo "Текущая регистрация, ключи и профиль WARP удалены. Проверенный wgcf оставлен на сервере."
             if [ "${'$'}MODE" = "warp_free" ] || [ "${'$'}WARP_OWNS_ACTIVE_WG" = 1 ]; then
-              echo "WDTT-пользователи снова выходят напрямую через текущий VPS. Для новой регистрации нажмите «Установить / восстановить»."
+              echo "TARVIS-пользователи снова выходят напрямую через текущий VPS. Для новой регистрации нажмите «Установить / восстановить»."
             else
-              echo "Активный режим выхода WDTT не был WARP; он не изменён."
+              echo "Активный режим выхода TARVIS не был WARP; он не изменён."
             fi
             """
         )
@@ -10803,7 +10880,7 @@ private suspend fun deleteFreeWarp(target: OutboundSshTarget): String = withCont
             echo "WDTT_PROGRESS|0.20|Останавливаю автоматическую проверку WARP..."
             systemctl disable --now wdtt-warp-watchdog.timer wdtt-warp-watchdog.service 2>/dev/null || true
             if [ "${'$'}MODE" = "warp_free" ] || [ "${'$'}WARP_OWNS_ACTIVE_WG" = 1 ]; then
-              echo "WDTT_PROGRESS|0.45|Возвращаю прямой выход WDTT..."
+              echo "WDTT_PROGRESS|0.45|Возвращаю прямой выход TARVIS..."
               wdtt_clear_wireguard_out
               wdtt_write_mode "direct" "прямой выход"
             fi
@@ -10833,7 +10910,7 @@ private suspend fun deleteFreeWarp(target: OutboundSshTarget): String = withCont
             echo "WDTT_PROGRESS|1.0|Бесплатный WARP удалён."
             echo "Регистрация, ключи, профиль и автоматическая проверка WARP удалены с сервера."
             if [ "${'$'}MODE" = "warp_free" ] || [ "${'$'}WARP_OWNS_ACTIVE_WG" = 1 ]; then
-              echo "WDTT-пользователи снова выходят напрямую через текущий VPS."
+              echo "TARVIS-пользователи снова выходят напрямую через текущий VPS."
             else
               echo "Другой активный режим выхода не изменён."
             fi
@@ -10937,7 +11014,7 @@ internal fun deleteImportedWireGuardExitScript(): String = shellScript(
     fi
     echo "WDTT_PROGRESS|1.0|VPN/WireGuard-файл удалён."
     if [ "${'$'}OWNS_ACTIVE" = 1 ]; then
-      echo "VPN/WireGuard-файл удалён, выход WDTT возвращён напрямую через текущий сервер."
+      echo "VPN/WireGuard-файл удалён, выход TARVIS возвращён напрямую через текущий сервер."
     else
       echo "Сохранённая копия VPN/WireGuard-файла удалена. Другой активный режим выхода не изменён."
     fi
@@ -11038,7 +11115,7 @@ internal fun deleteWireGuardVpsForeignScript(): String = """
     fi
     if [ "${'$'}OWNED" != 1 ]; then
       echo WDTT_FOREIGN_WG_REMOVED=1
-      echo "На дополнительном VPS созданная WDTT конфигурация WireGuard уже отсутствует."
+      echo "На дополнительном VPS созданная TARVIS конфигурация WireGuard уже отсутствует."
       exit 0
     fi
     echo "WDTT_PROGRESS|0.72|Останавливаю WireGuard на дополнительном VPS..."
@@ -11113,7 +11190,7 @@ private suspend fun deleteWireGuardExitVps(
         require(markerValue(foreignOutput, "WDTT_FOREIGN_WG_REMOVED") == "1") {
             "дополнительный VPS не подтвердил удаление WireGuard"
         }
-        "Выход через другой сервер удалён: текущий VPS использует прямой выход, созданные WDTT настройки дополнительного VPS очищены."
+        "Выход через другой сервер удалён: текущий VPS использует прямой выход, созданные TARVIS настройки дополнительного VPS очищены."
     } finally {
         try { currentSession?.disconnect() } catch (_: Exception) {}
         try { foreignSession?.disconnect() } catch (_: Exception) {}
@@ -11142,7 +11219,7 @@ private suspend fun installWireGuardExitVps(
     var foreignTouched = false
     var currentTouched = false
     try {
-        DeployManager.updateProgress(0.10f, "Подключаюсь к текущему серверу WDTT...")
+        DeployManager.updateProgress(0.10f, "Подключаюсь к текущему серверу TARVIS...")
         currentSession = createCriticalSshSession(current)
         DeployManager.updateProgress(0.18f, "Подключаюсь к другому серверу для WireGuard-выхода...")
         foreignSession = createCriticalSshSession(
@@ -11339,7 +11416,7 @@ private suspend fun installWireGuardExitVps(
         currentTouched = false
         foreignTouched = false
         DeployManager.updateProgress(1f, "WireGuard-выход через другой сервер включён.")
-        output.trim().ifBlank { "Выход через WireGuard включён для WDTT-пользователей." }
+        output.trim().ifBlank { "Выход через WireGuard включён для TARVIS-пользователей." }
     } catch (e: Exception) {
         var rollbackIncomplete = false
         if (foreignTouched) {
@@ -11565,19 +11642,10 @@ private suspend fun checkExistingInstall(
     )
 	val output = runSafeInspection(target, listOf("existing-install"), 30_000L) { ssh ->
 		verifyRootAccess(ssh)
-		ssh.exec(
-			rootCommand(
-				"printf 'SERVICE=%s\\n' \"$([ -e /etc/systemd/system/wdtt.service ] || [ -L /etc/systemd/system/wdtt.service ] || [ -e /lib/systemd/system/wdtt.service ] || [ -e /run/systemd/system/wdtt.service ] && echo 1 || echo 0)\"; " +
-					"printf 'BINARY=%s\\n' \"$([ -e /usr/local/bin/wdtt-server ] || [ -L /usr/local/bin/wdtt-server ] && echo 1 || echo 0)\"; " +
-					"printf 'CONFIG_DIR=%s\\n' \"$([ -e /etc/wdtt ] || [ -L /etc/wdtt ] || [ -e /var/lib/wdtt-server-installer ] || [ -L /var/lib/wdtt-server-installer ] || [ -e /sys/class/net/wdtt0 ] && echo 1 || echo 0)\"; " +
-					"printf 'ACCESS_DB=%s\\n' \"$([ -e /etc/wdtt/passwords.json ] || [ -L /etc/wdtt/passwords.json ] && echo 1 || echo 0)\"; " +
-					"printf 'WG_KEYS=%s\\n' \"$([ -e /etc/wdtt/wg-keys.dat ] || [ -L /etc/wdtt/wg-keys.dat ] && echo 1 || echo 0)\"; " +
-					"printf 'ACTIVE=%s\\n' \"$(systemctl is-active wdtt 2>/dev/null || true)\"; " +
-                    standaloneInstallerOwnershipProbeScript() + "\n" +
-                    serverUpdateRollbackProbeScript()
-			),
-			timeout = 15000L
-		)
+        ssh.execChecked(
+            rootCommand(serverInstallationTraceProbeScript() + "\n" + serverUpdateRollbackProbeScript()),
+            timeout = 15000L,
+        )
 	}
 	if (output.startsWith("error:", ignoreCase = true) || output.contains("\nerror:", ignoreCase = true)) {
 		throw IllegalStateException(output.trim().take(300))
@@ -11588,9 +11656,15 @@ private suspend fun checkExistingInstall(
 			serviceExists = flag("SERVICE"),
 			binaryExists = flag("BINARY"),
 			configDirExists = flag("CONFIG_DIR"),
+            installationTraceExists = existingInstallTraceExists(output),
 			accessDbExists = flag("ACCESS_DB"),
 			wgKeysExist = flag("WG_KEYS"),
 			active = Regex("^ACTIVE=active$", RegexOption.MULTILINE).containsMatchIn(output),
+            alternateServiceExists = flag("SERVICE_ALTERNATE"),
+            interfaceExists = flag("INTERFACE"),
+            installerStateExists = flag("INSTALLER_STATE"),
+            runtimeSocketExists = flag("RUNTIME_SOCKET"),
+            sysctlExists = flag("SYSCTL"),
 			standaloneManaged = markerValue(output, "WDTT_STANDALONE_MANAGED") == "1",
             androidDeployManaged = markerValue(output, "WDTT_ANDROID_DEPLOY_MANAGED") == "1",
             legacyAndroidDeployCandidate = markerValue(output, "WDTT_LEGACY_ANDROID_DEPLOY_CANDIDATE") == "1",
@@ -11610,19 +11684,34 @@ internal fun validateExistingInstallProbe(output: String) {
     require(flags.all { name ->
         val matches = Regex("^$name=([01])$", RegexOption.MULTILINE).findAll(output).toList()
         matches.size == 1
-    } && markerValue(output, "ACTIVE") != null && markerValue(output, "WDTT_UPDATE_BACKUP_STATUS") != null) {
+    } && listOf("SERVICE_ALTERNATE", "INTERFACE", "INSTALLER_STATE", "RUNTIME_SOCKET", "SYSCTL", "WDTT_INSTALL_TRACE").all { name ->
+        val values = Regex("^$name=(.*)$", RegexOption.MULTILINE).findAll(output).toList()
+        values.isEmpty() || (values.size == 1 && values.single().groupValues[1] in setOf("0", "1"))
+    } && markerValue(output, "ACTIVE") in setOf("active", "inactive", "failed", "unknown", "activating", "deactivating") &&
+        markerValue(output, "WDTT_UPDATE_BACKUP_STATUS") != null) {
         "Проверка VPS вернула неполные сведения. Установка не запущена; повторите проверку."
     }
+}
+
+internal fun existingInstallTraceExists(output: String): Boolean {
+    val trace = markerValue(output, "WDTT_INSTALL_TRACE")
+    val versions = Regex("^WDTT_INSTALL_PROBE_VERSION=(.*)$", RegexOption.MULTILINE).findAll(output).toList()
+    // Legacy probes did not reliably count dangling links. Only the detailed
+    // version-2 probe may declare an existing config directory harmless.
+    val detailedProbe = versions.singleOrNull()?.groupValues?.get(1)?.trim() == "2"
+    return trace == "1" || (markerValue(output, "CONFIG_DIR") == "1" && (!detailedProbe || trace != "0"))
 }
 
 private fun markerValue(output: String, name: String): String? =
     Regex("^$name=(.*)$", setOf(RegexOption.MULTILINE)).find(output)?.groupValues?.getOrNull(1)?.trim()
 
+
 internal fun standaloneInstallerOwnershipProbeScript(pathPrefix: String = ""): String {
     val normalizedPrefix = pathPrefix.trimEnd('/')
-    return """
+    return serverInstallationFileHelpers() + "\n" + """
     root_prefix=${shellQuote(normalizedPrefix)}
     ownership="${'$'}root_prefix/var/lib/wdtt-server-installer/ownership"
+    manual_transaction="${'$'}root_prefix/var/lib/wdtt-server-installer/transaction"
     unit="${'$'}root_prefix/etc/systemd/system/wdtt.service"
     binary="${'$'}root_prefix/usr/local/bin/wdtt-server"
     config="${'$'}root_prefix/etc/wdtt"
@@ -11645,20 +11734,24 @@ internal fun standaloneInstallerOwnershipProbeScript(pathPrefix: String = ""): S
       android_marker_present=1
     fi
     android_deploy_managed=0
-    if [ "${'$'}android_marker_present" = "1" ] &&
+    if [ ! -e "${'$'}ownership" ] && [ ! -L "${'$'}ownership" ] &&
+       [ ! -e "${'$'}manual_transaction" ] && [ ! -L "${'$'}manual_transaction" ] &&
+       [ "${'$'}android_marker_present" = "1" ] &&
        [ -f "${'$'}binary" ] && [ ! -L "${'$'}binary" ] && [ -x "${'$'}binary" ] &&
        [ -d "${'$'}config" ] && [ ! -L "${'$'}config" ] &&
        [ -f "${'$'}passwords" ] && [ ! -L "${'$'}passwords" ] && [ -s "${'$'}passwords" ] &&
        [ -f "${'$'}wg_keys" ] && [ ! -L "${'$'}wg_keys" ] && [ -s "${'$'}wg_keys" ] &&
        grep -Eq '^ExecStart=/usr/local/bin/wdtt-server([[:space:]]|${'$'})' "${'$'}unit" &&
-       grep -Eq '(^|[[:space:]])-config-dir[[:space:]]+/etc/wdtt([[:space:]]|${'$'})' "${'$'}unit" &&
-       grep -Fq 'wdtt0' "${'$'}unit"; then
+       grep -Eq '(^|[[:space:]])-config-dir[[:space:]]+/etc/wdtt([[:space:]]|${'$'})' "${'$'}unit"; then
       android_deploy_managed=1
       printf 'WDTT_ANDROID_DEPLOY_MANAGED=1\n'
     else
       printf 'WDTT_ANDROID_DEPLOY_MANAGED=0\n'
     fi
-    if [ -f "${'$'}unit" ] && [ ! -L "${'$'}unit" ] &&
+    if [ ! -e "${'$'}ownership" ] && [ ! -L "${'$'}ownership" ] &&
+       [ ! -e "${'$'}manual_transaction" ] && [ ! -L "${'$'}manual_transaction" ] &&
+       ! grep -q '^# WDTT deploy compatibility:' "${'$'}unit" 2>/dev/null &&
+       [ -f "${'$'}unit" ] && [ ! -L "${'$'}unit" ] &&
        [ -f "${'$'}binary" ] && [ ! -L "${'$'}binary" ] && [ -x "${'$'}binary" ] &&
        [ -d "${'$'}config" ] && [ ! -L "${'$'}config" ] &&
        [ -f "${'$'}passwords" ] && [ ! -L "${'$'}passwords" ] && [ -s "${'$'}passwords" ] &&
@@ -11676,7 +11769,8 @@ internal fun standaloneInstallerOwnershipProbeScript(pathPrefix: String = ""): S
         ! -path "${'$'}passwords" ! -path "${'$'}wg_keys" ! -path "${'$'}preserved_marker" \
         -print -quit 2>/dev/null || true)"
     fi
-    if [ ! -e "${'$'}ownership" ] && [ ! -L "${'$'}ownership" ] &&
+    if [ ! -e "${'$'}manual_transaction" ] && [ ! -L "${'$'}manual_transaction" ] &&
+       [ ! -e "${'$'}ownership" ] && [ ! -L "${'$'}ownership" ] &&
        [ ! -e "${'$'}unit" ] && [ ! -L "${'$'}unit" ] &&
        [ ! -e "${'$'}binary" ] && [ ! -L "${'$'}binary" ] &&
        [ -d "${'$'}config" ] && [ ! -L "${'$'}config" ] &&
@@ -11696,7 +11790,8 @@ internal fun standaloneInstallerOwnershipProbeScript(pathPrefix: String = ""): S
     if [ -d "${'$'}config" ] && [ ! -L "${'$'}config" ]; then
       incomplete_extra="${'$'}(find "${'$'}config" -mindepth 1 -maxdepth 1 ! -path "${'$'}passwords" -print -quit 2>/dev/null || true)"
     fi
-    if [ "${'$'}android_deploy_managed" = "0" ] &&
+    if [ ! -e "${'$'}manual_transaction" ] && [ ! -L "${'$'}manual_transaction" ] &&
+       [ "${'$'}android_deploy_managed" = "0" ] &&
        [ "${'$'}android_marker_present" = "1" ] &&
        [ ! -e "${'$'}ownership" ] && [ ! -L "${'$'}ownership" ] &&
        { { [ ! -e "${'$'}binary" ] && [ ! -L "${'$'}binary" ]; } ||
@@ -11708,7 +11803,8 @@ internal fun standaloneInstallerOwnershipProbeScript(pathPrefix: String = ""): S
        { { [ ! -e "${'$'}wg_keys" ] && [ ! -L "${'$'}wg_keys" ]; } ||
          { [ -f "${'$'}wg_keys" ] && [ ! -L "${'$'}wg_keys" ]; }; }; then
       printf 'WDTT_INCOMPLETE_ANDROID_DEPLOY_CANDIDATE=1\n'
-    elif [ ! -e "${'$'}ownership" ] && [ ! -L "${'$'}ownership" ] &&
+    elif [ ! -e "${'$'}manual_transaction" ] && [ ! -L "${'$'}manual_transaction" ] &&
+       [ ! -e "${'$'}ownership" ] && [ ! -L "${'$'}ownership" ] &&
        [ ! -e "${'$'}unit" ] && [ ! -L "${'$'}unit" ] &&
        [ ! -e "${'$'}binary" ] && [ ! -L "${'$'}binary" ] &&
        [ -d "${'$'}config" ] && [ ! -L "${'$'}config" ] &&
@@ -11720,7 +11816,14 @@ internal fun standaloneInstallerOwnershipProbeScript(pathPrefix: String = ""): S
     else
       printf 'WDTT_INCOMPLETE_ANDROID_DEPLOY_CANDIDATE=0\n'
     fi
-    if [ -f "${'$'}unit" ] || [ -f "${'$'}binary" ] || [ -d "${'$'}config" ] ||
+    # Archived manual-installer data is informational. Active ownership and
+    # pending transactions are checked explicitly below; archives are untouched.
+    if wdtt_path_present "${'$'}root_prefix/lib/systemd/system/wdtt.service" ||
+       wdtt_path_present "${'$'}root_prefix/run/systemd/system/wdtt.service" ||
+       wdtt_path_present "${'$'}root_prefix/sys/class/net/wdtt0" ||
+       wdtt_path_present "${'$'}root_prefix/run/wdtt/admin.sock" ||
+       [ -e "${'$'}ownership" ] || [ -L "${'$'}ownership" ] || [ -e "${'$'}manual_transaction" ] || [ -L "${'$'}manual_transaction" ] ||
+       [ -e "${'$'}unit" ] || [ -L "${'$'}unit" ] || [ -e "${'$'}binary" ] || [ -L "${'$'}binary" ] || wdtt_config_state_present "${'$'}config" ||
        [ -f "${'$'}passwords" ] || [ -f "${'$'}wg_keys" ]; then
       printf 'WDTT_INSTALL_TRACE=1\n'
     else
@@ -11728,6 +11831,7 @@ internal fun standaloneInstallerOwnershipProbeScript(pathPrefix: String = ""): S
     fi
 """.trimIndent()
 }
+
 
 internal fun deploymentOwnershipFromProbe(output: String): DeploymentOwnership {
     val requiredMarkers = listOf(
@@ -11807,12 +11911,12 @@ internal fun assertDeploymentMayBeUpdated(
                 "и не перезаписывает такую установку; используйте server-installer/install.sh на VPS."
         )
         ownership == DeploymentOwnership.UnknownExisting -> throw IllegalStateException(
-            "на сервере есть неизвестная установка WDTT без безопасных признаков Android-деплоя. " +
+            "на сервере есть неизвестная установка TARVIS без безопасных признаков Android-деплоя. " +
                 "Изменяющая операция остановлена."
         )
         mode == DeployMode.FreshInstall && ownership != DeploymentOwnership.NoInstall ->
             throw IllegalStateException(
-                "первичная установка остановлена: на сервере появились следы WDTT. " +
+                "первичная установка остановлена: на сервере появились следы TARVIS. " +
                     "Повторите проверку и выберите безопасное действие для найденной установки."
             )
         mode == DeployMode.PreserveData && ownership !in setOf(
@@ -11885,9 +11989,9 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
             "не удалось подтвердить, что адрес в «деплое»" in lower ->
             error.message.orEmpty().take(420).ifBlank { raw.take(420) }
         "эта операция изменяет сервер и не выполняется через активный wdtt" in lower ->
-            "Эта операция изменяет сервер и поэтому не выполняется через активный WDTT. " +
+            "Эта операция изменяет сервер и поэтому не выполняется через активный TARVIS. " +
                 "При подключении к этому же серверу это защищает от обрыва управления. " +
-                "Используйте прямой интернет или временно отключите WDTT. " +
+                "Используйте прямой интернет или временно отключите TARVIS. " +
                 "Управление другим сервером через отдельный активный профиль пока не поддерживается."
         "3proxy_source_no_curl" in lower ->
             "не удалось скачать исходники 3proxy: на сервере нет curl, и пакетный менеджер не смог его поставить."
@@ -11942,15 +12046,15 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
         "external_proxy_helper_write_failed" in lower ->
             "не удалось безопасно записать служебный скрипт маршрутизации внешнего прокси. Проверьте наличие coreutils/base64 и права записи в /usr/local/lib/wdtt."
         "external_proxy_route_install_failed" in lower ->
-            "служба внешнего прокси запустилась, но сервер не применил постоянное правило маршрутизации WDTT. Режим отключён и прямой выход сохранён."
+            "служба внешнего прокси запустилась, но сервер не применил постоянное правило маршрутизации TARVIS. Режим отключён и прямой выход сохранён."
         "external_proxy_apply_failed" in lower ->
             externalProxyFailureMessage(rawFull)
         "external_proxy_test_not_redirected" in lower ->
-            "проверочный запрос не прошёл через правило перенаправления redsocks. Внешний прокси отключён, восстановлен прямой выход WDTT."
+            "проверочный запрос не прошёл через правило перенаправления redsocks. Внешний прокси отключён, восстановлен прямой выход TARVIS."
         "external_proxy_test_temp_failed" in lower ->
             "не удалось создать временный файл проверки прокси. Внешний выход отключён; проверьте свободное место и права в /tmp на сервере."
         "external_proxy_test_rule_failed" in lower ->
-            "сервер не разрешил создать временное правило для проверки пути WDTT через внешний прокси. Режим не считается проверенным и был отключён."
+            "сервер не разрешил создать временное правило для проверки пути TARVIS через внешний прокси. Режим не считается проверенным и был отключён."
         "external_proxy_remove_failed" in lower ->
             "сервер не подтвердил полное удаление внешнего TCP-прокси. Служба, конфигурация или правило перенаправления ещё остались."
         "redsocks_not_installed" in lower ->
@@ -11958,9 +12062,9 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
         "iptables_required" in lower ->
             "на сервере не найдены правила межсетевого экрана iptables, без них этот режим не включить."
         "wdtt_iface_not_found" in lower ->
-            "на сервере не найден интерфейс WDTT. Сначала запустите сервер WDTT Plus и проверьте подключение."
+            "на сервере не найден интерфейс TARVIS. Сначала запустите сервер TARVIS и проверьте подключение."
         "wdtt_test_source_missing" in lower ->
-            "интерфейс WDTT запущен без IPv4-адреса, поэтому безопасно проверить реальный путь клиентского трафика не получилось."
+            "интерфейс TARVIS запущен без IPv4-адреса, поэтому безопасно проверить реальный путь клиентского трафика не получилось."
         "wireguard_tools_required" in lower ->
             "на сервере не найдены инструменты WireGuard, без них этот режим не включить."
         "wireguard_exit_service_inactive" in lower ->
@@ -11970,7 +12074,7 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
         "tun_interface_not_up" in lower ->
             "выбранный TUN-интерфейс найден, но не поднят. Сначала запустите создающую его службу."
         "tun_interface_is_primary" in lower ->
-            "основной сетевой интерфейс сервера нельзя использовать как TUN-выход WDTT. Выберите интерфейс, созданный TUN-службой."
+            "основной сетевой интерфейс сервера нельзя использовать как TUN-выход TARVIS. Выберите интерфейс, созданный TUN-службой."
         "tun_interface_mismatch" in lower ->
             "активная служба TUN-выхода настроена на другой интерфейс. Обновите состояние и включите нужный интерфейс заново."
         "tun_exit_service_inactive" in lower ->
@@ -11978,15 +12082,15 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
         "tun_exit_route_inactive" in lower ->
             "служба TUN-выхода запущена, но не смогла применить все управляемые маршруты и правила. Режим отключён и прямой выход сохранён."
         "tun_ip_forward_failed" in lower ->
-            "сервер не разрешил включить пересылку IPv4-пакетов, без которой трафик клиентов нельзя передать из WDTT в TUN. Прежний внешний режим отключён, прямой выход сохранён."
+            "сервер не разрешил включить пересылку IPv4-пакетов, без которой трафик клиентов нельзя передать из TARVIS в TUN. Прежний внешний режим отключён, прямой выход сохранён."
         "tun_exit_check_failed" in lower ->
-            withTail("маршруты через TUN применились, но реальный HTTPS-трафик WDTT через них не прошёл. Режим отключён и прямой выход сохранён; проверьте маршрутизацию TUN-приложения.")
+            withTail("маршруты через TUN применились, но реальный HTTPS-трафик TARVIS через них не прошёл. Режим отключён и прямой выход сохранён; проверьте маршрутизацию TUN-приложения.")
         "tun_exit_remove_failed" in lower ->
             "сервер не подтвердил полное удаление управляемой TUN-службы или её правил. Сам внешний TUN-интерфейс приложение не удаляло."
         "tun_exit_ownership_conflict" in lower ->
-            "таблица маршрутизации 110 или служебные пути TUN-выхода уже заняты конфигурацией, которой WDTT Plus не владеет. Приложение ничего не удалило; освободите конфликт вручную или выберите другой сервер."
+            "таблица маршрутизации 110 или служебные пути TUN-выхода уже заняты конфигурацией, которой TARVIS не владеет. Приложение ничего не удалило; освободите конфликт вручную или выберите другой сервер."
         "tun_exit_not_owned" in lower ->
-            "служебные файлы TUN-выхода не имеют маркера WDTT Plus. Для безопасности приложение отказалось их удалять."
+            "служебные файлы TUN-выхода не имеют маркера TARVIS. Для безопасности приложение отказалось их удалять."
         "external_interface_not_found" in lower ->
             "не удалось определить основной сетевой интерфейс сервера, поэтому безопасно отделить его от TUN-выхода нельзя."
         "iproute_required" in lower ->
@@ -11994,7 +12098,7 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
         "direct_cleanup_failed" in lower ->
             "сервер не подтвердил полную остановку прежнего WireGuard, TUN или прокси-выхода. Запустите «Диагностику» и не включайте другой режим, пока оставшийся маршрут не будет устранён."
         "wireguard_not_active" in lower ->
-            "WireGuard-выход WDTT сейчас не запущен. Включите «Бесплатный WARP», «Другой сервер» или «VPN/WireGuard-файл», затем повторите проверку."
+            "WireGuard-выход TARVIS сейчас не запущен. Включите «Бесплатный WARP», «Другой сервер» или «VPN/WireGuard-файл», затем повторите проверку."
         "wireguard_exit_check_failed" in lower ->
             "WireGuard-интерфейс запущен, но проверочный сайт через него не открылся. Проверьте конфиг, endpoint, NAT и доступ второго сервера/VPN к интернету."
         "wireguard_vps_current_remove_failed" in lower ->
@@ -12002,9 +12106,9 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
         "wireguard_vps_previous_server_requires_removal" in lower ->
             "на текущем VPS сохранён другой дополнительный сервер. Сначала откройте прежний адрес и нажмите «Удалить», чтобы не оставить на нём работающую WireGuard-службу, затем настройте новый."
         "foreign_wireguard_not_owned" in lower ->
-            "на дополнительном VPS найден интерфейс wg-wdtt-exit, но приложение не подтвердило, что конфигурация была создана WDTT Plus. Файл не удалён, чтобы не повредить чужую настройку."
+            "на дополнительном VPS найден интерфейс wg-wdtt-exit, но приложение не подтвердило, что конфигурация была создана TARVIS. Файл не удалён, чтобы не повредить чужую настройку."
         "foreign_wireguard_remove_failed" in lower ->
-            "дополнительный VPS не подтвердил полное удаление созданной WDTT конфигурации WireGuard или её правил firewall."
+            "дополнительный VPS не подтвердил полное удаление созданной TARVIS конфигурации WireGuard или её правил firewall."
         "imported_wireguard_remove_failed" in lower ->
             "сервер не подтвердил удаление импортированного VPN/WireGuard-файла. Другие активные режимы выхода не очищались."
         "warp_registration_reset_failed" in lower ->
@@ -12012,7 +12116,7 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
         "warp_remove_failed" in lower ->
             "сервер не подтвердил полное удаление WARP: остался профиль, инструмент или служба автоматической проверки."
         "warp_unsupported_arch" in lower ->
-            "автоматический WARP поддерживает Linux amd64 — ту же архитектуру, для которой собирается сервер WDTT Plus. На этом сервере определена другая архитектура."
+            "автоматический WARP поддерживает Linux amd64 — ту же архитектуру, для которой собирается сервер TARVIS. На этом сервере определена другая архитектура."
         "warp_download_tools_missing" in lower ->
             "на сервере нет curl, поэтому безопасно скачать wgcf не получилось. Проверьте пакетный менеджер и доступ сервера к интернету."
         "warp_checksum_tool_missing" in lower ->
@@ -12046,7 +12150,7 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
         "warp_trace_check_failed" in lower ->
             withTail("WireGuard запустился, но Cloudflare не подтвердил warp=on/plus даже после безопасного подбора MTU/endpoint. Возможны временный сбой endpoint, блокировка WARP у провайдера VPS или региональное ограничение Cloudflare. При установке приложение вернуло прямой выход; можно попробовать «Сбросить регистрацию WARP» и затем «Установить / восстановить».")
         "warp_mode_not_active" in lower ->
-            "бесплатный WARP сейчас не выбран как активный выход WDTT. Сначала нажмите «Установить / восстановить»."
+            "бесплатный WARP сейчас не выбран как активный выход TARVIS. Сначала нажмите «Установить / восстановить»."
         "warp_account_missing" in lower ->
             "на сервере не найдена регистрация бесплатного WARP. Нажмите «Установить / восстановить» и подтвердите условия Cloudflare."
         "warp_profile_missing" in lower ->
@@ -12097,13 +12201,13 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
             "SSH-сессия оборвалась во время операции. Повторите действие после проверки соединения."
         "no_passwords_json" in lower ||
             "passwords.json" in lower && ("не найден" in lower || "не отдал" in lower) ->
-            "на сервере не найдена база WDTT Plus. Сначала выполните деплой или проверьте путь /etc/wdtt/passwords.json."
+            "на сервере не найдена база TARVIS. Сначала выполните деплой или проверьте путь /etc/wdtt/passwords.json."
         "главный пароль" in lower ||
             "main_password" in lower && "пуст" !in lower ->
             "главный пароль администратора не совпадает с сервером."
         "это не файл бэкапа" in lower ||
             "format" in lower && "wdtt-server-backup" in lower ->
-            "выбран файл не того формата. Нужен JSON-экспорт WDTT Plus."
+            "выбран файл не того формата. Нужен JSON-экспорт TARVIS."
         "контрольн" in lower && ("не совпала" in lower || "нет" in lower) ->
             "файл импорта повреждён или изменён: проверка целостности не пройдена."
         "passwords должен быть объектом" in lower ||
@@ -12389,20 +12493,20 @@ internal fun prepareDeployDatabaseJson(
     dns: String,
     ports: String
 ): String {
-    val normalizedDns = normalizedDeployDns(dns)
-    val database = if (currentJson == null) {
-        JSONObject()
-            .put("main_password", mainPassword)
-            .put("admin_id", adminId)
-            .put("bot_token", botToken)
-            .put("passwords", JSONObject())
-            .put("devices", JSONObject())
-    } else {
-        JSONObject(currentJson)
+    // An update is not a settings import. Another client may have changed
+    // these values since this device last opened its deploy form.
+    if (currentJson != null) {
+        val current = JSONObject(currentJson)
+        validatePasswordsDbForPreserving(current, mainPassword)
+        return currentJson
     }
-    if (mainPassword.isNotBlank()) database.put("main_password", mainPassword)
-    if (adminId.isNotBlank()) database.put("admin_id", adminId)
-    if (botToken.isNotBlank()) database.put("bot_token", botToken)
+    val normalizedDns = normalizedDeployDns(dns)
+    val database = JSONObject()
+        .put("main_password", mainPassword)
+        .put("admin_id", adminId)
+        .put("bot_token", botToken)
+        .put("passwords", JSONObject())
+        .put("devices", JSONObject())
     database.put("dns", normalizedDns)
     database.put("default_ports", ports)
     if (!database.has("max_passwords") || database.optInt("max_passwords", 0) <= 0) {
@@ -12518,7 +12622,7 @@ internal fun backupToJson(backup: ServerBackup): String {
 internal fun parseBackupFile(raw: String): ServerBackup {
     require(raw.length <= MAX_SERVER_BACKUP_FILE_CHARS) { "файл бэкапа слишком большой" }
     val obj = JSONObject(raw)
-    require(obj.optString("format") == "wdtt-server-backup") { "это не файл бэкапа WDTT Plus" }
+    require(obj.optString("format") == "wdtt-server-backup") { "это не файл бэкапа TARVIS" }
     val version = obj.optInt("version", 0)
     require(version in 1..SERVER_BACKUP_FORMAT_VERSION) { "неподдерживаемая версия бэкапа" }
     val passwordsB64 = obj.optString("passwords_json_b64")
@@ -13365,8 +13469,10 @@ private suspend fun compareDeployWithServer(
     }
 
     return DeployServerComparison(
-        overwriteLines = overwriteLines.distinct(),
-        notes = notes.distinct(),
+        // A preserve update no longer sends local settings, owner or outbound
+        // forms. Keep the reads/validation above, but do not promise overwrites.
+        overwriteLines = emptyList(),
+        notes = listOf("Обновление с сохранением использует данные сервера. База, профиль владельца, настройки выходного IP и параметры существующей службы сохраняются; локальные поля другого устройства поверх них не записываются."),
         checkError = errors.takeIf { it.isNotEmpty() }?.joinToString(" ")
     )
 }
@@ -13789,9 +13895,16 @@ private suspend fun performServerImportNow(
         val ssh = SSHClient(session, request.pass)
         onProgress(0.10f, "Проверяю владельца установки...")
         val ownership = deploymentOwnership(ssh)
-        if (ownership != DeploymentOwnership.AndroidDeploy && ownership != DeploymentOwnership.StandaloneInstaller) {
+        if (ownership == DeploymentOwnership.StandaloneInstaller) {
             throw IllegalStateException(
-                "импорт доступен только для подтверждённой Android- или standalone-установки. " +
+                "Восстановление остановлено до изменения данных: эта установка управляется ручным установщиком. " +
+                    "Сначала выполните handoff-android на VPS — он сохраняет базу, ключи и настройки. " +
+                    "Обычное управление клиентами и резервное копирование доступны без передачи управления."
+            )
+        }
+        if (ownership != DeploymentOwnership.AndroidDeploy) {
+            throw IllegalStateException(
+                "импорт доступен только для подтверждённой установки приложения. " +
                     "Для старой Android-установки без метки сначала выполните «Обновить с сохранением»."
             )
         }
@@ -13826,7 +13939,7 @@ private suspend fun performServerImportNow(
             .onFailure { DeployManager.writeError("Импорт проверен; очистка страховочной копии не завершена: ${it.message}") }
         onProgress(1.0f, "Импорт завершён")
         DeployManager.stopDeploy("success")
-        TunnelManager.addDeploySuccessLog("Импорт состояния WDTT Plus завершён.")
+        TunnelManager.addDeploySuccessLog("Импорт состояния TARVIS завершён.")
         true
     } catch (e: Exception) {
         if (preparationStarted && !importVerified) {
@@ -13974,9 +14087,9 @@ private fun recoverServerUpdateAfterFailure(session: Session?, attemptId: String
     } finally { if (recoverySession !== session) recoverySession.disconnect() }
 }
 
-private fun prepareServerUpdateRollback(ssh: SSHClient, attemptId: String) {
+private fun prepareServerUpdateRollback(ssh: SSHClient, attemptId: String, allowIncomplete: Boolean = false, allowFresh: Boolean = false) {
     val output = ssh.execChecked(
-        rootCommand(prepareServerUpdateRollbackScript(attemptId = attemptId)),
+        rootCommand(prepareServerUpdateRollbackScript(attemptId = attemptId, allowIncomplete = allowIncomplete, allowFresh = allowFresh)),
         timeout = SERVER_UPDATE_PREPARE_TIMEOUT_MS,
     )
     markerValue(output, "WDTT_UPDATE_BACKUP")?.takeIf { it != "ready" }?.let { state ->
@@ -14002,14 +14115,14 @@ private fun inspectServerUpdateRollback(ssh: SSHClient): ServerUpdateRollbackSta
     return parseServerUpdateRollbackState(output)
 }
 
-private fun cleanupServerUpdateRollback(ssh: SSHClient, attemptId: String) {
+private fun cleanupServerUpdateRollback(ssh: SSHClient, attemptId: String, allowStopped: Boolean = false) {
     val state = inspectServerUpdateRollback(ssh)
     require(state is ServerUpdateRollbackState.PreparedValid || state is ServerUpdateRollbackState.Committed) {
-        "страховочная копия изменилась или повреждена; автоматическое удаление запрещено"
+        "страховочная копия изменилась или повреждена; автоматическое завершение запрещено"
     }
-    val command = cleanupServerUpdateBackupScript(attemptId = attemptId)
+    val command = cleanupServerUpdateBackupScript(attemptId = attemptId, allowStopped = allowStopped)
     val output = ssh.execChecked(rootCommand(command), timeout = 30_000L)
-    check(markerValue(output, "WDTT_UPDATE_CLEANUP") == "ok") { "Удаление страховочной копии не подтверждено" }
+    check(markerValue(output, "WDTT_UPDATE_CLEANUP") == "ok") { "Сохранение страховочной копии в архиве не подтверждено" }
 }
 
 private fun rollbackServerUpdate(ssh: SSHClient, attemptId: String? = null) {
@@ -14035,7 +14148,7 @@ private fun cleanupAbandonedServerUpdateRollback(ssh: SSHClient) {
         timeout = 30_000L,
     )
     require(markerValue(output, "WDTT_UPDATE_CLEANUP") == "ok") {
-        "текущее состояние WDTT не прошло проверку; страховочная копия сохранена"
+        "текущее состояние TARVIS не прошло проверку; страховочная копия сохранена"
     }
 }
 
@@ -14097,9 +14210,9 @@ private suspend fun resolveServerUpdateRollback(
         DeployManager.writeError("Server update rollback action result: $actionName=success")
         when (action) {
             ServerUpdateRollbackAction.RestorePrevious ->
-                "Прежнее состояние WDTT Plus восстановлено и проверено. Страховочная копия удалена."
+                "Прежнее состояние TARVIS восстановлено и проверено. Страховочная копия сохранена отдельно."
             ServerUpdateRollbackAction.KeepCurrentAndDeleteBackup ->
-                "Текущее состояние WDTT Plus проверено. Удалена только страховочная копия."
+                "Текущее состояние TARVIS проверено. Страховочная копия сохранена отдельно; можно повторить деплой."
             ServerUpdateRollbackAction.CancelPreparation ->
                 "Подготовка отменена. Состояние службы проверено; незавершённая копия сохранена отдельно. Можно повторить обновление."
             ServerUpdateRollbackAction.ArchiveLegacyPreparation ->
@@ -14312,9 +14425,8 @@ internal fun validatePreservedServerState(beforeJson: String, afterJson: String)
 
 private fun passwordShouldRemainAfterImport(entry: JSONObject, safeExpiryCutoff: Long): Boolean {
     val expiresAt = entry.optLong("expires_at", 0L)
-    if (expiresAt == 0L) return true
     val purgeAfter = entry.optLong("purge_after", 0L)
-    return maxOf(expiresAt, purgeAfter) > safeExpiryCutoff
+    return com.wdtt.plus.shouldKeepServerClientRecord(expiresAt, purgeAfter, safeExpiryCutoff)
 }
 
 private fun validateImportedDevice(
@@ -14633,6 +14745,11 @@ private suspend fun performDeploy(
         }
         val expectedServerSha256 = sha256File(serverFile)
         var currentDbJsonForDeploy: String? = null
+        if (mode == DeployMode.FreshInstall) {
+            preparationStarted = true
+            prepareServerUpdateRollback(ssh, updateAttemptId, allowFresh = true)
+            rollbackPrepared = true
+        }
 		if (
 			mode == DeployMode.PreserveData ||
 			importPlan != null ||
@@ -14657,7 +14774,7 @@ private suspend fun performDeploy(
                 )
             }
             preparationStarted = true
-            prepareServerUpdateRollback(ssh, updateAttemptId)
+            prepareServerUpdateRollback(ssh, updateAttemptId, allowIncomplete = ownership == DeploymentOwnership.IncompleteAndroidDeploy)
             rollbackPrepared = true
             // The first read was preflight only. The daemon has now flushed and stopped:
             // use this stable database, including its latest devices and traffic counters.
@@ -14678,7 +14795,7 @@ private suspend fun performDeploy(
             }
         }
 
-        if (importPlan == null) {
+        if (importPlan == null && mode != DeployMode.PreserveData) {
             val preparedDatabase = prepareDeployDatabaseJson(
                 currentJson = if (mode == DeployMode.PreserveData) currentDbJsonForDeploy else null,
                 mainPassword = mainPass,
@@ -14718,8 +14835,8 @@ private suspend fun performDeploy(
 				rootCommand(
                     serverUpdateApplyGuardScript(
 					"wdtt_stop_service; " +
-						"pkill -x wdtt-server 2>/dev/null || true; " +
-						"rm -rf /etc/wdtt; " +
+						"wdtt_cleanup_network; wdtt_mount_safety; " +
+						"rm -rf --one-file-system /etc/wdtt; " +
 						"rm -f /etc/systemd/system/wdtt.service /usr/local/bin/wdtt-server; " +
 						"systemctl daemon-reload",
                     updateAttemptId)
@@ -14755,19 +14872,30 @@ private suspend fun performDeploy(
                 updateAttemptId = updateAttemptId,
             )
         }
+        val savedPorts = if (mode == DeployMode.PreserveData && importPlan == null) {
+            JSONObject(currentDbJsonForDeploy ?: error("Сохранённая база не прочитана"))
+                .optString("default_ports", "56000,56001,9000").split(',').also { values ->
+                    require(values.size == 3 && values.all { value -> value.toIntOrNull()?.let { it in 1..65535 } == true }) {
+                        "Порты сохранённой базы не распознаны; обновление остановлено"
+                    }
+                }
+        } else listOf(dtlsPort.toString(), wgPort.toString(), localPort.toString())
         val installCommand =
-                "env WDTT_DTLS_PORT=$dtlsPort WDTT_WG_PORT=$wgPort WDTT_SSH_PORT=$port " +
+                // The rollback journal records the service state before stopping it.
+                "env WDTT_START_SERVICE=\"\$(if [ ! -f \"\$BACKUP/had_service\" ] || [ -f \"\$BACKUP/was_active\" ]; then echo 1; else echo 0; fi)\" " +
+                    "WDTT_DTLS_PORT=${savedPorts[0]} WDTT_WG_PORT=${savedPorts[1]} WDTT_SSH_PORT=$port " +
                     "WDTT_INSTALL_MODE=${when (mode) {
                         DeployMode.FreshInstall -> "fresh"
                         DeployMode.PreserveData -> "preserve"
                         DeployMode.ResetAll -> "reset"
                     }} " +
                     "WDTT_PRESERVE_DATA=${if (mode == DeployMode.PreserveData) 1 else 0} " +
+                    (if (mode == DeployMode.PreserveData && ownership != DeploymentOwnership.PreservedAndroidData) "WDTT_SERVICE_BASELINE=\"\$BACKUP/wdtt.service\" " else "") +
                     "WDTT_STAGED_SERVER=${shellQuote("$staging/server")} " +
                     "${if (stagedDatabaseFile != null) "WDTT_STAGED_DB=${shellQuote("$staging/passwords.json")} " else ""}" +
                     "bash ${shellQuote("$staging/deploy.sh")}"
 		val output = ssh.execChecked(
-			rootCommand(if (rollbackPrepared) serverUpdateApplyGuardScript(installCommand, updateAttemptId) else serverUpdateShellContext() + "\nwdtt_lock\n" + installCommand),
+			rootCommand(if (rollbackPrepared) serverUpdateApplyGuardScript(installCommand, updateAttemptId) else serverUpdateShellContext() + "\nwdtt_lock\nwdtt_no_manual_owner\n[ ! -e \"${'$'}BACKUP\" ] && [ ! -L \"${'$'}BACKUP\" ] || exit 2\n" + installCommand),
 			timeout = CMD_TIMEOUT
         )
 
@@ -14791,14 +14919,16 @@ private suspend fun performDeploy(
 				.find(verifyOutput)?.groupValues?.getOrNull(1)?.lowercase()
 			val installedServerVersion = Regex("^SERVER_VERSION=([0-9][0-9A-Za-z._-]*)$", RegexOption.MULTILINE)
 				.find(verifyOutput)?.groupValues?.getOrNull(1).orEmpty()
+            val keptStopped = mode == DeployMode.PreserveData &&
+                markerValue(output, "WDTT_INSTALL_SERVICE") == "inactive"
+            val serviceOk = if (keptStopped) !serviceActive else serviceActive && adminSocketOk
 			val binaryCurrent = installedSha256 == expectedServerSha256
-			if (!binaryOk || !configOk || !serviceActive || !adminSocketOk || !binaryCurrent || installedServerVersion.isBlank()) {
+			if (!binaryOk || !configOk || !serviceOk || !binaryCurrent || installedServerVersion.isBlank()) {
 				DeployManager.writeError("Deploy verify failed: ${verifyOutput.take(500)}")
 				val missing = buildList {
 					if (!binaryOk) add("бинарник")
 					if (!configOk) add("конфиг /etc/wdtt")
-					if (!serviceActive) add("служба wdtt")
-					if (!adminSocketOk) add("admin-сокет новой версии")
+					if (!serviceOk) add("состояние службы wdtt и admin-сокета")
 					if (!binaryCurrent) add("актуальная версия бинарника")
 					if (installedServerVersion.isBlank()) add("версия серверной части")
 				}.joinToString(", ")
@@ -14820,8 +14950,8 @@ private suspend fun performDeploy(
 			if (rollbackPrepared) {
                 // Data, binary identity and service have been verified. Cleanup failure
                 // is not installation failure and must not revert a working new server.
-				rollbackPrepared = false
-                runCatching { cleanupServerUpdateRollback(ssh, updateAttemptId) }
+                rollbackPrepared = false
+                runCatching { cleanupServerUpdateRollback(ssh, updateAttemptId, allowStopped = keptStopped) }
                     .onFailure {
                         DeployManager.writeError("Обновление проверено; очистка страховочной копии не завершена: ${it.message}")
                         TunnelManager.addDeployMessageLog("Сервер обновлён. Очистка страховочной копии не завершена; подробности — в журнале ошибок.", warning = true)
@@ -14870,134 +15000,27 @@ private suspend fun performDeploy(
 // ==================== Uninstall ====================
 
 private suspend fun performUninstall(
+    context: Context,
     host: String, user: String, credentials: SshCredentials, port: Int,
-    dtlsPort: Int, wgPort: Int,
     mode: ServerUninstallMode,
     onProgress: (Float, String) -> Unit
 ) = withContext(Dispatchers.IO) {
     var session: Session? = null
     try {
+        val script = context.assets.open("server-uninstall.sh").bufferedReader().use { it.readText() }
         onProgress(0.05f, "Подключение...")
         session = createCriticalSshSession(host, user, credentials, port)
         DeployManager.activeSession = session
         val ssh = SSHClient(session, credentials.password)
-
         onProgress(0.08f, "Проверяю root-права...")
         verifyRootAccess(ssh)
-        onProgress(0.12f, "Проверяю владельца установки...")
-        assertAndroidDeployMayManageServer(ssh, "удаления")
-
-        if (mode == ServerUninstallMode.PreserveData) {
-            onProgress(0.16f, "Защищаю сохраняемые данные...")
-            markPreservedAndroidData(ssh)
-        }
-
-        onProgress(0.22f, "Остановка сервиса...")
-        ssh.exec(
-            rootCommand(
-                "systemctl unmask wdtt 2>/dev/null || true; " +
-                    "systemctl stop wdtt 2>/dev/null || true; " +
-                    "systemctl disable wdtt 2>/dev/null || true; " +
-                    "rm -f /etc/systemd/system/wdtt.service; " +
-                    "systemctl daemon-reload 2>/dev/null || true"
-            ),
-            timeout = 15000L
+        val output = ssh.execChecked(
+            rootCommand(serverUninstallScript(mode, script)),
+            timeout = SERVER_UPDATE_PREPARE_TIMEOUT_MS,
         )
-
-        onProgress(0.38f, "Удаление бинарника...")
-        ssh.exec(rootCommand("pkill -x wdtt-server 2>/dev/null || true; rm -f /usr/local/bin/wdtt-server"), timeout = 10000L)
-
-        onProgress(0.54f, "Очистка firewall...")
-        ssh.exec(
-            rootCommand(
-                "if command -v iptables >/dev/null 2>&1; then " +
-                    "for i in 1 2 3 4 5; do " +
-                    "for iface in $(ls /sys/class/net 2>/dev/null || true); do " +
-                    "iptables -t nat -D POSTROUTING -s 10.66.66.0/24 -o \"${'$'}iface\" -m comment --comment WDTT_MANAGED -j MASQUERADE 2>/dev/null || true; " +
-                    "done; " +
-                    "iptables -t mangle -D FORWARD -s 10.66.66.0/24 -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment WDTT_MANAGED -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true; " +
-                    "iptables -t mangle -D FORWARD -d 10.66.66.0/24 -p tcp -m tcp --tcp-flags SYN,RST SYN -m comment --comment WDTT_MANAGED -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true; " +
-                    "iptables -D INPUT -p udp --dport $dtlsPort -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || true; " +
-                    "iptables -D INPUT -p udp --dport $wgPort -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || true; " +
-                    "iptables -D INPUT -p udp --dport 56000 -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || true; " +
-                    "iptables -D INPUT -p udp --dport 56001 -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || true; " +
-                    "iptables -D INPUT -p tcp --dport $port -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || true; " +
-                    "iptables -D INPUT -p tcp --dport 22 -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || true; " +
-                    "iptables -D FORWARD -i wdtt0 -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || true; " +
-                    "iptables -D FORWARD -o wdtt0 -m comment --comment WDTT_MANAGED -j ACCEPT 2>/dev/null || true; " +
-                    "done; " +
-                    "while rule_no=${'$'}(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '/WDTT_MANAGED/ {print ${'$'}1; exit}'); [ -n \"${'$'}rule_no\" ]; do iptables -D INPUT \"${'$'}rule_no\" 2>/dev/null || break; done; " +
-                    "while rule_no=${'$'}(iptables -L FORWARD --line-numbers -n 2>/dev/null | awk '/WDTT_MANAGED/ {print ${'$'}1; exit}'); [ -n \"${'$'}rule_no\" ]; do iptables -D FORWARD \"${'$'}rule_no\" 2>/dev/null || break; done; " +
-                    "while rule_no=${'$'}(iptables -t nat -L POSTROUTING --line-numbers -n 2>/dev/null | awk '/WDTT_MANAGED/ {print ${'$'}1; exit}'); [ -n \"${'$'}rule_no\" ]; do iptables -t nat -D POSTROUTING \"${'$'}rule_no\" 2>/dev/null || break; done; " +
-                    "while rule_no=${'$'}(iptables -t mangle -L FORWARD --line-numbers -n 2>/dev/null | awk '/WDTT_MANAGED/ {print ${'$'}1; exit}'); [ -n \"${'$'}rule_no\" ]; do iptables -t mangle -D FORWARD \"${'$'}rule_no\" 2>/dev/null || break; done; " +
-                    "fi; " +
-                    "if command -v nft >/dev/null 2>&1; then " +
-                    "nft delete table ip wdtt 2>/dev/null || true; " +
-                    "nft delete table inet wdtt 2>/dev/null || true; " +
-                    "nft delete table inet wdtt_mangle 2>/dev/null || true; " +
-                    "fi"
-            ),
-            timeout = 15000L
-        )
-
-        onProgress(0.72f, if (mode == ServerUninstallMode.PreserveData) "Сохраняю данные..." else "Удаляю данные...")
-        ssh.exec(
-            rootCommand(
-                "ip link show wdtt0 >/dev/null 2>&1 && ip link del wdtt0 2>/dev/null || true; " +
-                    if (mode == ServerUninstallMode.PreserveData) {
-                        "[ -d /etc/wdtt ] && [ ! -L /etc/wdtt ]; " +
-                            "chmod 700 /etc/wdtt; " +
-                            "[ -f /etc/wdtt/passwords.json ] && chmod 600 /etc/wdtt/passwords.json; " +
-                            "[ -f /etc/wdtt/wg-keys.dat ] && chmod 600 /etc/wdtt/wg-keys.dat"
-                    } else {
-                        "[ -d /etc/wdtt ] && [ ! -L /etc/wdtt ]; " +
-                            "rm -rf /etc/wdtt; rm -rf /var/tmp/wdtt-plus-update-backup; " +
-                            "rm -f /var/log/wdtt-install.log"
-                    }
-            ),
-            timeout = 10000L
-        )
-
-        onProgress(0.84f, "Очистка системных настроек...")
-        ssh.exec(
-            rootCommand(
-                "rm -f /etc/sysctl.d/99-wdtt.conf /tmp/deploy.sh /tmp/wdtt-server /tmp/wdtt-passwords.json.new; " +
-                    "sysctl --system >/dev/null 2>&1 || true"
-            ),
-            timeout = 15000L
-        )
-
-        onProgress(0.94f, "Проверяю результат...")
-        val verifyOutput = ssh.exec(
-            rootCommand(
-                "printf 'WDTT_UNINSTALL_SERVICE=%s\\n' \"${'$'}([ ! -e /etc/systemd/system/wdtt.service ] && echo 0 || echo 1)\"; " +
-                    "printf 'WDTT_UNINSTALL_BINARY=%s\\n' \"${'$'}([ ! -e /usr/local/bin/wdtt-server ] && echo 0 || echo 1)\"; " +
-                    "printf 'WDTT_UNINSTALL_INTERFACE=%s\\n' \"${'$'}(ip link show wdtt0 >/dev/null 2>&1 && echo 1 || echo 0)\"; " +
-                    "printf 'WDTT_UNINSTALL_PROCESS=%s\\n' \"${'$'}(pgrep -x wdtt-server >/dev/null 2>&1 && echo 1 || echo 0)\"; " +
-                    "printf 'WDTT_UNINSTALL_SYSCTL=%s\\n' \"${'$'}([ ! -e /etc/sysctl.d/99-wdtt.conf ] && echo 0 || echo 1)\"; " +
-                    "printf 'WDTT_UNINSTALL_FIREWALL=%s\\n' \"${'$'}({ { ! command -v iptables-save >/dev/null 2>&1 || ! iptables-save 2>/dev/null | grep -q WDTT_MANAGED; } && { ! command -v nft >/dev/null 2>&1 || ! nft list tables 2>/dev/null | grep -Eq '^table (ip|inet) wdtt(_mangle)?${'$'}'; }; } && echo 0 || echo 1)\"; " +
-                    if (mode == ServerUninstallMode.PreserveData) {
-                        "printf 'WDTT_UNINSTALL_DATA=%s\\n' \"${'$'}([ -f /etc/wdtt/passwords.json ] && [ -f /etc/wdtt/wg-keys.dat ] && [ -f /etc/wdtt/.android-deploy-preserved ] && echo preserved || echo invalid)\""
-                    } else {
-                        "printf 'WDTT_UNINSTALL_DATA=%s\\n' \"${'$'}([ ! -e /etc/wdtt ] && echo removed || echo present)\""
-                    }
-            ),
-            timeout = 15_000L
-        )
-        val expectedData = if (mode == ServerUninstallMode.PreserveData) "preserved" else "removed"
-        require(
-            markerValue(verifyOutput, "WDTT_UNINSTALL_SERVICE") == "0" &&
-                markerValue(verifyOutput, "WDTT_UNINSTALL_BINARY") == "0" &&
-                markerValue(verifyOutput, "WDTT_UNINSTALL_INTERFACE") == "0" &&
-                markerValue(verifyOutput, "WDTT_UNINSTALL_PROCESS") == "0" &&
-                markerValue(verifyOutput, "WDTT_UNINSTALL_SYSCTL") == "0" &&
-                markerValue(verifyOutput, "WDTT_UNINSTALL_FIREWALL") == "0" &&
-                markerValue(verifyOutput, "WDTT_UNINSTALL_DATA") == expectedData
-        ) { "удаление завершилось не полностью; проверьте состояние сервера и повторите операцию" }
-
-        onProgress(1.0f, "Готово!")
-        DeployManager.stopDeploy("success")
-
+        val outcome = parseServerUninstallOutcome(output)
+        onProgress(1.0f, if (outcome.message == "success") "Готово!" else "Сервер удалён, проверьте оставшиеся объекты")
+        DeployManager.stopDeploy(outcome.message)
     } catch (e: Exception) {
         DeployManager.writeError("Uninstall error: ${e.message}")
         DeployManager.stopDeploy("Ошибка: ${friendlyDeployError(e, "удаление сервера")}")
@@ -15588,9 +15611,9 @@ private fun SshAuthenticationHelpDialog(
                     }
                     Text(
                         if (additionalServer) {
-                            "Выберите, как текущий WDTT-сервер войдёт на дополнительный VPS во время настройки WireGuard-выхода."
+                            "Выберите, как текущий TARVIS-сервер войдёт на дополнительный VPS во время настройки WireGuard-выхода."
                         } else {
-                            "Выбранный способ используется для установки, подключения без установки и всех инструментов управления этим WDTT-сервером."
+                            "Выбранный способ используется для установки, подключения без установки и всех инструментов управления этим TARVIS-сервером."
                         },
                         style = MaterialTheme.typography.bodyMedium
                     )
@@ -15606,7 +15629,7 @@ private fun SshAuthenticationHelpDialog(
                     )
                     if (!additionalServer) {
                         Text(
-                            "Главный пароль администратора требуется отдельно: SSH открывает доступ к системе, а главный пароль подтверждает владельца WDTT.",
+                            "Главный пароль администратора требуется отдельно: SSH открывает доступ к системе, а главный пароль подтверждает владельца TARVIS.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -15973,7 +15996,7 @@ fun DeploySecretsDialog(
                     if (passInput.isNotEmpty() && !isPasswordValid) {
                         "Разрешены только буквы, цифры и симв: _ . ! ? : # - /"
                     } else {
-                        if (connectionOnly) "Введите главный пароль работающего WDTT-сервера. Это отдельный пароль, а не пароль SSH."
+                        if (connectionOnly) "Введите главный пароль работающего TARVIS-сервера. Это отдельный пароль, а не пароль SSH."
                         else "Для новой установки задайте пароль администратора; для обновления используйте текущий пароль сервера."
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -17035,6 +17058,11 @@ private fun ServerUpdateRollbackDialog(
             wgKeysExist = info.wgKeysExist,
             serviceActive = info.active,
             inspectionSucceeded = info.checkError == null,
+            interfaceExists = info.interfaceExists,
+            installerStateExists = info.installerStateExists,
+            alternateServiceExists = info.alternateServiceExists,
+            runtimeSocketExists = info.runtimeSocketExists,
+            sysctlExists = info.sysctlExists,
         )
         reportForExport = buildServerUpdateDiagnosticReport(
             snapshot = snapshot,
@@ -17042,7 +17070,7 @@ private fun ServerUpdateRollbackDialog(
             appVersion = BuildConfig.VERSION_NAME,
         )
         val filename = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
-        diagnosticLauncher.launch("WDTT-Plus-update-diagnostic-$filename.txt")
+        diagnosticLauncher.launch("TARVIS-update-diagnostic-$filename.txt")
     }
     val television = isTelevisionDevice()
     val scrollState = rememberScrollState()
@@ -17072,7 +17100,7 @@ private fun ServerUpdateRollbackDialog(
                         color = MaterialTheme.colorScheme.error,
                     )
                     Text(
-                        "На сервере остались данные предыдущей попытки обновления WDTT Plus. Приложение проверит их перед продолжением.",
+                        "На сервере остались данные предыдущей попытки обновления TARVIS. Приложение проверит их перед продолжением.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     when (state) {
@@ -17089,9 +17117,9 @@ private fun ServerUpdateRollbackDialog(
                             )
                         }
                         ServerUpdateRollbackState.Committed -> {
-                            Text("Обновление было подтверждено, но удаление страховочной копии не завершилось. Приложение проверит рабочую установку перед удалением только этой копии.")
+                            Text("Обновление было подтверждено, но завершение страховочной операции не удалось подтвердить. Приложение проверит рабочую установку и сохранит копию отдельно.")
                             DangerousServerHoldButton(
-                                actionLabel = "Проверить сервер и удалить копию",
+                                actionLabel = "Проверить сервер и сохранить копию отдельно",
                                 enabled = !busy,
                                 guardKey = "server-update-committed-cleanup",
                                 buttonWidthFraction = 1f,
@@ -17129,13 +17157,13 @@ private fun ServerUpdateRollbackDialog(
                                 Text("Восстановить прежнее состояние", fontWeight = FontWeight.Bold)
                             }
                             Text(
-                                "Если текущая установка уже полностью работает, можно удалить только эту копию. " +
+                                "Если текущая установка уже полностью работает, можно сохранить копию отдельно и продолжить работу. " +
                                     "Приложение сначала проверит бинарник, конфигурацию, unit и активную службу; рабочая установка не удаляется.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             DangerousServerHoldButton(
-                                actionLabel = "Текущее состояние работает — удалить копию",
+                                actionLabel = "Оставить текущую установку и сохранить копию",
                                 enabled = !busy,
                                 guardKey = "server-update-backup-cleanup",
                                 buttonWidthFraction = 1f,
@@ -17146,7 +17174,7 @@ private fun ServerUpdateRollbackDialog(
                         }
                         is ServerUpdateRollbackState.PreparedCorrupted -> {
                             Text(
-                                "Страховочная копия неполная или не прошла проверку: ${state.diagnostic}. Восстановление и автоматическое удаление заблокированы.",
+                                "Страховочная копия неполная или не прошла проверку: ${state.diagnostic}. Восстановление и автоматическое перемещение заблокированы.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.error,
                             )
@@ -17268,13 +17296,13 @@ private fun ExistingInstallDialog(
 					verticalArrangement = Arrangement.spacedBy(16.dp)
 				) {
                 DialogTitleWithClose(
-                    title = if (checkError == null) "WDTT Plus уже найден на сервере" else "Проверка сервера не завершилась",
+                    title = if (checkError == null) "TARVIS уже найден на сервере" else "Проверка сервера не завершилась",
                     onDismiss = onDismiss,
                     color = MaterialTheme.colorScheme.primary
                 )
 				Text(
 					if (checkError == null) {
-						"На сервере есть следы установленного WDTT Plus. Выберите, как продолжить деплой."
+						"На сервере есть следы установленного TARVIS. Выберите, как продолжить деплой."
 					} else {
 						"Не удалось надёжно проверить установку и её владельца. Все изменяющие действия заблокированы; проверьте SSH-доступ и повторите проверку."
 					},
@@ -17307,6 +17335,11 @@ private fun ExistingInstallDialog(
 						InstallTraceLine("Сервис systemd", info.serviceExists)
 						InstallTraceLine("Бинарник сервера", info.binaryExists)
 						InstallTraceLine("Каталог /etc/wdtt", info.configDirExists)
+                        if (info.alternateServiceExists) InstallTraceLine("Другой unit-файл TARVIS", true)
+                        if (info.interfaceExists) InstallTraceLine("VPN-интерфейс wdtt0", true)
+                        if (info.installerStateExists) InstallTraceLine("Данные отдельного установщика", true)
+                        if (info.runtimeSocketExists) InstallTraceLine("Сокет управления TARVIS", true)
+                        if (info.sysctlExists) InstallTraceLine("Сетевые настройки TARVIS", true)
 						InstallTraceLine("База паролей", info.accessDbExists)
 						InstallTraceLine("WireGuard-ключи", info.wgKeysExist)
 						InstallTraceLine("Сервис активен", info.active)
@@ -17404,15 +17437,15 @@ private fun ExistingInstallDialog(
 				}
 				Text(
 					if (ownership == DeploymentOwnership.StandaloneInstaller) {
-						"Standalone-установка отделена от Android-деплоя. Обновление, повторный деплой, сброс и удаление здесь заблокированы, чтобы не обойти журнал и откат ручного установщика. Подключение, управление сервером и безопасное восстановление копий остаются доступны отдельно."
+						"Standalone-установка отделена от Android-деплоя. Обновление, повторный деплой, сброс и удаление здесь заблокированы, чтобы не обойти журнал и откат ручного установщика. Подключение, управление клиентами и резервное копирование доступны. Для восстановления копии сначала выполните handoff-android на VPS; данные сохранятся."
 					} else if (ownership == DeploymentOwnership.LegacyAndroidDeploy) {
 						"С сохранением данных: обновится бинарник, серверные настройки будут взяты из приложения, а клиентские пароли, привязки устройств, история и ключи сохранятся. Перед изменением создаётся страховочная копия.\n\nЭто одноразовый путь миграции старого Android-деплоя. Сброс, удаление и импорт будут доступны только после успешного обновления и появления метки."
 					} else if (ownership == DeploymentOwnership.AndroidDeploy) {
-						"С сохранением данных: обновится бинарник, серверные настройки будут взяты из приложения, а клиентские пароли, привязки устройств, история и ключи сохранятся. Перед изменением создаётся страховочная копия.\n\nС нуля: данные WDTT Plus на сервере будут удалены, все выданные ссылки и привязки пропадут; затем сервер получит текущие поля приложения."
+						"С сохранением данных: обновится бинарник, серверные настройки будут взяты из приложения, а клиентские пароли, привязки устройств, история и ключи сохранятся. Перед изменением создаётся страховочная копия.\n\nС нуля: данные TARVIS на сервере будут удалены, все выданные ссылки и привязки пропадут; затем сервер получит текущие поля приложения."
 					} else if (ownership == DeploymentOwnership.IncompleteAndroidDeploy) {
 						"Незавершённая установка не содержит полного рабочего комплекта. «Начать с нуля» включит найденные остатки в транзакционный откат, а затем заново установит сервер. Любые другие неизвестные следы по-прежнему блокируются."
 					} else if (ownership == DeploymentOwnership.PreservedAndroidData) {
-						"С сохранением данных: сервер будет установлен заново, а сохранённые клиенты, привязки, история, настройки и WireGuard-ключи останутся на месте.\n\nС нуля: все сохранённые данные WDTT Plus будут удалены перед новой установкой."
+						"С сохранением данных: сервер будет установлен заново, а сохранённые клиенты, привязки, история, настройки и WireGuard-ключи останутся на месте.\n\nС нуля: все сохранённые данные TARVIS будут удалены перед новой установкой."
 					} else {
 						"Владелец установки не подтверждён. Обновление, импорт, сброс и удаление заблокированы до успешной безопасной проверки."
 					},
@@ -17501,10 +17534,10 @@ private fun ServerResetConfirmDialog(
 			Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
 				Text(
 					if (incompleteInstall) {
-						"Найденные остатки незавершённой установки WDTT Plus будут удалены. " +
+						"Найденные остатки незавершённой установки TARVIS будут удалены. " +
 							"Затем сервер будет заново установлен из текущих полей приложения."
 					} else {
-						"Текущая база WDTT Plus, все выданные ссылки и привязки устройств на сервере будут удалены. " +
+						"Текущая база TARVIS, все выданные ссылки и привязки устройств на сервере будут удалены. " +
 							"Затем сервер будет заново установлен из текущих полей приложения."
 					}
 				)
@@ -17586,7 +17619,7 @@ private fun UninstallConfirmDialog(
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
                 DialogTitleWithClose(
-                    title = "Удаление WDTT Plus с сервера",
+                    title = "Удаление TARVIS с сервера",
                     onDismiss = onDismiss
                 )
                 Text(
@@ -17597,7 +17630,7 @@ private fun UninstallConfirmDialog(
                 ServerBackupPanel {
                     Text("Удалить сервер, сохранить данные", fontWeight = FontWeight.Bold)
                     Text(
-                        "Служба, бинарник, интерфейс и правила WDTT будут удалены. База клиентов, привязки, ключи и настройки останутся в защищённом каталоге и будут распознаны при следующей установке.",
+                        "Служба, бинарник, интерфейс и правила TARVIS будут удалены. База клиентов, привязки, ключи и настройки останутся в защищённом каталоге и будут распознаны при следующей установке.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -17618,7 +17651,7 @@ private fun UninstallConfirmDialog(
                         color = MaterialTheme.colorScheme.error
                     )
                     Text(
-                        "Будут безвозвратно удалены сервер WDTT Plus, база клиентов, все выданные ссылки, привязки устройств, ключи и настройки. После этого установка начнётся как на чистом сервере.",
+                        "Будут безвозвратно удалены сервер TARVIS, база клиентов, все выданные ссылки, привязки устройств, ключи и настройки. После этого установка начнётся как на чистом сервере.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

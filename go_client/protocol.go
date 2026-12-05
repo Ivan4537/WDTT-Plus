@@ -47,6 +47,7 @@ func parseConfigResponse(resp string) (string, error) {
 
 	if strings.HasPrefix(resp, "DENIED:") {
 		reason := strings.TrimPrefix(resp, "DENIED:")
+		reportPlatformServerRejection(reason)
 		switch reason {
 		case "wrong_password":
 			return "", fmt.Errorf("FATAL_AUTH: неверный пароль подключения")

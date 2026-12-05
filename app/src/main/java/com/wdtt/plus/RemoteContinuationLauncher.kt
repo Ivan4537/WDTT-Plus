@@ -105,7 +105,7 @@ object RemoteContinuationLauncher {
                     )
                 }
                 val response = runCatching { JSONObject(result.body) }
-                    .getOrElse { throw IllegalStateException("WDTT Plus вернул неполные данные.") }
+                    .getOrElse { throw IllegalStateException("TARVIS вернул неполные данные.") }
                 val primary = response.optString("url").trim()
                 val fallback = response.optString("fallback").trim()
                 val handler = response.optString("handler").trim()
@@ -113,22 +113,22 @@ object RemoteContinuationLauncher {
                 val returnScheme = response.optString("return_scheme").trim()
                 val completion = parseCompletionCapability(response.optJSONObject("completion"))
                 require(safeExternalUrl(primary)) {
-                    "WDTT Plus вернул повреждённый адрес продолжения."
+                    "TARVIS вернул повреждённый адрес продолжения."
                 }
                 require(fallback.isBlank() || safeExternalUrl(fallback)) {
-                    "WDTT Plus вернул повреждённый резервный адрес."
+                    "TARVIS вернул повреждённый резервный адрес."
                 }
                 require(handler.isBlank() || safePackageName(handler)) {
-                    "WDTT Plus вернул повреждённый обработчик продолжения."
+                    "TARVIS вернул повреждённый обработчик продолжения."
                 }
                 require(alternateHandlers != null) {
-                    "WDTT Plus вернул повреждённые резервные обработчики."
+                    "TARVIS вернул повреждённые резервные обработчики."
                 }
                 require(returnScheme.isBlank() || returnScheme == AUTH_TAB_RETURN_SCHEME) {
-                    "WDTT Plus вернул повреждённый способ возврата."
+                    "TARVIS вернул повреждённый способ возврата."
                 }
                 require(completion != null) {
-                    "WDTT Plus вернул повреждённое восстановление результата."
+                    "TARVIS вернул повреждённое восстановление результата."
                 }
                 RemoteLaunchTarget(
                     primaryUrl = primary,
@@ -144,7 +144,7 @@ object RemoteContinuationLauncher {
             } catch (error: Exception) {
                 if (error is IllegalStateException) throw error
                 throw IllegalStateException(
-                    "Не удалось связаться с WDTT Plus. Проверьте интернет и повторите попытку."
+                    "Не удалось связаться с TARVIS. Проверьте интернет и повторите попытку."
                 )
             }
         }
@@ -378,9 +378,9 @@ object RemoteContinuationLauncher {
 
     internal fun parseCompletionStatus(body: String): RemoteActionCompletionState {
         val response = runCatching { JSONObject(body) }
-            .getOrElse { throw IllegalStateException("WDTT Plus вернул неполный статус результата.") }
+            .getOrElse { throw IllegalStateException("TARVIS вернул неполный статус результата.") }
         require(response.optInt("version", 0) == 1) {
-            "Для восстановления результата нужна более новая версия WDTT Plus."
+            "Для восстановления результата нужна более новая версия TARVIS."
         }
         return when (response.optString("state").trim()) {
             "pending" -> RemoteActionCompletionState.Pending
@@ -388,10 +388,10 @@ object RemoteContinuationLauncher {
             "ready" -> {
                 val document = RemoteDocumentGateway.extractLink(
                     response.optString("document").trim()
-                ) ?: throw IllegalStateException("WDTT Plus вернул повреждённый адрес результата.")
+                ) ?: throw IllegalStateException("TARVIS вернул повреждённый адрес результата.")
                 RemoteActionCompletionState.Ready(document)
             }
-            else -> throw IllegalStateException("WDTT Plus вернул неизвестный статус результата.")
+            else -> throw IllegalStateException("TARVIS вернул неизвестный статус результата.")
         }
     }
 

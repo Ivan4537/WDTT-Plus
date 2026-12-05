@@ -212,7 +212,7 @@ object RemoteDocumentGateway {
             } catch (error: Exception) {
                 if (error is IllegalStateException) throw error
                 throw IllegalStateException(
-                    "Не удалось связаться с WDTT Plus. Проверьте интернет и попробуйте ещё раз."
+                    "Не удалось связаться с TARVIS. Проверьте интернет и попробуйте ещё раз."
                 )
             }
         }
@@ -247,17 +247,17 @@ object RemoteDocumentGateway {
     }
 
     internal fun parse(body: String): RemoteDocumentDelivery {
-        require(body.length <= MAX_RESPONSE_CHARS) { "Ответ WDTT Plus слишком большой." }
+        require(body.length <= MAX_RESPONSE_CHARS) { "Ответ TARVIS слишком большой." }
         val root = runCatching { JSONObject(body) }
-            .getOrElse { throw IllegalStateException("WDTT Plus вернул неполные данные.") }
+            .getOrElse { throw IllegalStateException("TARVIS вернул неполные данные.") }
         if (root.optInt("version", 0) != 1) {
-            throw IllegalStateException("Для этой ссылки нужна более новая версия WDTT Plus.")
+            throw IllegalStateException("Для этой ссылки нужна более новая версия TARVIS.")
         }
         val kind = when (root.optString("type").trim()) {
             "base" -> RemoteDocumentKind.BASE
             "update" -> RemoteDocumentKind.UPDATE
             "attachment" -> RemoteDocumentKind.ATTACHMENT
-            else -> throw IllegalStateException("WDTT Plus вернул неподдерживаемый тип данных.")
+            else -> throw IllegalStateException("TARVIS вернул неподдерживаемый тип данных.")
         }
         val document = root.optString("document").trim()
         val documentParts = document
@@ -270,7 +270,7 @@ object RemoteDocumentGateway {
                 )
             }
         if (kind != RemoteDocumentKind.ATTACHMENT && documentParts == null) {
-            throw IllegalStateException("WDTT Plus вернул неполные данные подключения.")
+            throw IllegalStateException("TARVIS вернул неполные данные подключения.")
         }
         val binding = root.optString("binding").trim().takeIf(::opaqueValue).orEmpty()
         val action = root.optJSONObject("continuation")
@@ -332,7 +332,7 @@ object RemoteDocumentGateway {
                     accessBinding != binding
                 ) {
                     throw IllegalStateException(
-                        "WDTT Plus вернул неполное разрешение для выбранного профиля."
+                        "TARVIS вернул неполное разрешение для выбранного профиля."
                     )
                 }
             }
@@ -352,7 +352,7 @@ object RemoteDocumentGateway {
                 key = key.takeIf { available }.orEmpty(),
                 url = url.takeIf { available }.orEmpty(),
                 expiresAt = action?.optLong("expires", 0L) ?: 0L,
-                message = action?.optString("message").orEmpty().trim()
+                message = action?.optString("message").orEmpty().trim().let(AppBranding::display)
             ),
             access = RemoteAccessCapability(
                 available = accessAvailable,
@@ -374,10 +374,10 @@ object RemoteDocumentGateway {
     internal fun parseFailure(body: String): Pair<String, RemoteDocumentFailureAction?> {
         if (body.length > MAX_RESPONSE_CHARS) return "" to null
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return "" to null
-        val detail = root.optString("detail").trim().take(600)
+        val detail = root.optString("detail").trim().take(600).let(AppBranding::display)
         val source = root.optJSONObject("action") ?: return detail to null
         if (!source.optBoolean("available", false)) return detail to null
-        val label = source.optString("label").trim().take(120)
+        val label = source.optString("label").trim().take(120).let(AppBranding::display)
         val primary = source.optString("url").trim()
         val fallback = source.optString("fallback").trim()
         val handler = source.optString("handler").trim()
@@ -432,15 +432,15 @@ object RemoteDocumentGateway {
                 fallbackUrl = fallback,
                 preferredHandler = handler,
             ),
-            title = source.optString("title").trim().take(120),
-            message = source.optString("message").trim().take(600),
-            label = source.optString("label").trim().take(120),
-            clipboardLabel = source.optString("clipboard_label").trim().take(120),
-            copiedMessage = source.optString("copied_message").trim().take(240),
-            failedMessage = source.optString("failed_message").trim().take(240),
-            helpTitle = source.optString("help_title").trim().take(120),
-            helpIntro = source.optString("help_intro").trim().take(600),
-            helpSteps = source.optString("help_steps").trim().take(1200),
+            title = source.optString("title").trim().take(120).let(AppBranding::display),
+            message = source.optString("message").trim().take(600).let(AppBranding::display),
+            label = source.optString("label").trim().take(120).let(AppBranding::display),
+            clipboardLabel = source.optString("clipboard_label").trim().take(120).let(AppBranding::display),
+            copiedMessage = source.optString("copied_message").trim().take(240).let(AppBranding::display),
+            failedMessage = source.optString("failed_message").trim().take(240).let(AppBranding::display),
+            helpTitle = source.optString("help_title").trim().take(120).let(AppBranding::display),
+            helpIntro = source.optString("help_intro").trim().take(600).let(AppBranding::display),
+            helpSteps = source.optString("help_steps").trim().take(1200).let(AppBranding::display),
         )
     }
 
@@ -451,8 +451,8 @@ object RemoteDocumentGateway {
         val actionToken = action?.optString("token").orEmpty().trim()
         val submitAvailable =
             submit?.optBoolean("available", false) == true && opaqueValue(submitToken)
-        val label = action?.optString("label").orEmpty().trim().take(80)
-        val message = action?.optString("message").orEmpty().trim().take(300)
+        val label = action?.optString("label").orEmpty().trim().take(80).let(AppBranding::display)
+        val message = action?.optString("message").orEmpty().trim().take(300).let(AppBranding::display)
         val actionAvailable =
             action?.optBoolean("available", false) == true &&
                 opaqueValue(actionToken) &&
@@ -465,6 +465,7 @@ object RemoteDocumentGateway {
                 actionToken = actionToken.takeIf(::opaqueValue).orEmpty(),
                 label = label,
                 message = message,
+                helpText = action?.optString("help").orEmpty().trim().take(600).let(AppBranding::display),
             )
         } else {
             RemoteProfileExchange.Unavailable

@@ -100,6 +100,37 @@ internal fun BoundedAlertDialog(
     )
 }
 
+/** Standard information window: fixed title, bounded scrolling text, no action row. */
+@Composable
+internal fun SettingsInformationDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val television = isTelevisionDevice()
+    BoundedAlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.televisionDialogWidth(television),
+        properties = DialogProperties(usePlatformDefaultWidth = !television),
+        title = {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary)
+                IconButton(onClick = onDismiss, modifier = Modifier.remoteIconButtonFocus()) {
+                    Icon(Icons.Default.Close, contentDescription = "Закрыть")
+                }
+            }
+        },
+        text = {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                content()
+                Spacer(Modifier.height(8.dp))
+            }
+        },
+        confirmButton = {},
+    )
+}
+
 /** Uses the dialog's actual viewport, including system bars and the keyboard. */
 @Composable
 internal fun SettingsDialogLayout(
@@ -148,8 +179,8 @@ internal fun SettingsDialogLayout(
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             if (onHelp != null) {
-                                HintIconButton(hint = "Справка: $title", onClick = onHelp, modifier = Modifier.remoteHelpFocus()) {
-                                    Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = "Справка: $title")
+                                HintIconButton(hint = "Справка: $title", onClick = onHelp, modifier = Modifier.size(28.dp).remoteHelpFocus()) {
+                                    Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = "Справка: $title", modifier = Modifier.size(20.dp))
                                 }
                             }
                         }

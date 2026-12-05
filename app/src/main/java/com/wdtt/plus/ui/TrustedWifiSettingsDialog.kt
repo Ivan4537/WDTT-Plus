@@ -364,13 +364,13 @@ fun TrustedWifiSettingsDialog(
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
                         Text(
-                            "Во время ожидания интернет работает напрямую, а WDTT Plus сохраняет тихое уведомление, чтобы заметить выход из Wi-Fi. Ручное отключение отменяет автоматическое восстановление.",
+                            "Во время ожидания интернет работает напрямую, а TARVIS сохраняет тихое уведомление, чтобы заметить выход из Wi-Fi. Ручное отключение отменяет автоматическое восстановление.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             lineHeight = MaterialTheme.typography.bodyMedium.lineHeight
                         )
                         Text(
-                            "Android считает имя Wi-Fi данными о местоположении. WDTT Plus не получает координаты и использует разрешение только для точного имени подключённой сети.",
+                            "Android считает имя Wi-Fi данными о местоположении. TARVIS не получает координаты и использует разрешение только для точного имени подключённой сети.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -444,7 +444,7 @@ fun TrustedWifiSettingsDialog(
     if (showForegroundExplanation) {
         PermissionExplanationDialog(
             title = "Доступ к имени Wi-Fi",
-            text = "Android относит имя подключённой Wi-Fi сети к данным о местоположении. WDTT Plus не читает координаты: доступ нужен только для сравнения SSID со списком доверенных сетей.",
+            text = "Android относит имя подключённой Wi-Fi сети к данным о местоположении. TARVIS не читает координаты: доступ нужен только для сравнения SSID со списком доверенных сетей.",
             button = "Продолжить",
             onDismiss = {
                 showForegroundExplanation = false
@@ -491,7 +491,7 @@ fun TrustedWifiSettingsDialog(
     if (showLocationExplanation) {
         PermissionExplanationDialog(
             title = "Включите определение местоположения",
-            text = "Android не раскрывает имя Wi-Fi, когда системное определение местоположения выключено. WDTT Plus нужны только названия сетей, координаты не считываются.",
+            text = "Android не раскрывает имя Wi-Fi, когда системное определение местоположения выключено. TARVIS нужны только названия сетей, координаты не считываются.",
             button = "Открыть настройки",
             onDismiss = {
                 showLocationExplanation = false

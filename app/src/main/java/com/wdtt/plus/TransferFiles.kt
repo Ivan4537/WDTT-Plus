@@ -102,7 +102,7 @@ object TransferFiles {
 
     private fun loadAppIcon(context: Context): Bitmap {
         val drawable = ContextCompat.getDrawable(context, R.mipmap.ic_launcher)?.mutate()
-            ?: throw IllegalStateException("Не удалось загрузить иконку WDTT Plus.")
+            ?: throw IllegalStateException("Не удалось загрузить иконку TARVIS.")
         val size = 192
         return Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { bitmap ->
             val canvas = Canvas(bitmap)
@@ -123,7 +123,7 @@ object TransferFiles {
             textSize = footerHeight * 0.30f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        val label = "WDTT Plus"
+        val label = "TARVIS"
         val spacing = footerHeight * 0.14f
         val groupWidth = iconSize + spacing + textPaint.measureText(label)
         val iconLeft = (qr.width - groupWidth) / 2f
@@ -193,14 +193,14 @@ object TransferFiles {
         directory.listFiles()?.forEach { file ->
             if (System.currentTimeMillis() - file.lastModified() > 24L * 60L * 60L * 1000L) file.delete()
         }
-        val safeName = fileName.toSafeTransferFileName("WDTT-Plus-transfer")
+        val safeName = fileName.toSafeTransferFileName("TARVIS-transfer")
         val file = File(directory, safeName).apply { writeText(text, Charsets.UTF_8) }
         return FileProvider.getUriForFile(context, "${context.packageName}.files", file)
     }
 
     fun writeQrPng(context: Context, fileName: String, bitmap: Bitmap): Uri {
         val directory = File(context.cacheDir, "transfers").apply { mkdirs() }
-        val safeName = fileName.toSafeTransferFileName("WDTT-Plus-QR.png")
+        val safeName = fileName.toSafeTransferFileName("TARVIS-QR.png")
         val file = File(directory, safeName)
         file.outputStream().use { output ->
             require(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) { "Не удалось создать изображение QR-кода." }
@@ -213,7 +213,7 @@ object TransferFiles {
             put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/WDTT Plus")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TARVIS")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }

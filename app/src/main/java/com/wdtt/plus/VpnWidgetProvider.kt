@@ -106,7 +106,7 @@ class VpnWidgetProvider : AppWidgetProvider() {
                     TunnelToggleAction.REQUEST_VPN_PERMISSION -> {
                         Toast.makeText(
                             context,
-                            "Откройте WDTT Plus и выдайте VPN-разрешение",
+                            "Откройте TARVIS и выдайте VPN-разрешение",
                             Toast.LENGTH_LONG
                         ).show()
                         openMainActivity(context)
@@ -117,7 +117,7 @@ class VpnWidgetProvider : AppWidgetProvider() {
                             if (startIntent == null) {
                                 Toast.makeText(
                                     context,
-                                    "Заполните настройки подключения в WDTT Plus",
+                                    "Заполните настройки подключения в TARVIS",
                                     Toast.LENGTH_LONG
                                 ).show()
                                 openMainActivity(context)
@@ -167,9 +167,10 @@ class VpnWidgetProvider : AppWidgetProvider() {
             views.setInt(R.id.widget_toggle_btn, "setBackgroundResource", R.drawable.bg_widget_button_inactive)
         } else if (running) {
             val profileName = vpnProfileDisplayName(activeProfile, profileNames)
-            val status = fullWidgetRunningStatus(tunnelMode, profileName)
+            val blocked = TunnelManager.trafficStatus.value?.takeIf { it.blocked }
+            val status = blocked?.title ?: fullWidgetRunningStatus(tunnelMode, profileName)
             views.setTextViewText(R.id.widget_status, status)
-            views.setTextColor(R.id.widget_status, 0xFF00E5FF.toInt()) // Неоновый голубой
+            views.setTextColor(R.id.widget_status, if (blocked != null) 0xFFFFB74D.toInt() else 0xFF00E5FF.toInt())
             views.setInt(R.id.widget_toggle_btn, "setBackgroundResource", R.drawable.bg_widget_button_active)
         } else {
             val accessBlocked = accessLifecycle.managed && !accessLifecycle.allowConnect

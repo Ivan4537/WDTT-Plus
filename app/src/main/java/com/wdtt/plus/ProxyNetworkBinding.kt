@@ -130,13 +130,16 @@ internal fun proxyImportUri(
     authEnabled: Boolean,
     username: String,
     password: String,
+    profileName: String = "",
 ): String? {
     val normalizedMode = normalizeTunnelMode(mode)
-    val (scheme, title) = when (normalizedMode) {
-        TUNNEL_MODE_SOCKS5 -> "socks5" to "WDTT-Plus SOCKS5"
-        TUNNEL_MODE_HTTP -> "http" to "WDTT-Plus HTTP"
+    val (scheme, defaultTitle) = when (normalizedMode) {
+        TUNNEL_MODE_SOCKS5 -> "socks5" to "TARVIS SOCKS5"
+        TUNNEL_MODE_HTTP -> "http" to "TARVIS HTTP"
         else -> return null
     }
+    val cleanName = profileName.filterNot(Char::isISOControl).take(96).trim()
+    val title = if (cleanName.isBlank()) defaultTitle else "TARVIS · $cleanName · ${if (normalizedMode == TUNNEL_MODE_SOCKS5) "SOCKS5" else "HTTP"}"
     if (authEnabled &&
         (!isValidSocks5Credential(username) || !isValidSocks5Credential(password))
     ) {
@@ -157,6 +160,7 @@ internal fun proxyCopyOptions(
     authEnabled: Boolean,
     username: String,
     password: String,
+    profileName: String = "",
 ): List<ProxyCopyOption> {
     val protocols = when (normalizeTunnelMode(mode)) {
         TUNNEL_MODE_AUTO -> listOf(
@@ -183,6 +187,7 @@ internal fun proxyCopyOptions(
                     authEnabled = authEnabled,
                     username = username,
                     password = password,
+                    profileName = profileName,
                 )?.let { uri ->
                     ProxyCopyOption(protocolLabel, accessLabel, address, uri)
                 }
