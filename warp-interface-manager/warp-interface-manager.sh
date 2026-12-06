@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="1.4.1"
+VERSION="1.4.2"
 PROGRAM_NAME="Менеджер WARP-маршрутизации"
 
 INSTALL_BIN="/usr/local/sbin/warp-interface-manager"
@@ -1551,21 +1551,42 @@ runtime_down() {
     log_event ROUTING "маршрутизация WARP отключена; режим $ROUTING_MODE; интерфейсы $TARGET_IFACES"
 }
 
+latest_warp_handshake() {
+    # Read only handshake timestamps; never dump WireGuard keys or configuration.
+    wg show "$WG_IFACE" latest-handshakes 2>/dev/null | awk '
+        NF != 2 || $2 !~ /^[0-9]+$/ { invalid=1; next }
+        { count++; if ($2+0 > max) max=$2+0 }
+        END {
+            if (invalid || !count) exit 1
+            printf "%.0f\n", max+0
+        }
+    '
+}
+
 perform_warp_test() {
-    local warp_ip trace exit_ip handshake
+    local warp_ip trace exit_ip handshake curl_rc detail
     warp_ip="$(profile_ipv4)"
     [[ -n "$warp_ip" ]] || { warn "в профиле WARP нет IPv4-адреса."; return 1; }
     ip -4 route get 1.1.1.1 from "$warp_ip" 2>/dev/null | grep -qw "dev $WG_IFACE" || {
         warn "проверочный маршрут от адреса WARP не использует $WG_IFACE."
         return 1
     }
-    if ! trace="$(curl -4fsS --interface "$warp_ip" --connect-timeout 8 --max-time 25 \
+    if trace="$(curl -4fsS --interface "$warp_ip" --connect-timeout 8 --max-time 25 \
         https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"; then
-        warn "Cloudflare trace недоступен через WARP."
+        grep -Eq '^warp=(on|plus)$' <<<"$trace" || { warn "Cloudflare trace не подтвердил WARP."; return 1; }
+    else
+        curl_rc=$?
+        if ! handshake="$(latest_warp_handshake)" || [[ ! "$handshake" =~ ^[0-9]+$ ]]; then
+            detail="Не удалось прочитать состояние рукопожатия WireGuard WARP"
+        elif [[ "$handshake" -gt 0 ]]; then
+            detail="Рукопожатие WireGuard WARP есть"
+        else
+            detail="Рукопожатие WireGuard WARP не установлено"
+        fi
+        warn "$detail; HTTPS-проверка WARP не прошла (curl: код $curl_rc)."
         return 1
     fi
-    grep -Eq '^warp=(on|plus)$' <<<"$trace" || { warn "Cloudflare trace не подтвердил WARP."; return 1; }
-    handshake="$(wg show "$WG_IFACE" latest-handshakes 2>/dev/null | awk '{ if ($2 > max) max=$2 } END { print max+0 }')"
+    handshake="$(latest_warp_handshake)" || { warn "Не удалось прочитать состояние рукопожатия WireGuard WARP."; return 1; }
     [[ "$handshake" =~ ^[0-9]+$ && "$handshake" -gt 0 ]] || { warn "WireGuard не сообщил успешное рукопожатие WARP."; return 1; }
     exit_ip="$(awk -F= '$1 == "ip" {print $2; exit}' <<<"$trace")"
     WARP_EXIT_IP="$exit_ip"

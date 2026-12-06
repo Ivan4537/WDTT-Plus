@@ -159,7 +159,9 @@ elif name == 'wg':
     elif args[:2] == ['show', 'warp-selective']:
         if not live() or fault('NOT_WG'): sys.exit(1)
         if args[2:] == ['public-key']: print((root / 'warp-up').read_text())
-        elif args[2:] == ['latest-handshakes']: print('peer 1700000000')
+        elif args[2:] == ['latest-handshakes']:
+            print(os.environ.get('WIM_MOCK_HANDSHAKES', 'peer 1700000000'))
+            if fault('FAIL_HANDSHAKES'): sys.exit(1)
         elif args[2:] == ['endpoints']: print('peer ' + ('162.159.192.99:2408' if fault('ROTATED_ENDPOINT') else '162.159.192.1:2408'))
     else: sys.exit(1)
 elif name == 'wg-quick':
@@ -180,6 +182,7 @@ elif name == 'getent':
 elif name == 'curl':
     once = root / 'curl-fail-once'
     if once.exists(): once.unlink(); sys.exit(28)
+    if 'WIM_MOCK_CURL_EXIT' in os.environ: sys.exit(int(os.environ['WIM_MOCK_CURL_EXIT']))
     if fault('FAIL_CURL'): sys.exit(28)
     print('warp=on\nip=203.0.113.8')
 elif name == 'sysctl':

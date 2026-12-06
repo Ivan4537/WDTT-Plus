@@ -8,7 +8,7 @@ SCRIPT="$ROOT_DIR/warp-interface-manager.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 bash -n "$SCRIPT"
 bash -n "$0"
-[[ "$(bash "$SCRIPT" --version)" == *1.4.1* ]] || fail 'неверная версия'
+[[ "$(bash "$SCRIPT" --version)" == *1.4.2* ]] || fail 'неверная версия'
 bash "$ROOT_DIR/tests/regression-tests.sh"
 bash "$SCRIPT" self-test >/dev/null
 bash "$SCRIPT" scan >/dev/null
@@ -291,15 +291,48 @@ service_up
 runtime_down
 assert_clean
 
+# HTTPS failure diagnostics distinguish missing, existing and unreadable handshakes.
+select_state tun-test
+service_up
+kernel_hash="$(sha256sum "$mock_root/kernel.json")"
+for curl_code in 6 7 28 60; do
+    export WIM_MOCK_CURL_EXIT="$curl_code"
+    for handshake_case in missing existing unreadable empty malformed; do
+        unset WIM_MOCK_FAIL_HANDSHAKES WIM_MOCK_HANDSHAKES
+        case "$handshake_case" in
+            missing) export WIM_MOCK_HANDSHAKES='peer 0'; expected='Рукопожатие WireGuard WARP не установлено' ;;
+            existing) expected='Рукопожатие WireGuard WARP есть' ;;
+            unreadable) export WIM_MOCK_FAIL_HANDSHAKES=1; expected='Не удалось прочитать состояние рукопожатия WireGuard WARP' ;;
+            empty) export WIM_MOCK_HANDSHAKES=''; expected='Не удалось прочитать состояние рукопожатия WireGuard WARP' ;;
+            malformed) export WIM_MOCK_HANDSHAKES='peer invalid'; expected='Не удалось прочитать состояние рукопожатия WireGuard WARP' ;;
+        esac
+        if perform_warp_test >"$mock_root/trace-error" 2>&1; then fail 'сбой HTTPS принят за рабочий WARP'; fi
+        grep -Fq "$expected; HTTPS-проверка WARP не прошла (curl: код $curl_code)." "$mock_root/trace-error" || fail "неточная диагностика $handshake_case/curl $curl_code"
+    done
+done
+unset WIM_MOCK_CURL_EXIT WIM_MOCK_FAIL_HANDSHAKES WIM_MOCK_HANDSHAKES
+export WIM_MOCK_HANDSHAKES='peer 0'
+if perform_warp_test >/dev/null 2>&1; then fail 'успешный trace без рукопожатия принят'; fi
+export WIM_MOCK_FAIL_HANDSHAKES=1
+if perform_warp_test >/dev/null 2>&1; then fail 'успешный trace при ошибке чтения WireGuard принят'; fi
+unset WIM_MOCK_FAIL_HANDSHAKES WIM_MOCK_HANDSHAKES
+perform_warp_test || fail 'успешная проверка WARP сломана'
+[[ "$WARP_EXIT_IP" == 203.0.113.8 ]] || fail 'потерян выходной IP'
+[[ "$(sha256sum "$mock_root/kernel.json")" == "$kernel_hash" ]] || fail 'диагностика изменила маршруты или firewall'
+runtime_down
+assert_clean
+
 # Failures after partial replacement leave no active routes or rules.
 select_state tun-test,tun-second host 2222
 export WIM_MOCK_FAIL_CURL=1
 if service_up; then fail 'провал trace принят'; fi
-[[ "$(state_get STATUS "$HEALTH_FILE")" == failed && "$(state_get DETAIL "$HEALTH_FILE")" == *'Cloudflare trace недоступен'* ]] || fail 'потеряна причина провала trace'
+[[ "$(state_get STATUS "$HEALTH_FILE")" == failed && "$(state_get DETAIL "$HEALTH_FILE")" == *'Рукопожатие WireGuard WARP есть; HTTPS-проверка WARP не прошла (curl: код 28).'* ]] || fail 'потеряна причина провала trace'
+assert_clean
+export WIM_MOCK_HANDSHAKES='peer 0'
 if (enable_manager >"$mock_root/enable-error" 2>&1); then fail 'неудачный enable принят'; fi
-grep -q 'причина отказа: Cloudflare trace недоступен' "$mock_root/enable-error" || fail 'enable скрывает причину отказа'
-[[ "$(state_get STATUS "$HEALTH_FILE")" == failed ]] || fail 'enable затёр ошибку повторной очисткой'
-unset WIM_MOCK_FAIL_CURL
+grep -Fq 'причина отказа: Рукопожатие WireGuard WARP не установлено; HTTPS-проверка WARP не прошла (curl: код 28).' "$mock_root/enable-error" || fail 'enable скрывает причину отказа'
+[[ "$(state_get STATUS "$HEALTH_FILE")" == failed && "$(state_get DETAIL "$HEALTH_FILE")" == *'Рукопожатие WireGuard WARP не установлено'* ]] || fail 'enable затёр ошибку повторной очисткой'
+unset WIM_MOCK_FAIL_CURL WIM_MOCK_HANDSHAKES
 assert_clean
 export WIM_MOCK_FAIL_OUTPUT_ADD=1
 if service_up; then fail 'провал защитного mangle-правила принят'; fi
@@ -363,4 +396,4 @@ choose_interface <<< $'2\n1 1\n999999999999999999\n1 2\nРИСК tun-second\n' >
         [[ "$?" == 2 ]] || fail 'неверный код возврата в меню'
     fi
 )
-printf 'OK: безопасные проверки 1.4.1 пройдены.\n'
+printf 'OK: безопасные проверки 1.4.2 пройдены.\n'
