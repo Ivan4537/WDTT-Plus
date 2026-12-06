@@ -26,6 +26,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - name: OpenSSH для изолированных проверок на loopback
         run: sudo apt-get update && sudo apt-get install -y openssh-server && sudo mkdir -p /run/sshd
       - run: python3 -m unittest discover -s windows/installer -p 'test_*.py'
