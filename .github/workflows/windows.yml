@@ -76,6 +76,7 @@ jobs:
         shell: pwsh
         working-directory: windows
         run: |
+          dotnet --version
           dotnet restore src/Tarvis.Setup/Tarvis.Setup.csproj --locked-mode
           if ($LASTEXITCODE -ne 0) { throw 'Зависимости установщика не восстановлены' }
           $packages = @(Get-ChildItem artifacts/msi -File -Filter '*.msi')
