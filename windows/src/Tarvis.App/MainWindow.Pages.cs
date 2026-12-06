@@ -54,6 +54,8 @@ internal sealed partial class MainWindow
         body.Children.Add(OptionalActions("tunnel"));
         body.Children.Add(OptionalActions("about"));
     }
+    private FrameworkElement? profileHashSettings;
+    private readonly TextBlock captchaExplanation = Paragraph("Автоматическая CAPTCHA имеет ручной резерв. Параметры ВК относятся только к выбранному профилю.");
     private void BuildProfileEditor()
     {
         manualHashFields = hashes;
@@ -62,7 +64,7 @@ internal sealed partial class MainWindow
         Help(hashAccountButton, "Открыть аккаунт этого профиля: применить сохранённые ВК-хеши или получить новые после подтверждения.");
         var fields = new StackPanel { Spacing = 10 }; fields.Children.Add(TwoColumns(name, host)); fields.Children.Add(password); manualConnectionFields = fields;
         AddCard("Данные подключения", "", profileKind, managedConnectionSummary, manualConnectionFields,
-            Details("ВК-хеши подключения", manualHashFields, hashAccountButton, ProfileActionControls(), OptionalActions("profile"),
+            profileHashSettings = Details("ВК-хеши подключения", manualHashFields, hashAccountButton, ProfileActionControls(), OptionalActions("profile"),
                 Details("Проверка сохранённых хешей", HashCheckControls())));
         profileConnectionAction = Primary("Открыть подключение", async () =>
         {
@@ -77,8 +79,7 @@ internal sealed partial class MainWindow
         AddCard("Режим ВК", "", VkModeControls());
         var workerControls = new StackPanel { Spacing = 4 }; workerControls.Children.Add(workers); workerControls.Children.Add(workerLimit);
         body.Children.Add(Details("Дополнительные параметры подключения",
-            TwoColumns(workerControls, captchaMode), vkCalls,
-            Paragraph("Автоматическая CAPTCHA имеет ручной резерв. Параметры ВК относятся только к выбранному профилю."),
+            workerControls, captchaMode, vkCalls, captchaExplanation,
             connectionPorts = Details("Порты сервера", TwoColumns(dtls, wg), local),
             Details("Транспорт и совместимость", stream, sni, TwoColumns(experiment, fingerprint), hashFallback, configFirst)));
         profileManagementCard = Details("Копирование и удаление",
@@ -188,7 +189,7 @@ internal sealed partial class MainWindow
         }
         if (probeButton != null) probeButton.IsEnabled = !busy && ready;
         bool hasHashes = !string.IsNullOrWhiteSpace(hashes.Password);
-        if (hashCheckButton != null) hashCheckButton.IsEnabled = !busy && uiServiceAvailable && hasHashes && HashCheckPresentation.CanStart(snapshot);
+        if (hashCheckButton != null) hashCheckButton.IsEnabled = !busy && !p.VkTeams && uiServiceAvailable && hasHashes && HashCheckPresentation.CanStart(snapshot);
         hashCheckHint.Text = !uiServiceAvailable ? "Для проверки нужна работающая служба подключения." : !hasHashes ? "Сначала добавьте VK-хеши в этот профиль." : HashCheckPresentation.Availability(snapshot);
         RenderHashCheckResults();
         probeHint.Text = !uiServiceAvailable ? "Для проверки нужна работающая служба подключения. Диагностический отчёт можно сохранить ниже." : !ready ? "Сначала подключите VPN или прокси и дождитесь готовности. Затем здесь можно проверить интернет. Отчёт можно сохранить и без подключения." :
@@ -218,7 +219,7 @@ internal sealed partial class MainWindow
         connectionExplanation.Text = !uiServiceAvailable ? LocalServiceAccess.Message(serviceAccessCode) :
             connectionRequestInFlight ? "Запускаем подключение и проверяем доступ…" :
             active && !sameSlot ? "Сейчас подключён другой профиль. Можно переключиться на выбранный или отключить его верхней кнопкой." :
-            !active && missing.Length > 0 ? missing : !active && p.Managed ? "Шаг 3 из 3. Профиль и VK-хеши готовы. Нажмите «Подключить»; доступ будет проверен автоматически." : snapshot?.State == "disconnected" || completedOtherHashCheck ? "Нажмите «Подключить», чтобы запустить выбранный профиль." :
+            !active && missing.Length > 0 ? missing : !active && p.Managed ? "Профиль готов к подключению. Нажмите «Подключить»; доступ будет проверен автоматически." : snapshot?.State == "disconnected" || completedOtherHashCheck ? "Нажмите «Подключить», чтобы запустить выбранный профиль." :
             ManagedProfiles.Redaction(p).Clean(summary);
         connectionExplanation.Visibility = compactSharing && (connectionRequestInFlight ||
             sameSlot && summary == VpnSharingPolicy.Progress(snapshot!.Sharing)) ? Visibility.Collapsed : Visibility.Visible;
@@ -253,7 +254,9 @@ internal sealed partial class MainWindow
             "Сохраните SSH-адрес, учётные данные и главный пароль TARVIS. Ключ сервера приложение получит само и предложит подтвердить.";
         if (serverSetupSteps != null) serverSetupSteps.Visibility = serverSaved ? Visibility.Visible : Visibility.Collapsed;
         if (serverTools != null) serverTools.Visibility = serverSaved ? Visibility.Visible : Visibility.Collapsed;
-        profileKind.Text = p.Managed ? "Подключение добавлено по ссылке. Адрес и пароль обновляются сервисом. Режим VPN, количество потоков и другие настройки этого компьютера можно менять ниже." : "Для ручного подключения нужны адрес, пароль TARVIS и VK-хеши от владельца сервера. Название задаётся для вашего удобства.";
+        profileKind.Text = p.Managed ? "Подключение добавлено по ссылке. Адрес и пароль обновляются сервисом. Режим VPN, количество потоков и другие настройки этого компьютера можно менять ниже." :
+            p.VkTeams ? "Для ручного подключения нужны адрес и пароль TARVIS от владельца сервера. В режиме «Без аккаунта» ВК-хеши не нужны." :
+            "Для ручного подключения нужны адрес, пароль TARVIS и VK-хеши от владельца сервера. Название задаётся для вашего удобства.";
         managedConnectionSummary.Text = p.Managed ? $"{p.DisplayName} · {p.Connection.Host}" : "";
         managedConnectionSummary.Visibility = p.Managed ? Visibility.Visible : Visibility.Collapsed;
         if (manualConnectionFields != null) manualConnectionFields.Visibility = p.Managed ? Visibility.Collapsed : Visibility.Visible;

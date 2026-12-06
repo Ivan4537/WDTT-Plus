@@ -83,3 +83,6 @@ internal class ConnectionReachability {
         return confirmed && failures >= 3
     }
 }
+
+internal fun connectionReachabilityHosts(teamsMode: Boolean): Pair<String, String> =
+    if (teamsMode) "u.myteam.vmailru.net" to "calls.okcdn.ru" else "vk.com" to "max.ru"

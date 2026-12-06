@@ -6,14 +6,14 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Deterministic>true</Deterministic>
     <PathMap>$(MSBuildThisFileDirectory)=/_/windows/</PathMap>
-    <Version>21.0.0</Version>
+    <Version>22.0.0</Version>
     <Authors>Ivan4537</Authors>
     <Company>Ivan4537</Company>
     <Product>TARVIS</Product>
     <Copyright>Copyright © Ivan4537</Copyright>
-    <FileVersion>21.0.0.0</FileVersion>
-    <InformationalVersion>21.0.0</InformationalVersion>
-    <ReleaseDate>05.12.2026</ReleaseDate>
+    <FileVersion>22.0.0.0</FileVersion>
+    <InformationalVersion>22.0.0</InformationalVersion>
+    <ReleaseDate>06.12.2026</ReleaseDate>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>

@@ -96,7 +96,7 @@ internal sealed partial class MainWindow
     {
         Experiment = (string)experiment.SelectedItem, Fingerprint = (string)fingerprint.SelectedItem,
         HashFallback = hashFallback.IsChecked == true, ConfigFirstStart = configFirst.IsChecked == true,
-        VkCallsPreflight = vkMode.SelectedIndex != 1 && vkCalls.IsChecked == true, CaptchaMode = captchaMode.SelectedIndex switch { 1 => "wv", 2 => "rjs", _ => "auto" },
+        VkCallsPreflight = vkCalls.IsChecked == true, CaptchaMode = captchaMode.SelectedIndex switch { 1 => "wv", 2 => "rjs", _ => "auto" },
         ProxyUdp = proxyUdp.IsChecked == true, ProxyAuthentication = proxyAuth.IsChecked == true,
         ProxyUsername = proxyUser.Text, ProxyPassword = proxyPassword.Password,
         ProxyAccess = proxyAccess.SelectedIndex switch { 1 => "lan", 2 => "both", _ => "device" }, ProxyInterface = proxyInterfaceId,
@@ -107,7 +107,7 @@ internal sealed partial class MainWindow
         int source = profiles.SelectedSlot;
         var destinations = Enumerable.Range(0, 3).Where(i => i != source).ToArray();
         var selection = new ComboBox { Header = "Заменить профиль", ItemsSource = destinations.Select(i => profiles.Profiles[i].DisplayName).ToArray(), SelectedIndex = 0 };
-        var panel = new StackPanel { Spacing = 12 }; panel.Children.Add(Paragraph("Будут скопированы текущие поля, пароль, ВК-хеши и настройки прокси. Содержимое выбранного назначения будет заменено, включая его локальный SSH-доступ. Вход ВК и SSH-доступ исходного профиля не копируются.")); panel.Children.Add(selection);
+        var panel = new StackPanel { Spacing = 12 }; panel.Children.Add(Paragraph("Будут скопированы текущие поля, пароль, ВК-хеши и настройки прокси. Содержимое выбранного назначения будет заменено, включая его локальный SSH-доступ. Вход ВК, гостевая сессия и SSH-доступ исходного профиля не копируются. Соединение заменяемого профиля с входом ВК или гостевым доступом будет остановлено.")); panel.Children.Add(selection);
         var draft = Draft();
         if (await Dialog("Копирование профиля", panel, "Заменить").ShowAsync() != ContentDialogResult.Primary) return;
         int destination = destinations[selection.SelectedIndex];
@@ -121,8 +121,8 @@ internal sealed partial class MainWindow
     {
         int slot = profiles.SelectedSlot;
         var candidate = ProfileEdits.Clear(profiles, slot);
-        string consequence = profiles.Profiles[slot].VkAccountId.Length > 0
-            ? " Локальный вход ВК будет удалён; связанное с ним подключение этого профиля будет остановлено."
+        string consequence = (profiles.Profiles[slot].VkAccountId.Length > 0 || profiles.Profiles[slot].VkTeams)
+            ? " Локальный вход ВК и гостевой доступ будут удалены; подключение этого профиля будет остановлено."
             : " Действующее подключение продолжит работать до отключения.";
         if (!await ConfirmAsync("Очистить профиль?", "Будут удалены сохранённые параметры, пароль, ВК-хеши и локальный SSH-доступ выбранного профиля." + consequence, "Очистить")) return;
         await RemoveVkProfileAsync(slot);
@@ -134,6 +134,7 @@ internal sealed partial class MainWindow
         try
         {
         if (!uiServiceAvailable) throw new ProfileEditException("Служба подключения недоступна. Восстановите её через установщик.", "service_unavailable");
+        if (profiles.Profiles[profiles.SelectedSlot].VkTeams) throw new ProfileEditException("В режиме «Без аккаунта» ВК-хеши не используются. Проверить работу можно после подключения.");
         if (!HashCheckPresentation.CanStart(snapshot)) throw new ProfileEditException(HashCheckPresentation.Availability(snapshot), "hash_check_busy");
         var candidate = Draft();
         Commit(candidate);
@@ -150,11 +151,12 @@ internal sealed partial class MainWindow
     private readonly TextBlock hashCheckHint = Paragraph("");
     private readonly StackPanel hashCheckResults = new() { Spacing = 8 };
     private string hashCheckViewKey = "";
+    private readonly List<FrameworkElement> hashCheckPanels = [];
     private FrameworkElement HashCheckControls()
     {
         hashCheckButton = Button("Проверить ВК-хеши", CheckHashesAsync);
         var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(hashCheckHint); panel.Children.Add(hashCheckButton); panel.Children.Add(hashCheckResults);
+        panel.Children.Add(hashCheckHint); panel.Children.Add(hashCheckButton); panel.Children.Add(hashCheckResults); hashCheckPanels.Add(panel);
         return panel;
     }
     private async Task ProbeAsync()

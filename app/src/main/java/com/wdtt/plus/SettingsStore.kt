@@ -1,6 +1,7 @@
 package com.wdtt.plus
 
 import android.content.Context
+import androidx.datastore.core.DataMigration
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -143,7 +144,7 @@ data class WdttDeepLinkValidation(
         return if (parts != null && errors.isEmpty()) {
             buildString {
                 if (parts.hashes.isBlank()) {
-                    append("Ссылка wdtt:// распознана. Добавьте свой VK-хеш перед запуском соединения.")
+                    append("Ссылка wdtt:// распознана. Выберите «Без аккаунта» либо добавьте ВК-хеши для другого режима.")
                 } else {
                     append("Ссылка wdtt:// корректна. TARVIS сможет использовать эти данные для подключения.")
                 }
@@ -218,6 +219,7 @@ internal fun reconcileInterfaceRoleForProfile(
 }
 
 data class TunnelProfileSnapshot(
+    val vkTeamsEnabled: Boolean = false,
     val profileIndex: Int,
     val remoteManaged: Boolean,
     val linkMode: Boolean,
@@ -328,6 +330,7 @@ internal fun protectsRemoteProfileFromReplacement(
  * new profile index with connection fields (or interface role) emitted for the previous one.
  */
 data class ActiveTunnelProfileUiSnapshot(
+    val vkTeamsEnabled: Boolean = false,
     val profileIndex: Int,
     val profileNames: List<String>,
     val interfaceRole: String,
@@ -423,6 +426,7 @@ object WdttDeepLink {
         value: String,
         allowMissingHashes: Boolean = false,
         allowOmittedConnection: Boolean = false,
+        ignoreHashes: Boolean = false,
     ): WdttDeepLinkValidation {
         val clean = WdttTransferCodec.extractWdttLink(value) ?: value.trim()
         val errors = mutableListOf<String>()
@@ -483,18 +487,18 @@ object WdttDeepLink {
             errors += "Не указан пароль туннеля."
         }
 
-        val rawHashes = (modernParts?.hashes ?: parts[5]).split(",")
+        val rawHashes = if (ignoreHashes) emptyList() else (modernParts?.hashes ?: parts[5]).split(",")
         val hashes = rawHashes
             .mapNotNull { VkJoinLink.normalizeHashes(it)?.takeIf(String::isNotBlank) }
             .distinct()
             .joinToString(",")
 
-        if (hashes.isBlank()) {
+        if (hashes.isBlank() && !ignoreHashes) {
             val invalidHashesProvided = rawHashes.any { it.isNotBlank() }
             if (invalidHashesProvided) {
                 errors += "VK-хеш содержит недопустимые символы. Используйте латинские буквы, цифры, _ и - либо ссылку VK-звонка."
             } else if (allowMissingHashes) {
-                warnings += "VK-хеши ещё не заполнены. Добавьте их в TARVIS перед запуском соединения."
+                warnings += "ВК-хеши не заполнены. В режиме «Без аккаунта» они не требуются; для других режимов добавьте их в TARVIS."
             } else {
                 errors += "Нет рабочего VK-хеша. Нужен хеш из латинских букв, цифр, _ или - либо ссылка VK-звонка."
             }
@@ -626,6 +630,15 @@ class SettingsStore(context: Context) {
 
         private val Context.dataStore by preferencesDataStore(
             name = "settings",
+            produceMigrations = {
+                listOf(object : DataMigration<Preferences> {
+                    override suspend fun shouldMigrate(currentData: Preferences): Boolean =
+                        currentData[VK_TEAMS_DEFAULTS_INITIALIZED] != true
+                    override suspend fun migrate(currentData: Preferences): Preferences =
+                        currentData.toMutablePreferences().also(::initializeTeamsModeDefaults)
+                    override suspend fun cleanUp() = Unit
+                })
+            },
         )
         private data class SharedPreferences(
             val scope: CoroutineScope,
@@ -830,6 +843,9 @@ class SettingsStore(context: Context) {
 
         // ═══ Captcha Solve Mode ═══
         private val VKCALLS_PREFLIGHT = booleanPreferencesKey("vkcalls_preflight")
+        private val VK_TEAMS_ENABLED = booleanPreferencesKey("vk_teams_enabled")
+        private val VK_TEAMS_DEFAULTS_INITIALIZED = booleanPreferencesKey("vk_teams_defaults_initialized")
+        private val VK_ACCOUNT_MODE_NOTICE_SEEN = booleanPreferencesKey("vk_account_mode_notice_seen")
         private val TRANSPORT_EXPERIMENT = stringPreferencesKey("transport_experiment")
         private val RT_NETWORK = booleanPreferencesKey("rt_network")
         private val RT_MASQUE = booleanPreferencesKey("rt_masque")
@@ -1015,6 +1031,7 @@ class SettingsStore(context: Context) {
         )
         private val PROFILE_BOOLEAN_KEYS: List<Preferences.Key<Boolean>> = listOf(
             VK_ACCOUNT_POWER_WARNING_SEEN,
+            VK_ACCOUNT_MODE_NOTICE_SEEN,
             MANUAL_PORTS_ENABLED,
             NO_DTLS,
             NO_DNS,
@@ -1023,6 +1040,7 @@ class SettingsStore(context: Context) {
             REMOTE_MANAGED_PROFILE,
             REMOTE_CARD_DISMISSED,
             VKCALLS_PREFLIGHT,
+            VK_TEAMS_ENABLED,
             RT_NETWORK,
             RT_MASQUE,
             RT_MASQUE_SERVER_BOOTSTRAP,
@@ -1056,6 +1074,24 @@ class SettingsStore(context: Context) {
         internal fun resetProfilePreferences(prefs: MutablePreferences, profile: Int) {
             profilePreferenceKeys(profile).forEach { prefs.remove(it) }
         }
+
+        // Runs before the first DataStore emission. Existing configured slots
+        // retain legacy mode; empty/new slots use Teams. Explicit choices win.
+        internal fun initializeTeamsModeDefaults(prefs: MutablePreferences) {
+            if (prefs[VK_TEAMS_DEFAULTS_INITIALIZED] == true) return
+            val storedKeys = prefs.asMap().keys
+            for (profile in 0 until VPN_PROFILE_COUNT) {
+                val key = getProfileKey(VK_TEAMS_ENABLED, profile)
+                if (!prefs.contains(key)) {
+                    val hadProfileSettings = profilePreferenceKeys(profile).any { it in storedKeys }
+                    prefs[key] = !hadProfileSettings
+                }
+            }
+            prefs[VK_TEAMS_DEFAULTS_INITIALIZED] = true
+        }
+
+        internal fun teamsEnabledInPreferences(prefs: Preferences, profile: Int): Boolean =
+            prefs[getProfileKey(VK_TEAMS_ENABLED, profile)] ?: true
 
         internal fun applyVkHashesToProfilePreferences(
             prefs: MutablePreferences,
@@ -1203,6 +1239,7 @@ class SettingsStore(context: Context) {
                         profile
                     ),
                     vkCallsPreflight = it[getProfileKey(VKCALLS_PREFLIGHT, profile)] ?: true,
+                    vkTeamsEnabled = teamsEnabledInPreferences(it, profile),
                     transportExperiment = normalizeTransportExperiment(it[getProfileKey(TRANSPORT_EXPERIMENT, profile)]),
                     rtNetwork = it[getProfileKey(RT_NETWORK, profile)] ?: false,
                     rtMasque = it[getProfileKey(RT_MASQUE, profile)] ?: false,
@@ -1786,6 +1823,24 @@ class SettingsStore(context: Context) {
     }.flowOn(Dispatchers.IO)
 
     // ═══ Captcha Solve Mode ═══
+    internal fun teamsEnabledForProfile(profile: Int): Flow<Boolean> = preferencesFlow.map {
+        teamsEnabledInPreferences(it, profile)
+    }
+
+    internal suspend fun saveTeamsEnabled(enabled: Boolean, profile: Int) {
+        dataStore.edit { prefs ->
+            prefs[getProfileKey(VK_TEAMS_ENABLED, profile)] = enabled
+        }
+    }
+
+    internal fun vkAccountModeNoticeSeenForProfile(profile: Int): Flow<Boolean> = preferencesFlow.map {
+        it[getProfileKey(VK_ACCOUNT_MODE_NOTICE_SEEN, profile)] ?: false
+    }
+
+    internal suspend fun acknowledgeVkAccountModeNotice(profile: Int) {
+        dataStore.edit { prefs -> prefs[getProfileKey(VK_ACCOUNT_MODE_NOTICE_SEEN, profile)] = true }
+    }
+
     val vkCallsPreflight: Flow<Boolean> = preferencesFlow.map { prefs ->
         val profile = prefs[ACTIVE_PROFILE] ?: 0
         prefs[getProfileKey(VKCALLS_PREFLIGHT, profile)] ?: true
@@ -2273,6 +2328,7 @@ class SettingsStore(context: Context) {
 
     suspend fun resetProfile(profile: Int) {
         val index = profile.coerceIn(0, VPN_PROFILE_COUNT - 1)
+        TeamsGuestStorage.erase(appContext, localContinuationProfile(index).identity)
         com.wdtt.plus.vk.VkAuthorizedGateway.eraseProfileAccount(appContext, localContinuationProfile(index))
         dataStore.edit { prefs ->
             resetProfilePreferences(prefs, index)
@@ -2509,6 +2565,7 @@ class SettingsStore(context: Context) {
                     prefs[getProfileKey(VPN_DNS_CUSTOM, profile)].orEmpty()
                 ),
                 vkCallsPreflight = prefs[getProfileKey(VKCALLS_PREFLIGHT, profile)] ?: true,
+                vkTeamsEnabled = teamsEnabledInPreferences(prefs, profile),
                 transportExperiment = normalizeTransportExperiment(prefs[getProfileKey(TRANSPORT_EXPERIMENT, profile)]),
                 rtNetwork = prefs[getProfileKey(RT_NETWORK, profile)] ?: false,
                 rtMasque = prefs[getProfileKey(RT_MASQUE, profile)] ?: false,
@@ -2588,8 +2645,9 @@ class SettingsStore(context: Context) {
                     maxWorkers = prefs[getProfileKey(PROFILE_MAX_WORKERS, profile)] ?: 0
                 )
             )
-            val validation = WdttDeepLink.validate(link)
-            require(validation.canStartVpn) {
+            val teams = teamsEnabledInPreferences(prefs, profile)
+            val validation = WdttDeepLink.validate(link, allowMissingHashes = teams, ignoreHashes = teams)
+            require(validation.parts != null && validation.errors.isEmpty() && (teams || validation.canStartVpn)) {
                 "Профиль «$profileLabel» заполнен не полностью. Проверьте адрес, порты, пароль и VK-хеши."
             }
             link
@@ -2794,6 +2852,7 @@ class SettingsStore(context: Context) {
                     "proxyPassword",
                     truncateSocks5Credential(readProtectedSecret(prefs, PROXY_PASSWORD_ENCRYPTED, profile)),
                 )
+                put("vkTeamsEnabled", teamsEnabledInPreferences(prefs, profile))
                 put("vkCallsPreflight", prefs[getProfileKey(VKCALLS_PREFLIGHT, profile)] ?: true)
                 put("transportExperiment", normalizeTransportExperiment(prefs[getProfileKey(TRANSPORT_EXPERIMENT, profile)]))
                 put("rtNetwork", prefs[getProfileKey(RT_NETWORK, profile)] ?: false)
@@ -2978,6 +3037,7 @@ class SettingsStore(context: Context) {
                     truncateSocks5Credential(item.optString("proxyPassword")),
                     profile,
                 )
+                prefs[getProfileKey(VK_TEAMS_ENABLED, profile)] = item.optBoolean("vkTeamsEnabled", false)
                 prefs[getProfileKey(VKCALLS_PREFLIGHT, profile)] = item.optBoolean("vkCallsPreflight", true)
                 prefs[getProfileKey(TRANSPORT_EXPERIMENT, profile)] = normalizeTransportExperiment(item.optString("transportExperiment"))
                 prefs[getProfileKey(RT_NETWORK, profile)] = item.optBoolean("rtNetwork", false)

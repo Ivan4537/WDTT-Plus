@@ -165,6 +165,7 @@ internal sealed class TarvisService : ServiceBase
                 if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out uint session) || session > int.MaxValue) throw new UnauthorizedAccessException();
                 users.RegisterSession(user, (int)session);
                 var runtime = users.ForUser(user);
+                runtime.SetTeamsUser(user);
                 RpcResponse result;
                 if (request.Id == Guid.Empty) result = new(PipeProtocol.Version, request.Id, false, "invalid_request_id");
                 else if (request.Version != PipeProtocol.Version) result = new(PipeProtocol.Version, request.Id, false, "ipc_version_mismatch");
@@ -186,6 +187,7 @@ internal sealed class TarvisService : ServiceBase
                         CaptchaPrompt? prompt = null;
                         VkTurnPrompt? vkTurn = null;
                         IReadOnlyList<NetworkCandidate>? networks = null;
+                        if (request.Teams != null && request.Operation != "teams_reset") throw new ArgumentException();
                         if (request.Captcha != null && request.Operation != "captcha_result") throw new ArgumentException();
                         if (request.VkTurn != null && request.Operation != "vk_turn_result") throw new ArgumentException();
                         if (request.Resume != null && request.Operation != "resume_trusted") throw new ArgumentException();
@@ -200,6 +202,7 @@ internal sealed class TarvisService : ServiceBase
                                 await runtime.ConnectIfCurrentAsync(request.Start, request.ExpectedRuntime, deadline.Token); break;
                             case "resume_trusted" when request.Start != null && request.Resume != null: await runtime.ResumeTrustedAsync(request.Start, request.Resume, deadline.Token); break;
                             case "check_hashes" when request.Start != null: await runtime.CheckHashesAsync(request.Start, deadline.Token); break;
+                            case "teams_reset" when request.Start == null && request.Teams != null: await runtime.ResetTeamsAsync(request.Teams, deadline.Token); break;
                             case "captcha" when request.Start == null && request.Captcha == null: prompt = runtime.Captcha(); break;
                             case "captcha_result" when request.Start == null && request.Captcha != null: await runtime.CompleteCaptchaAsync(request.Captcha, deadline.Token); break;
                             case "vk_turn" when request.Start == null && request.VkTurn == null: vkTurn = runtime.VkTurn(); break;

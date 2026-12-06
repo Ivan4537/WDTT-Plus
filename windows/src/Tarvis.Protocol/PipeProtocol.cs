@@ -42,6 +42,8 @@ public sealed class StartRequest
     // Подтверждение относится только к одной команде и не сохраняется в профиле.
     public bool ConfirmRemoteDisconnect { get; set; }
     public bool VkAuthorized { get; set; }
+    public bool VkTeams { get; set; }
+    public string TeamsProfileId { get; set; } = "";
     public string VkAccountScope { get; set; } = "";
     public override string ToString() => "StartRequest [protected]";
 }
@@ -55,6 +57,7 @@ public sealed class TrustedNetworkOptions
 
 public sealed record TrustedResume(Guid InstanceId, Guid Ticket);
 
+public sealed record TeamsSessionScope(string DeviceId, int Slot, string ProfileId);
 public sealed record RuntimeExpectation(Guid InstanceId, long Generation);
 public sealed record SharingRelease(Guid LeaseId);
 
@@ -72,6 +75,7 @@ public sealed class RpcRequest
     public RuntimeExpectation? ExpectedRuntime { get; set; }
     public SharingRelease? Sharing { get; set; }
     public VkTurnAnswer? VkTurn { get; set; }
+    public TeamsSessionScope? Teams { get; set; }
     public override string ToString() => "RpcRequest [protected]";
 }
 
@@ -102,7 +106,8 @@ public sealed record ServiceSnapshot(string State, int? Slot, long Generation, s
     string RuntimeVersion = "", IReadOnlyList<HashCheck>? HashChecks = null, Guid InstanceId = default, long TransportEpoch = 0,
     uint VpnInterfaceIndex = 0, int PendingCaptchas = 0, string RoutingMode = "all", Guid TrustedResumeTicket = default,
     WorkerTelemetry? Workers = null, string TrafficStatus = "", SessionTrafficSnapshot? Traffic = null,
-    string ProxyAccess = "device", string ProxyLanAddress = "", VpnSharingSnapshot? Sharing = null, int PendingVkRequests = 0, bool VkAuthorized = false, long HashCheckAvailableAt = 0);
+    string ProxyAccess = "device", string ProxyLanAddress = "", VpnSharingSnapshot? Sharing = null, int PendingVkRequests = 0, bool VkAuthorized = false, long HashCheckAvailableAt = 0, bool VkTeams = false, IReadOnlyList<TeamsIssue>? TeamsIssues = null);
+public sealed record TeamsIssue(int Group, string Stage, string Code, bool Retrying);
 public sealed record ProxyAccessDetails(Guid InstanceId, long Generation, string Username, string Password)
 {
     public override string ToString() => "ProxyAccessDetails [protected]";
@@ -111,9 +116,9 @@ public sealed record RpcResponse(int Version, Guid Id, bool Ok, string Code, Ser
 
 public static class PipeProtocol
 {
-    public const int Version = 15;
+    public const int Version = 16;
     public const int MaxFrameBytes = 64 * 1024;
-    public const string PipeName = "Tarvis.Service.v15";
+    public const string PipeName = "Tarvis.Service.v16";
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         MaxDepth = 16, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,

@@ -18,10 +18,15 @@ public static class RuntimeEvents
     public static RuntimeEvent? Parse(string line, StartRequest active, bool checking, ProxyNetworkBinding? proxyNetwork = null)
     {
         if (line.Length > 4096 || line.Any(char.IsControl)) return null;
+        if (active.VkTeams && !checking)
+        {
+            if (TeamsDiagnostics.Parse(line) is { } issue) return new("teams_issue", TeamsDiagnostics.Log(issue), "warning", issue.Group, issue.Code);
+            if (TeamsDiagnostics.Ready(line) is { } group) return new("teams_ready", "", Index: group);
+        }
         if (!checking && line.StartsWith("SERVER_REJECTED_V1|", StringComparison.Ordinal) &&
             ServerAccessFailure.Message(line["SERVER_REJECTED_V1|".Length..]) is { } rejection)
             return new("error", rejection, "error", Value: "server_" + line["SERVER_REJECTED_V1|".Length..]);
-        if (line.StartsWith("VK_ACCOUNT_V1|", StringComparison.Ordinal))
+        if (!active.VkTeams && line.StartsWith("VK_ACCOUNT_V1|", StringComparison.Ordinal))
         {
             string code = line[14..];
             if (VkConnectionIssue.Known(code))
@@ -76,7 +81,7 @@ public static class RuntimeEvents
             match = BeginHash.Match(line);
             if (match.Success) return new("hash", "Проверка VK-хеша", Index: int.Parse(match.Groups[1].Value), Value: "checking");
         }
-        if (line == "USER_INTERACTION_REQUIRED_V1|captcha") return new("interaction", "Для проверки VK требуется действие пользователя", "warning");
+        if (!active.VkTeams && line == "USER_INTERACTION_REQUIRED_V1|captcha") return new("interaction", "Для проверки VK требуется действие пользователя", "warning");
         if (line == "VPN_ERROR_V1|host_route")
             return new("error", VpnSharingPolicy.Message("sharing_host_route"), "error");
         if (line is "VPN_ERROR_V1|tunnel_dns" or "VPN_ERROR_V1|host_dns")

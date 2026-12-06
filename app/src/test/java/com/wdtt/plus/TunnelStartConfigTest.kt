@@ -3,9 +3,33 @@ package com.wdtt.plus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Test
 
 class TunnelStartConfigTest {
+    @Test fun teamsModeNeedsServerSettingsButDoesNotNeedHashes() {
+        val saved = TunnelProfileSnapshot(
+            profileIndex = 0, remoteManaged = false, linkMode = false, link = "",
+            peer = "vpn.example", vkHashes = "", secondaryVkHash = "", connectionPassword = "fixture",
+            workersPerHash = 18, profileMaxWorkers = 0, manualPortsEnabled = false,
+            serverDtlsPort = 56000, listenPort = 9000, sni = "", protocol = "udp",
+            vkCallsPreflight = false, captchaMode = "auto", captchaSolveMethod = "auto",
+            fingerprint = "chrome", clientIds = DEFAULT_VK_CLIENT_IDS,
+            customVkCredentialsEnabled = false, customVkClientId = "", customVkClientSecret = "",
+        )
+        assertNull(buildTunnelParams(saved))
+        assertNotNull(buildTunnelParams(saved.copy(vkTeamsEnabled = true)))
+        assertNull(buildTunnelParams(saved.copy(vkTeamsEnabled = true, connectionPassword = "")))
+        val link = "wdtt://vpn.example:56000:56001:9000:fixture:"
+        assertNotNull(buildTunnelParams(saved.copy(vkTeamsEnabled = true, linkMode = true, link = link)))
+        val invalidHash = link + "bad!"
+        val validation = WdttDeepLink.validate(invalidHash, ignoreHashes = true)
+        assertTrue(validation.errors.isEmpty())
+        assertEquals("", validation.parts?.hashes)
+        assertTrue(WdttDeepLink.validate(invalidHash).errors.isNotEmpty())
+        assertNull(WdttDeepLink.validate("wdtt://:56000:56001:9000:fixture:", ignoreHashes = true).parts)
+    }
 
     @Test
     fun `proxy stops only after another VPN captures this app twice`() {

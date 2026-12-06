@@ -12,11 +12,12 @@ public static class VkConnectionIssue
         "TLS" or "CALL_UNAVAILABLE" or "CALL_FULL" or "SDK_1107" or "SDK_10" or "VK_10";
 
     public static string Message(string code) => code == "ANON_BLOCKED"
-        ? "ВК отклонил анонимное подключение. В блоке «Режим ВК» выберите «С аккаунтом» и подключите свой аккаунт. Существующие ВК-хеши можно оставить."
+        ? "ВК отклонил анонимное подключение. В блоке «Режим ВК» выберите «Без аккаунта» или «С аккаунтом». Существующие ВК-хеши сохранены."
         : VkAccountPolicy.Message(code);
 
     public static string FromSnapshot(ServiceSnapshot? value)
     {
+        if (value?.VkTeams == true) return "";
         if (value?.State is not ("error" or "user_interaction_required") || value.PendingCaptchas > 0) return "";
         var failure = value.Logs.LastOrDefault(x => (x.Level is "error" or "warning") &&
             (x.Slot == null || x.Slot == value.Slot));

@@ -6,7 +6,7 @@ internal fun anonymousVkJoinRequiresAccount(line: String, authorizedMode: Boolea
 
 internal fun anonymousVkAuthIssue(): ConnectionIssue = ConnectionIssue(
     title = "ВК требует вход в аккаунт",
-    action = "Анонимное подключение отклонено ВК. В параметрах соединения выберите «С аккаунтом» и подключите свой аккаунт. Существующие ВК-хеши можно оставить.",
+    action = "Прежнее анонимное подключение отклонено ВК. В параметрах соединения выберите «Без аккаунта» через ВК Teams либо «С аккаунтом». Существующие ВК-хеши можно оставить.",
     kind = ConnectionIssueKind.VK_GUEST_AUTH_REQUIRED,
 )
 

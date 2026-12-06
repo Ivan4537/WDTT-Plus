@@ -72,7 +72,9 @@ public static class DiagnosticReport
             if (state.Slot is >= 0 and <= 2) text.AppendLine($"Профиль операции: {state.Slot + 1}");
             text.AppendLine("Физическая сеть: " + (state.InterfaceType is "Ethernet" or "Wireless80211" ? state.InterfaceType : "не определена"));
             text.AppendLine("Режим: " + (state.Mode is "vpn" or "auto" or "socks5" or "http" ? state.Mode : "не активен"));
-            if (state.Slot is >= 0 and <= 2) text.AppendLine("ВК, последний запуск: " + (state.VkAuthorized ? "с аккаунтом" : "анонимно"));
+            if (state.Slot is >= 0 and <= 2) text.AppendLine("ВК, последний запуск: " + VkAccountDiagnostics.Mode(state.VkAuthorized, state.VkTeams));
+            if (state.VkTeams && state.TeamsIssues != null)
+                foreach (var teams in state.TeamsIssues.Take(16).Where(TeamsDiagnostics.Valid)) text.AppendLine(TeamsDiagnostics.Log(teams));
             if (VkConnectionIssue.FromSnapshot(state) is { Length: > 0 } vkIssue)
             {
                 text.AppendLine("Код ВК: " + vkIssue);

@@ -390,6 +390,15 @@ func vkResponseSummary(name string, resp map[string]interface{}) string {
 // ─── Cached credential fetcher ───
 
 func getVkCredsCached(ctx context.Context, link string, streamID int) (string, string, []string, error) {
+	if activeTeams != nil {
+		fetched, err := activeTeams.fetch(ctx, streamID/100)
+		if err != nil {
+			reportTeamsFailure(err, streamID/100)
+			return "", "", nil, err
+		}
+		fmt.Printf("TEAMS_READY|%d\n", streamID/100)
+		return fetched.Username, fetched.Password, cloneStringSlice(fetched.ServerAddrs), nil
+	}
 	cache := getStreamCache(streamID)
 	cacheID := getCacheID(streamID)
 

@@ -11,7 +11,7 @@ set -euo pipefail
 
 readonly SCRIPT_VERSION="3.17"
 readonly WDTT_DEPLOY_CONTRACT_VERSION="1"
-readonly WDTT_SERVER_VERSION="21"
+readonly WDTT_SERVER_VERSION="22"
 readonly WDTT_SERVER_BINARY_PATH="/usr/local/bin/wdtt-server"
 readonly WDTT_SYSTEMD_UNIT_PATH="/etc/systemd/system/wdtt.service"
 readonly WDTT_ANDROID_DEPLOY_MARKER="Managed by WDTT Plus Android deploy"

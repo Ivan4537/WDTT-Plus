@@ -514,6 +514,7 @@ fun SettingsTabContent(
     val savedCaptchaMode = profileSnapshot.captchaMode
     val savedCaptchaMethod = profileSnapshot.captchaSolveMethod
     val activeProfile = profileSnapshot.profileIndex
+    val teamsMode = profileSnapshot.vkTeamsEnabled
     val profileNames = profileSnapshot.profileNames
     val wdttLinkMode = profileSnapshot.linkMode
     val wdttLink = profileSnapshot.link
@@ -576,6 +577,7 @@ fun SettingsTabContent(
     val compactTunnelInterface = usesCompactTunnelInterface(interfaceRole)
 
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle()
+    val connectedProfile by TunnelManager.activeTunnelProfile.collectAsStateWithLifecycle()
     val activeWorkers by TunnelManager.activeWorkers.collectAsStateWithLifecycle()
     val connectionPath by TunnelManager.connectionPath.collectAsStateWithLifecycle()
     val wakeRecoveryInProgress by TunnelManager.wakeRecoveryInProgress.collectAsStateWithLifecycle()
@@ -726,7 +728,7 @@ fun SettingsTabContent(
         listOf(vkHash1, vkHash2, vkHash3, vkHash4).map { stripVkUrlStatic(it) }
     }
     val validHashes = remember(allHashes) { allHashes.filter(VkJoinLink::isValidHash) }
-    val wdttLinkValidation = remember(wdttLink) { WdttDeepLink.validate(wdttLink) }
+    val wdttLinkValidation = remember(wdttLink, teamsMode) { WdttDeepLink.validate(wdttLink, ignoreHashes = teamsMode) }
     val parsedWdttLink = remember(wdttLinkValidation) { wdttLinkValidation.parts }
     val parsedLinkHashes = remember(parsedWdttLink) { parsedWdttLink?.hashes?.split(",")?.filter { it.isNotBlank() } ?: emptyList() }
     val filledHashCount = remember(vkHash1, vkHash2, vkHash3, vkHash4, wdttLinkMode, parsedLinkHashes) { 
@@ -735,8 +737,8 @@ fun SettingsTabContent(
     val hashSlotsForStorage = remember(vkHash1, vkHash2, vkHash3, vkHash4) {
         encodeVkHashSlots(vkHash1, vkHash2, vkHash3, vkHash4)
     }
-    val dynamicMaxWorkers = remember(filledHashCount, profileMaxWorkers) {
-        maxWorkersForHashCount(filledHashCount, profileMaxWorkers)
+    val dynamicMaxWorkers = remember(filledHashCount, profileMaxWorkers, teamsMode) {
+        maxWorkersForHashCount(if (teamsMode) 4 else filledHashCount, profileMaxWorkers)
     }
     var portInput by remember(activeProfile, savedListenPort) {
         mutableStateOf(savedListenPort.toString())
@@ -753,6 +755,7 @@ fun SettingsTabContent(
         vpnDnsSettings,
         vkCallsPreflight,
         authorizedVkMode,
+        teamsMode,
         autoCaptchaEnabled,
         rtNetwork,
         rtMasque,
@@ -763,6 +766,7 @@ fun SettingsTabContent(
             dnsSettings = vpnDnsSettings,
             vkCallsPreflight = vkCallsPreflight,
             authorizedVkMode = authorizedVkMode,
+            teamsMode = teamsMode,
             autoCaptchaEnabled = autoCaptchaEnabled,
             rtNetwork = rtNetwork,
             rtMasque = rtMasque,
@@ -868,8 +872,8 @@ fun SettingsTabContent(
     )
     val startReadiness = resolveTunnelStartReadiness(
         connectionConfigured = selectedConnectionRequirements.connectionConfigured,
-        hashesPresent = selectedConnectionRequirements.hashesPresent,
-        hashesInvalid = selectedConnectionRequirements.hashesInvalid,
+        hashesPresent = teamsMode || selectedConnectionRequirements.hashesPresent,
+        hashesInvalid = !teamsMode && selectedConnectionRequirements.hashesInvalid,
         rtSniValid = rtSniValid,
         proxySettingsValid = socksSettingsValid,
     )
@@ -895,7 +899,7 @@ fun SettingsTabContent(
             if (intent == null) {
                 TunnelManager.reportConnectionIssue(
                     "Профиль заполнен не полностью",
-                    "Проверьте адрес, пароль подключения и ВК-хеши."
+                    if (teamsMode) "Проверьте адрес и пароль подключения." else "Проверьте адрес, пароль подключения и ВК-хеши."
                 )
                 TunnelManager.clearTransition()
                 Toast.makeText(context, "Проверьте настройки профиля", Toast.LENGTH_LONG).show()
@@ -1341,12 +1345,9 @@ fun SettingsTabContent(
             tunnelRunning = tunnelRunning,
             vkCallsPreflight = vkCallsPreflight,
             authorizedVkMode = authorizedVkMode,
+            teamsMode = teamsMode,
             onVkModeChanged = { selected ->
                 authorizedVkMode = selected
-                if (selected && vkCallsPreflight) {
-                    vkCallsSetting.change(false, settingsStore.uiSettingWriteScope,
-                        { settingsStore.saveVkCallsPreflight(it, activeProfile) }, settingSaveFailure)
-                }
             },
             onVkHashesApplied = {
                 Toast.makeText(context, "ВК-хеши применены", Toast.LENGTH_SHORT).show()
@@ -1856,7 +1857,7 @@ fun SettingsTabContent(
                             )
                         )
 
-                        OutlinedButton(
+                        if (!teamsMode) OutlinedButton(
                             onClick = ::openHashesSettings,
                             enabled = !tunnelRunning,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
@@ -1903,7 +1904,7 @@ fun SettingsTabContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OutlinedButton(
+                    if (!teamsMode) OutlinedButton(
                         onClick = ::openHashesSettings,
                         enabled = !tunnelRunning,
                         modifier = Modifier.weight(1f).height(48.dp),
@@ -1972,20 +1973,23 @@ fun SettingsTabContent(
                 }
                 Text(
                     text = buildAnnotatedString {
-                        append("ВК-хеши: ")
-                        if (hashesNeedAttention) {
-                            withStyle(
-                                SpanStyle(
-                                    color = MaterialTheme.colorScheme.error,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            ) {
+                        if (!teamsMode) {
+                            append("ВК-хеши: ")
+                            if (hashesNeedAttention) {
+                                withStyle(
+                                    SpanStyle(
+                                        color = MaterialTheme.colorScheme.error,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                ) {
+                                    append("$filledHashCount из 4")
+                                }
+                            } else {
                                 append("$filledHashCount из 4")
                             }
-                        } else {
-                            append("$filledHashCount из 4")
+                            append(" · ")
                         }
-                        append(" · $launchParametersSummary")
+                        append(launchParametersSummary)
                     },
                     modifier = Modifier.fillMaxWidth(),
                     style = MaterialTheme.typography.bodySmall,
@@ -2029,6 +2033,16 @@ fun SettingsTabContent(
 
             AnimatedTunnelPowerButton(
                 running = tunnelRunning,
+                connectionProfileText = connectedProfile
+                    ?.takeIf { tunnelRunning && it != activeProfile }
+                    ?.let { profile ->
+                        val mode = when (normalizeTunnelMode(activeTunnelMode)) {
+                            TUNNEL_MODE_AUTO -> "Авто-прокси"
+                            TUNNEL_MODE_HTTP -> "HTTP"
+                            else -> tunnelModeStatusLabel(activeTunnelMode)
+                        }
+                        "$mode через «${vpnProfileDisplayName(profile, profileNames)}»"
+                    },
                 waiting = trustedWifiWaiting,
                 transition = tunnelTransition,
                 activeWorkers = activeWorkers,
@@ -2137,8 +2151,8 @@ fun SettingsTabContent(
                         style = MaterialTheme.typography.bodySmall,
                         color = if (issue.isError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (issue.kind == ConnectionIssueKind.VK_GUEST_AUTH_REQUIRED) {
-                        TextButton(onClick = { showLaunchParameters = true }, modifier = Modifier.align(Alignment.End)) {
+                    if (issue.kind in setOf(ConnectionIssueKind.VK_GUEST_AUTH_REQUIRED, ConnectionIssueKind.VK_MODE_SETTINGS)) {
+                        OutlinedButton(onClick = { showLaunchParameters = true }, modifier = Modifier.fillMaxWidth()) {
                             Text("Открыть выбор режима ВК")
                         }
                     }
@@ -2195,6 +2209,7 @@ fun SettingsTabContent(
             maxWorkers = dynamicMaxWorkers.toInt(),
             currentWorkers = currentWorkers.toInt(),
             profileMaxWorkers = profileMaxWorkers,
+            teamsMode = teamsMode,
             onDismiss = { showPowerHelp = false }
         )
     }
@@ -3880,6 +3895,7 @@ private fun tunnelLaunchParametersSummary(
     dnsSettings: VpnDnsSettingsSnapshot,
     vkCallsPreflight: Boolean,
     authorizedVkMode: Boolean?,
+    teamsMode: Boolean,
     autoCaptchaEnabled: Boolean,
     rtNetwork: Boolean,
     rtMasque: Boolean,
@@ -3895,8 +3911,8 @@ private fun tunnelLaunchParametersSummary(
         if (normalizeTunnelMode(tunnelMode) == TUNNEL_MODE_VPN) {
             add("DNS: ${dnsSettings.title}")
         }
-        add(when (authorizedVkMode) { true -> "ВК: аккаунт"; false -> "ВК: анонимно"; null -> "ВК: загрузка режима" })
-        if (authorizedVkMode == false) {
+        add(if (teamsMode) "ВК: без аккаунта" else when (authorizedVkMode) { true -> "ВК: аккаунт"; false -> "ВК: анонимно"; null -> "ВК: загрузка режима" })
+        if (!teamsMode && authorizedVkMode == false) {
             add(if (vkCallsPreflight) "Быстрые звонки вкл" else "Быстрые звонки выкл")
             add(if (autoCaptchaEnabled) "Капча авто" else "Капча вручную")
         }
@@ -3918,6 +3934,7 @@ private fun TunnelLaunchParametersDialog(
     tunnelRunning: Boolean,
     vkCallsPreflight: Boolean,
     authorizedVkMode: Boolean?,
+    teamsMode: Boolean,
     onVkModeChanged: (Boolean) -> Unit,
     onVkHashesApplied: () -> Unit,
     autoCaptchaEnabled: Boolean,
@@ -3935,7 +3952,12 @@ private fun TunnelLaunchParametersDialog(
     val powerWarning = remember(profileIndex, authorizedVkMode) { VkAccountPowerWarning() }
     var showAccountPowerWarning by rememberSaveable(profileIndex) { mutableStateOf(false) }
 
-    SettingsDialogLayout(title = "Параметры соединения", onDismiss = onDismiss) {
+    SettingsDialogLayout(
+        title = "Параметры соединения",
+        onDismiss = onDismiss,
+        animateSize = true,
+        alignment = Alignment.TopCenter,
+    ) {
         Text(
             "Изменения сохраняются сразу и будут использованы при следующем подключении.",
             style = MaterialTheme.typography.bodySmall,
@@ -3949,7 +3971,8 @@ private fun TunnelLaunchParametersDialog(
             )
         }
 
-        VkAuthorizedSettings(settingsStore, profileIndex, tunnelRunning, configuredHashes, onVkModeChanged, onVkHashesApplied)
+        VkAuthorizedSettings(settingsStore, profileIndex, tunnelRunning, configuredHashes, onVkModeChanged, onVkHashesApplied,
+            initialTeamsMode = teamsMode, initialAccountMode = authorizedVkMode)
 
         ConnectionSettingsCard(
             mode = when {
@@ -4035,7 +4058,7 @@ private fun TunnelLaunchParametersDialog(
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
             )
 
-            if (authorizedVkMode == false) {
+            if (authorizedVkMode == false && !teamsMode) {
             LaunchParameterSwitchRow(
                 title = "Быстрые ВК Звонки",
                 checked = vkCallsPreflight,
@@ -4138,6 +4161,7 @@ private fun LaunchParameterSwitchRow(
 @Composable
 private fun AnimatedTunnelPowerButton(
     running: Boolean,
+    connectionProfileText: String?,
     waiting: Boolean,
     transition: TunnelTransition,
     activeWorkers: Int,
@@ -4521,6 +4545,19 @@ private fun AnimatedTunnelPowerButton(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
         )
+        if (connectionProfileText != null) {
+            Text(
+                text = connectionProfileText,
+                style = MaterialTheme.typography.bodySmall,
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp, start = 16.dp, end = 16.dp),
+            )
+        }
         if (statusState == TunnelPowerVisualState.Off && !enabled && startIssueText != null) {
             Surface(
                 onClick = onStartIssueClick,
@@ -4811,6 +4848,7 @@ private fun PowerHelpDialog(
     maxWorkers: Int,
     currentWorkers: Int,
     profileMaxWorkers: Int,
+    teamsMode: Boolean,
     onDismiss: () -> Unit
 ) {
     SettingsInformationDialog(
@@ -4823,12 +4861,14 @@ private fun PowerHelpDialog(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
-            "На что влияет: устойчивость при потерях сети, скорость восстановления, расход батареи, нагрев, нагрузка на сервер и вероятность чаще упираться в ограничения или капчу ВК.",
+            if (teamsMode) "На что влияет: устойчивость при потерях сети, скорость восстановления, расход батареи, нагрев и нагрузка на сервер и гостевой сервис. Больше потоков не всегда означает более высокую скорость."
+            else "На что влияет: устойчивость при потерях сети, скорость восстановления, расход батареи, нагрев, нагрузка на сервер и вероятность чаще упираться в ограничения или капчу ВК.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
-            "Ориентир: 9-18 для экономного режима, 18-36 обычно достаточно, выше 36 имеет смысл только если сеть нестабильная, сервер справляется и капча не мешает.",
+            if (teamsMode) "Начните с 9–18 потоков. Повышайте значение только при необходимости и сравнивайте результат в своей сети."
+            else "Ориентир: 9-18 для экономного режима, 18-36 обычно достаточно, выше 36 имеет смысл только если сеть нестабильная, сервер справляется и капча не мешает.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -4841,7 +4881,8 @@ private fun PowerHelpDialog(
             )
         }
         Text(
-            "Сейчас: $currentWorkers. Доступный диапазон для текущего числа ВК-хешей: $minWorkers-$maxWorkers.",
+            if (teamsMode) "Сейчас: $currentWorkers. Доступный диапазон: $minWorkers–$maxWorkers. ВК-хеши не используются."
+            else "Сейчас: $currentWorkers. Доступный диапазон для текущего числа ВК-хешей: $minWorkers-$maxWorkers.",
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface
@@ -5757,7 +5798,7 @@ private fun UserWdttLinkDialog(
                                     "Вставьте короткую HTTPS-ссылку обновления."
                                 parsed == null -> validation.userMessage()
                                 validation.canStartVpn -> "Ссылка распознана и готова к подключению."
-                                else -> "Ссылка распознана. ВК-хеши можно добавить после сохранения."
+                                else -> "Ссылка распознана. После сохранения выберите «Без аккаунта» либо добавьте ВК-хеши для другого режима."
                                 },
                                 color = if (invalid) {
                                     MaterialTheme.colorScheme.error
@@ -6165,6 +6206,9 @@ fun HashesDialog(
     var showHashesHelp by rememberSaveable { mutableStateOf(false) }
     var showAcquisitionDialog by rememberSaveable { mutableStateOf(false) }
     var accountAcquisition by remember(profileIndex) { mutableStateOf(false) }
+    val teamsAcquisition by remember(settingsStore, profileIndex) {
+        settingsStore.teamsEnabledForProfile(profileIndex)
+    }.collectAsStateWithLifecycle(initialValue = false)
     var checkResults by remember { mutableStateOf<Map<Int, HashCheckResult>>(emptyMap()) }
     var detailSlot by remember { mutableStateOf<Int?>(null) }
     val dialogScrollState = rememberScrollState()
@@ -6214,7 +6258,8 @@ fun HashesDialog(
         if (isChecking) return
         try {
             val selected = settingsStore.localContinuationProfile(profileIndex)
-            accountAcquisition = com.wdtt.plus.vk.VkAuthorizedGateway.enabled(context, selected)
+            accountAcquisition = !teamsAcquisition && com.wdtt.plus.vk.VkAuthorizedGateway.enabled(context, selected)
+            if (teamsAcquisition) { checkResults = emptyMap(); return }
             if (!accountAcquisition) {
                 checkResults = checkResults.filterValues { !it.accountMode }
                 return
@@ -6232,7 +6277,7 @@ fun HashesDialog(
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { checkResults = checkResults.filterValues { !it.accountMode } }
     }
-    LaunchedEffect(profileIndex, currentHashes) { syncAuthorizedChecks() }
+    LaunchedEffect(profileIndex, currentHashes, teamsAcquisition) { syncAuthorizedChecks() }
     DisposableEffect(profileIndex, currentHashes, hashCheckLifecycle) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) scope.launch { syncAuthorizedChecks() }
@@ -6511,6 +6556,10 @@ fun HashesDialog(
     }
     fun startHashCheck() {
         if (isChecking) return
+        if (teamsAcquisition) {
+            showNotice("В режиме «Без аккаунта» ВК-хеши не используются. Гостевой доступ проверяется при подключении.")
+            return
+        }
         if (checkableHashes.isEmpty()) {
             showNotice("Сначала заполните хотя бы один ВК-хеш.")
             return
@@ -6790,12 +6839,13 @@ fun HashesDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        if (accountAcquisition) "Используйте сохранённые хеши или получите новый набор через аккаунт профиля."
+                        if (teamsAcquisition) "Выбран режим «Без аккаунта». Вход и ВК-хеши не нужны: гостевой доступ будет получен при подключении. Сохранённые хеши можно оставить для других режимов."
+                        else if (accountAcquisition) "Используйте сохранённые хеши или получите новый набор через аккаунт профиля."
                         else "Выберите подходящее действие. Вход ВК сохраняется в защищённом хранилище приложения.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
 
-                    if (restoreCapability.exchange.actionAvailable) {
+                    if (!teamsAcquisition && restoreCapability.exchange.actionAvailable) {
                         HashAcquisitionOptionCard(
                             title = localizeVkUiText(restoreCapability.exchange.label.ifBlank {
                                 "Сохранённые ВК-хеши"
@@ -6815,6 +6865,7 @@ fun HashesDialog(
                         )
                     }
 
+                    if (!teamsAcquisition) {
                     if (accountAcquisition) {
                         HashAcquisitionOptionCard(
                             title = "С аккаунтом ВК",
@@ -6863,6 +6914,7 @@ fun HashesDialog(
                         )
                     }
 
+                    }
                     remoteActionMessage?.takeIf { it.isNotBlank() }?.let { message ->
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
@@ -6892,7 +6944,7 @@ fun HashesDialog(
                         }
                     }
 
-                    if (!accountAcquisition) Text(
+                    if (!teamsAcquisition && !accountAcquisition) Text(
                         "Для создания ссылок нужна краткая защищённая связь с TARVIS. Если она временно недоступна, вход ВК останется сохранён — действие можно продолжить позже без повторной авторизации.",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -6955,7 +7007,7 @@ fun HashesDialog(
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
-                            CheckActionIcon(
+                            if (!teamsAcquisition) CheckActionIcon(
                                 checking = isChecking,
                                 idleIcon = Icons.Default.Refresh,
                                 description = "Проверить ВК-хеши",
@@ -6986,6 +7038,8 @@ fun HashesDialog(
                             remoteActionMessage
                                 ?: remoteAction?.progressLabel?.takeIf { it.isNotBlank() }
                                 ?: "Выполняется…"
+                        } else if (teamsAcquisition) {
+                            "В режиме «Без аккаунта» эти хеши не используются. Они сохранены для других режимов."
                         } else {
                             "Больше хешей — выше лимит потоков и лучшее распределение нагрузки."
                         },

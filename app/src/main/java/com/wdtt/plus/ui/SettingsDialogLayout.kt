@@ -140,6 +140,7 @@ internal fun SettingsDialogLayout(
     animateSize: Boolean = false,
     secure: Boolean = false,
     footer: (@Composable () -> Unit)? = null,
+    alignment: Alignment = Alignment.Center,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val television = isTelevisionDevice()
@@ -154,13 +155,13 @@ internal fun SettingsDialogLayout(
     ) {
         BoxWithConstraints(
             modifier = Modifier.fillMaxSize().padding(12.dp),
-            contentAlignment = Alignment.Center,
+            contentAlignment = alignment,
         ) {
             Surface(
                 modifier = Modifier.widthIn(max = if (television) 920.dp else 560.dp)
                     .fillMaxWidth(if (television) 0.78f else 1f)
-                    // Center the animated bounds so expansion lifts the top edge
-                    // smoothly while revealing the additional content below.
+                    // A top-aligned dialog grows down from a stable header;
+                    // its height still follows content up to the viewport limit.
                     .then(if (animateSize) Modifier.animateContentSize(tween(250), alignment = Alignment.TopCenter) else Modifier)
                     .heightIn(max = maxHeight),
                 shape = RoundedCornerShape(24.dp),

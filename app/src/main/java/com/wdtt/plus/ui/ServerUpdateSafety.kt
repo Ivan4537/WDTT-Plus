@@ -12,7 +12,7 @@ internal data class ServerUpdatePaths(
 )
 
 internal const val SERVER_UPDATE_PREPARE_TIMEOUT_MS = 180_000L
-internal const val SERVER_UPDATE_TARGET_VERSION = 21
+internal const val SERVER_UPDATE_TARGET_VERSION = 22
 
 /** Local forms are initialization input, never a source of truth after update/import. */
 internal fun shouldInitializeServerProfilesAfterDeploy(mode: DeployMode, hasImport: Boolean): Boolean =

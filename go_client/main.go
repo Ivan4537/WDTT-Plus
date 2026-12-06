@@ -40,6 +40,9 @@ type nativeStartupSecrets struct {
 	SocksUsername        string         `json:"socks_username,omitempty"`
 	SocksPassword        string         `json:"socks_password,omitempty"`
 	Routing              *systemRouting `json:"routing,omitempty"`
+	TeamsStore           string         `json:"teams_store,omitempty"`
+	TeamsKey             string         `json:"teams_key,omitempty"`
+	TeamsRetryPending    bool           `json:"teams_retry_pending,omitempty"`
 }
 
 type nativeStartupConfigResult struct {
@@ -342,8 +345,6 @@ func main() {
 	os.Args = normalizeBooleanFlagArgs(os.Args, "-rt-masque")
 	os.Args = normalizeBooleanFlagArgs(os.Args, "-rt-masque-accept-tos")
 
-	setupPlatformNetwork()
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -575,6 +576,7 @@ func main() {
 	connPassword := flag.String("password", "", "пароль подключения")
 	captchaMode := flag.String("captcha-mode", "auto", "режим обхода капчи (auto/wv/rjs)")
 	vkAuthorized := flag.Bool("vk-authorized", false, "получать TURN через локальную авторизованную сессию Android")
+	vkTeams := flag.Bool("vk-teams", false, "гостевой доступ ВК Teams без аккаунта и хешей")
 	vkCallsPreflight := flag.Bool("vkcalls-preflight", true, "пробовать VKCalls до captcha-цепочки")
 	connectionUDPBackoff := flag.Int("connection-udp-backoff", 0, "пауза после недавнего отказа UDP, секунды")
 	turnStreamFirst := flag.Bool(
@@ -626,6 +628,10 @@ func main() {
 	proxyAllowedCIDR := flag.String("proxy-allow-cidr", "", "разрешённая подсеть клиента для LAN-прокси")
 
 	flag.Parse()
+	if *vkTeams {
+		dnsProbeHost = "u.myteam.vmailru.net"
+	}
+	setupPlatformNetwork()
 	transportMetricsEnabled = *metrics
 	var startupSecrets nativeStartupSecrets
 	if *startupConfigStdin {
@@ -684,6 +690,20 @@ func main() {
 	activeCaptchaMode := setCaptchaMode(*captchaMode)
 	setVKCallsPreflight(*vkCallsPreflight)
 	authorizedVKEnabled.Store(*vkAuthorized)
+	if *vkTeams {
+		if *vkAuthorized || *checkHashes {
+			log.Fatal("[ВК Teams] Несовместимый режим запуска")
+		}
+		var err error
+		activeTeams, err = newTeamsProvider(startupSecrets.TeamsStore, startupSecrets.TeamsKey, startupSecrets.TeamsRetryPending)
+		if err != nil {
+			log.Fatal("[ВК Teams] Не удалось открыть защищённое хранилище")
+		}
+		*vkHash = "teams"
+		*hashFallback = false
+		setVKCallsPreflight(false)
+		log.Print("[ВК] Режим: Без аккаунта · ВК Teams")
+	}
 	normalizedTurnSNI, turnSNIErr := normalizeTURNFrontSNI(*turnSNI)
 	if turnSNIErr != nil {
 		log.Fatalf("[КЛИЕНТ] Некорректный TURN SNI: %v", turnSNIErr)
@@ -712,10 +732,10 @@ func main() {
 		customClientID = startupSecrets.CustomVKClientID
 		customClientSecret = startupSecrets.CustomVKClientSecret
 	}
-	if *clientIdsFlag != "" {
+	if !*vkTeams && *clientIdsFlag != "" {
 		SetActiveClientIds(*clientIdsFlag)
 	}
-	if !authorizedVKEnabled.Load() && (customClientID != "" || customClientSecret != "") {
+	if !*vkTeams && !authorizedVKEnabled.Load() && (customClientID != "" || customClientSecret != "") {
 		if err := SetCustomVKCredentials(customClientID, customClientSecret); err != nil {
 			log.Fatalf("[КЛИЕНТ] Некорректные пользовательские реквизиты VK: %v", err)
 		}
@@ -867,16 +887,24 @@ func main() {
 	}
 
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
-	log.Printf("[КЛИЕНТ] VK Creds: Client IDs: %s", GetActiveClientIdsString())
+	if !*vkTeams {
+		log.Printf("[КЛИЕНТ] VK Creds: Client IDs: %s", GetActiveClientIdsString())
+	}
 	log.Printf("[КЛИЕНТ] TLS: %s fingerprint", GetActiveFingerprint())
 	log.Printf("[КЛИЕНТ] Воркеров: %d (групп: %d, по %d)", *numW, numGroups, workersPerGroup)
-	log.Printf("[КЛИЕНТ] Хешей: %d", len(hashes))
+	if *vkTeams {
+		log.Print("[КЛИЕНТ] ВК Teams: гостевой доступ; хеши и личный аккаунт не используются")
+	} else {
+		log.Printf("[КЛИЕНТ] Хешей: %d", len(hashes))
+	}
 	log.Printf("[КЛИЕНТ] Слушаю: %s | Пир: %s", *listen, cleanPeerAddr)
 	log.Printf("[КЛИЕНТ] Протокол: UDP")
 	log.Printf("[КЛИЕНТ] WRAP: %s", wrapStatus)
 	log.Printf("[WRAP] Ключ выведен из пароля, режим RTP AEAD активен")
 	log.Printf("[КЛИЕНТ] Идентификатор устройства инициализирован")
-	log.Printf("[КЛИЕНТ] Captcha: %s", captchaStatus)
+	if !*vkTeams {
+		log.Printf("[КЛИЕНТ] Captcha: %s", captchaStatus)
+	}
 	log.Println("[КЛИЕНТ] ═══════════════════════════════════════")
 
 	stats := NewStats()
@@ -1000,7 +1028,11 @@ func main() {
 		"[КЛИЕНТ] Быстрый запуск: новый воркер каждые %v, запросы реквизитов последовательные",
 		startInterval,
 	)
-	log.Printf("[КЛИЕНТ] Распределение потоков по VK-хешам: %v", workerDistributionByHash(*numW, len(hashes)))
+	if !*vkTeams {
+		log.Printf("[КЛИЕНТ] Распределение потоков по VK-хешам: %v", workerDistributionByHash(*numW, len(hashes)))
+	} else {
+		log.Printf("[ВК Teams] Гостевых групп: %d; до %d потоков на группу", numGroups, workersPerGroup)
+	}
 
 	for g := 0; g < numGroups; g++ {
 		isFirst := (g == 0)

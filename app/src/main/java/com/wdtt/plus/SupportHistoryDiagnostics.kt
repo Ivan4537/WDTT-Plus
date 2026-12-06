@@ -67,9 +67,10 @@ internal object SupportConnectionHistory {
         }
     }
 
-    fun begin(profile: Int, streamOnly: Boolean, masque: Boolean, vkAuthorized: Boolean): Long =
-        recorder?.begin(profile, streamOnly, masque, vkAuthorized) ?: 0L
+    fun begin(profile: Int, streamOnly: Boolean, masque: Boolean, vkAuthorized: Boolean, vkTeams: Boolean = false): Long =
+        recorder?.begin(profile, streamOnly, masque, vkAuthorized, vkTeams) ?: 0L
     fun nativeEvent(id: Long, event: String, epoch: Long) { recorder?.nativeEvent(id, event, epoch) }
+    fun teamsFailure(id: Long, stage: String, code: String) { recorder?.teamsFailure(id, stage, code) }
     fun channels(id: Long, count: Int) { recorder?.channels(id, count) }
     fun end(id: Long, reason: SupportAttemptReason, failed: Boolean = false) { recorder?.end(id, reason, failed) }
     fun event(kind: SupportHistoryEvent, attemptId: Long? = null) { recorder?.event(kind, attemptId) }
@@ -114,7 +115,7 @@ internal object SupportConnectionHistory {
             type, capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
             capabilities?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) }, operator,
             activeChannels.coerceIn(0, 500), attempt?.path.orEmpty(), recovering, offline, paused, observedScreenOffMode,
-            vkAuthorized = attempt?.vkAuthorized))
+            vkAuthorized = attempt?.vkAuthorized, vkTeams = attempt?.vkTeams == true))
     }
 
     suspend fun report(context: Context): List<DeviceCheckItem> {
@@ -126,7 +127,7 @@ internal object SupportConnectionHistory {
         val attemptDetails = if (attempt == null) "Попытки ещё не записаны." else buildString {
             append("Попытка=${attempt.id}; профиль=${attempt.profile + 1}; начало=${time(attempt.startedAt)}; окончание=${time(attempt.endedAt)}; ")
             append("режим=${connectionModeTitle(attempt.streamOnly)}; MASQUE=${attempt.masque}; ")
-            append("режим ВК при запуске=${vkCallModeTitle(attempt.vkAuthorized)}; ")
+            append("режим ВК при запуске=${if (attempt.vkTeams) "Без аккаунта (ВК Teams)" else vkCallModeTitle(attempt.vkAuthorized)}; ")
             append("результат=${attempt.result}; завершение=${attempt.endReason}; максимум активных каналов=${attempt.maxChannels}; ")
             append("последний наблюдаемый путь=${connectionPathTitle(attempt.path) ?: "не зафиксирован"}; этап=${attempt.stage.ifEmpty { "не зафиксирован" }}; ошибка канала=${attempt.failure.ifEmpty { "не зафиксирована" }}. ")
             snapshot.lastResponse?.let { response ->
@@ -139,7 +140,7 @@ internal object SupportConnectionHistory {
             DeviceCheckItem("Сохранённый снимок при обнаружении проблемы", problem?.let { time(it.time) } ?: "нет записи",
                 problem?.let { p ->
                     "Попытка=${p.attemptId}; профиль=${if (p.profile >= 0) (p.profile + 1).toString() else "нет"}; причина=${p.reason}; " +
-                        "режим ВК при сбое=${vkCallModeTitle(p.vkAuthorized)}; " +
+                        "режим ВК при сбое=${if (p.vkTeams) "Без аккаунта (ВК Teams)" else vkCallModeTitle(p.vkAuthorized)}; " +
                         "экран=${p.interactive}; Doze=${p.doze}; экономия=${p.savingPower}; зарядка=${p.charging}; батарея=${p.batteryPercent.takeIf { it >= 0 } ?: "недоступно"}%; " +
                         "режим выключенного экрана=${p.screenOffMode}; без ограничения батареи=${p.batteryUnrestricted}; ограничен в фоне=${p.backgroundRestricted}; физическая сеть=${p.networkType}; " +
                         "validated=${p.networkValidated}; suspended=${p.networkSuspended}; оператор MCC/MNC=${p.operatorCode.ifEmpty { "недоступно" }}; " +

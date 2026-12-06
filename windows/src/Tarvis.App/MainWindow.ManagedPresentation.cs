@@ -13,12 +13,12 @@ internal sealed partial class MainWindow
     private Func<Task>? managedNextAction;
     private ManagedUpdatePresentation ManagedUpdate(Profile profile) =>
         ManagedUpdatePresentation.Create(profile, managedStatuses.GetValueOrDefault(profile.Binding));
-    private bool NeedsManagedSetup(Profile profile) => profile.Managed && (HasPendingManagedAction() ||
-        string.IsNullOrWhiteSpace(profile.Connection.Hashes) || ManagedUpdate(profile).Required || profile.LastAllowConnect == false);
-    private string ManagedSetupLabel() => HasPendingManagedAction() ? "Проверить готовность" :
+    private bool NeedsManagedSetup(Profile profile) => profile.Managed && ((!profile.VkTeams && HasPendingManagedAction()) ||
+        (!profile.VkTeams && string.IsNullOrWhiteSpace(profile.Connection.Hashes)) || ManagedUpdate(profile).Required || profile.LastAllowConnect == false);
+    private string ManagedSetupLabel() => !profiles.Profiles[profiles.SelectedSlot].VkTeams && HasPendingManagedAction() ? "Проверить готовность" :
         profiles.Profiles[profiles.SelectedSlot].LastAllowConnect == false ? "Посмотреть доступ" :
         ManagedUpdate(profiles.Profiles[profiles.SelectedSlot]) is { Required: true } update ? update.Available ? "Обновить подключение" : "Проверить доступ" :
-        string.IsNullOrWhiteSpace(profiles.Profiles[profiles.SelectedSlot].Connection.Hashes) ? "Настроить ВК-хеши" : "Подключить";
+        (!profiles.Profiles[profiles.SelectedSlot].VkTeams && string.IsNullOrWhiteSpace(profiles.Profiles[profiles.SelectedSlot].Connection.Hashes)) ? "Настроить ВК-хеши" : "Подключить";
 
     private FrameworkElement ManagedNextStep()
     {
@@ -31,7 +31,7 @@ internal sealed partial class MainWindow
         var profile = profiles.Profiles[profiles.SelectedSlot];
         bool needed = profile.Managed;
         string label = "", explanation = "", help = "";
-        if (HasPendingManagedAction())
+        if (!profile.VkTeams && HasPendingManagedAction())
         {
             label = "Проверить готовность";
             explanation = "Получение ВК-хешей уже начато. Завершите его в окне ВК или браузере, затем нажмите «Проверить готовность».";
@@ -54,7 +54,7 @@ internal sealed partial class MainWindow
             managedNextAction = update.Available ? UpdateManagedAsync : async () =>
             { NavigateTo("Доступ и хеши"); await RefreshManagedAsync(); };
         }
-        else if (string.IsNullOrWhiteSpace(profile.Connection.Hashes))
+        else if ((!profile.VkTeams && string.IsNullOrWhiteSpace(profile.Connection.Hashes)))
         {
             label = "Настроить ВК-хеши";
             explanation = "Профиль добавлен. Для подключения нужны ВК-хеши: выберите доступный способ получения или вставьте свои ссылки.";
@@ -79,7 +79,7 @@ internal sealed partial class MainWindow
     private FrameworkElement ManagedHashControls(bool compact)
     {
         var summary = Paragraph(""); summary.Opacity = .75;
-        var primary = Primary("Настроить ВК-хеши", () => HasPendingManagedAction() ? CompleteManagedAsync() : ChooseManagedHashesAsync());
+        var primary = Primary("Настроить ВК-хеши", () => !profiles.Profiles[profiles.SelectedSlot].VkTeams && HasPendingManagedAction() ? CompleteManagedAsync() : ChooseManagedHashesAsync());
         var more = More("Другие действия", ("Выбрать другой способ", () => ChooseManagedHashesAsync()));
         var panel = new StackPanel { Spacing = 8 };
         panel.Children.Add(summary); panel.Children.Add(ActionButtons(primary, more));
@@ -95,7 +95,7 @@ internal sealed partial class MainWindow
     private void RefreshManagedActionControls()
     {
         var profile = profiles.Profiles[profiles.SelectedSlot];
-        bool pending = HasPendingManagedAction();
+        bool pending = !profile.VkTeams && HasPendingManagedAction();
         if (serviceActionButton != null)
         {
             managedStatuses.TryGetValue(profile.Binding, out var status);
@@ -107,19 +107,20 @@ internal sealed partial class MainWindow
         int count = profile.Connection.Hashes.Split(',', StringSplitOptions.RemoveEmptyEntries).Length;
         foreach (var item in managedHashPanels)
         {
-            item.Primary.Content = pending ? "Проверить готовность" : count == 0 ? "Настроить ВК-хеши" : "Изменить ВК-хеши";
-            item.Summary.Text = pending ? "Завершите начатое получение в окне ВК или браузере, затем нажмите «Проверить готовность»." :
+            item.Primary.Content = profile.VkTeams ? "Выбрать режим ВК" : pending ? "Проверить готовность" : count == 0 ? "Настроить ВК-хеши" : "Изменить ВК-хеши";
+            item.Summary.Text = profile.VkTeams ? "Режим «Без аккаунта»: вход в ВК и ВК-хеши не нужны." : pending ? "Завершите начатое получение в окне ВК или браузере, затем нажмите «Проверить готовность»." :
                 count == 0 ? "Для подключения нужны ВК-хеши. Получите их через ВК или вставьте свои ссылки." : $"Сохранено хешей: {count} из 4. Новый набор заменит прежний после сохранения.";
-            if (!pending && count == 0 && snapshot is { State: "vpn_ready" or "proxy_ready" } running && running.Slot == profiles.SelectedSlot)
+            if (!profile.VkTeams && !pending && count == 0 && snapshot is { State: "vpn_ready" or "proxy_ready" } running && running.Slot == profiles.SelectedSlot)
                 item.Summary.Text += " Работающее подключение использует параметры на момент запуска. Для следующего подключения заполните хеши в сохранённом профиле.";
             item.More.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
             item.Primary.IsEnabled = !busy && profile.Managed;
-            Help(item.Primary, pending ? "Проверить результат уже начатого получения и сохранить его только в этот VPN-профиль. Новые звонки и повторный вход не запускаются." :
+            Help(item.Primary, profile.VkTeams ? "Выбрать режим ВК: «Без аккаунта», «С аккаунтом» или «Анонимно». Вход и хеши для гостевого подключения не нужны." :
+                pending ? "Проверить результат уже начатого получения и сохранить его только в этот VPN-профиль. Новые звонки и повторный вход не запускаются." :
                 "Открыть выбор способа: получить через ВК, вставить свои ссылки или восстановить значения, если сервис это предлагает. До выбора ничего не запускается.");
         }
         if (serviceUpdateRow != null) serviceUpdateRow.Visibility = ManagedUpdate(profile).Available ? Visibility.Visible : Visibility.Collapsed;
         if (serviceRecoveryRow != null) serviceRecoveryRow.Visibility = HasManagedRecovery() ? Visibility.Visible : Visibility.Collapsed;
-        if (serviceSubmitRow != null) serviceSubmitRow.Visibility = profile.Exchange.SubmitAvailable ? Visibility.Visible : Visibility.Collapsed;
-        if (serviceExtras != null) serviceExtras.Visibility = HasManagedRecovery() || profile.CachedAction.Available || profile.Exchange.SubmitAvailable ? Visibility.Visible : Visibility.Collapsed;
+        if (serviceSubmitRow != null) serviceSubmitRow.Visibility = !profile.VkTeams && profile.Exchange.SubmitAvailable ? Visibility.Visible : Visibility.Collapsed;
+        if (serviceExtras != null) serviceExtras.Visibility = HasManagedRecovery() || profile.CachedAction.Available || !profile.VkTeams && profile.Exchange.SubmitAvailable ? Visibility.Visible : Visibility.Collapsed;
     }
 }

@@ -16,6 +16,7 @@ import android.provider.Settings
 import android.system.Os
 import android.system.OsConstants
 import android.webkit.WebView
+import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -824,6 +825,8 @@ object DeviceCompatibility {
         workersPerHash: Int? = null,
         tunnelMode: String = TUNNEL_MODE_VPN,
         screenOffMode: ScreenOffMode? = null,
+        vkAccountMode: Boolean? = null,
+        vkTeamsMode: Boolean = false,
     ): DeviceCompatibilityReport {
         val appContext = context.applicationContext
         val television = isTelevisionDevice(appContext)
@@ -834,7 +837,7 @@ object DeviceCompatibility {
             nativeRuntimeSafetyItem()?.let(::add)
             add(pageSizeItem())
             add(memoryClassItem(appContext, workersPerHash))
-            add(webViewItem(includeRuntimeChecks))
+            add(webViewItem(includeRuntimeChecks, vkAccountMode, vkTeamsMode))
             add(storageItem(appContext))
 
             if (includeRuntimeChecks) {
@@ -1088,7 +1091,7 @@ object DeviceCompatibility {
         }
     }
 
-    private fun webViewItem(includeRuntimeChecks: Boolean): DeviceCheckItem {
+    private fun webViewItem(includeRuntimeChecks: Boolean, accountMode: Boolean?, teamsMode: Boolean): DeviceCheckItem {
         if (!includeRuntimeChecks) {
             return DeviceCheckItem(
                 title = "WebView",
@@ -1098,26 +1101,21 @@ object DeviceCompatibility {
                 firstLaunchRelevant = false
             )
         }
-        val webView = runCatching { WebView.getCurrentWebViewPackage() }.getOrNull()
-        return if (webView == null) {
-            DeviceCheckItem(
-                title = "WebView",
-                status = "не найден",
-                details = "Быстрый VKCalls может работать без WebView, но автоматическая и ручная капча резервного способа будут недоступны.",
-                recommendation = "Обновите или включите Android System WebView либо браузер-провайдер WebView, чтобы резервное подключение могло пройти капчу.",
-                severity = DeviceCheckSeverity.Warning,
-                firstLaunchRelevant = false,
-                action = DeviceCheckAction.WebViewSettings
-            )
-        } else {
-            DeviceCheckItem(
-                title = "WebView",
-                status = webView.packageName,
-                details = "Версия: ${webView.versionName}. WebView доступен для капчи резервного способа.",
-                severity = DeviceCheckSeverity.Ok,
-                firstLaunchRelevant = false
-            )
-        }
+        val lookup = runCatching { WebView.getCurrentWebViewPackage() }
+        val webView = lookup.getOrNull()
+        fun supported(feature: String): Boolean? = if (webView == null) null else
+            runCatching { WebViewFeature.isFeatureSupported(feature) }.getOrNull()
+        return webViewDiagnosticItem(
+            WebViewCapabilities(
+                packageName = webView?.packageName,
+                versionName = webView?.versionName,
+                messageListener = supported(WebViewFeature.WEB_MESSAGE_LISTENER),
+                documentStartScript = supported(WebViewFeature.DOCUMENT_START_SCRIPT),
+                lookupFailed = lookup.isFailure,
+            ),
+            accountMode = accountMode,
+            teamsMode = teamsMode,
+        )
     }
 
     private fun storageItem(context: Context): DeviceCheckItem {

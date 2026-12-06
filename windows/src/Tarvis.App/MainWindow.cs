@@ -177,7 +177,7 @@ internal sealed partial class MainWindow : Window
         UpdateWorkerLabel(workers);
         mode.SelectedIndex = p.Mode switch { "vpn" => 0, "auto" => 1, "socks5" => 2, _ => 3 }; stream.IsChecked = p.StreamOnly; sni.Text = p.Sni;
         LoadAdvancedSettings(p);
-        vkMode.SelectedIndex = p.VkAuthorized ? 1 : 0;
+        vkMode.SelectedIndex = p.VkTeams ? 0 : p.VkAuthorized ? 1 : 2;
         LoadRouting(p);
         LoadTrustedWifi(p);
         ClearServerView();

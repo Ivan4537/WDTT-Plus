@@ -31,7 +31,7 @@ public static class FailureDiagnostics
         }
         return report.ToString();
     }
-    public static bool KnownCode(string? code) => LocalOperationFailure.KnownCode(code) || ProfileEdits.FailureReason(code) != null || LocalServiceAccess.KnownCode(code) || VpnSharingPolicy.KnownCode(code) || code is "dns" or "timeout" or "authentication" or "main_password" or "host_key" or
+    public static bool KnownCode(string? code) => TeamsDiagnostics.KnownLogCode(code) || (code?.StartsWith("vk_account_", StringComparison.Ordinal) == true && VkConnectionIssue.Known(code[11..])) || LocalOperationFailure.KnownCode(code) || ProfileEdits.FailureReason(code) != null || LocalServiceAccess.KnownCode(code) || VpnSharingPolicy.KnownCode(code) || code is "dns" or "timeout" or "authentication" or "main_password" or "host_key" or
         "connection_refused" or "network_unreachable" or "network_denied" or "authentication_timeout" or "connection_closed" or
         "command_timeout" or "command_connection" or "ssh_protocol" or "sudo" or "invalid_response" or "uncertain" or "server_action" or
         "cancelled" or "profile_conflict" or "profile_validation" or "service_request" or "invalid_document" or "application_error";

@@ -325,7 +325,8 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
             }
             override fun onLinkPropertiesChanged(value: Network, properties: android.net.LinkProperties) {
                 changed(changes.links(value, listOf(properties.interfaceName, properties.dnsServers.toList(),
-                    properties.routes.toList(), properties.linkAddresses.toList(), properties.httpProxy, properties.mtu,
+                    properties.routes.toList(), properties.linkAddresses.toList(), properties.httpProxy,
+                    if (android.os.Build.VERSION.SDK_INT >= 29) properties.mtu else null,
                     if (android.os.Build.VERSION.SDK_INT >= 28) properties.privateDnsServerName else null)))
             }
             override fun onBlockedStatusChanged(value: Network, blocked: Boolean) { changed(changes.blocked(value, blocked)) }
@@ -577,11 +578,11 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
         scriptSent = true
         webCompleting.value = true
         watchLoginCompletion(view)
-        android.util.Log.i("VkAuthorizedWeb", "session capture started")
-        traceLogin("capture_started")
+        android.util.Log.i("VkAuthorizedWeb", "session capture script submitted")
         // Reuse the official site's existing session. No password/cookie extraction,
         // automatic retry or alternative login protocol is involved.
         view.evaluateJavascript(VkAuthorizedProtocol.sessionScript(nonce, forceTokenRefresh), null)
+        traceLogin("script_injected")
     }
 
     private fun failWeb(code: String) {
@@ -767,7 +768,7 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
     suspend fun login() = mutex.withLock {
         if (!foreground) throw VkAuthorizedFailure("FOREGROUND_REQUIRED")
         data.put("status", ""); save()
-        runOperation { acceptSession(bootstrapSession(true)) }
+        runLoginOperation { acceptSession(bootstrapSession(true)) }
     }
 
     suspend fun refreshAccess() = mutex.withLock {
@@ -777,7 +778,7 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
             ?.let { throw VkAuthorizedFailure(it) }
         // Only this explicit button can obtain another web token using existing
         // official cookies. No scheduled refresh, relogin or call creation.
-        runOperation {
+        runLoginOperation {
             val reply = bootstrapSession(false)
             if (reply.optString("error") == "LOGIN_REQUIRED") {
                 throw VkAuthorizedFailure("WEB_LOGIN_REQUIRED")
@@ -789,7 +790,23 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
     suspend fun confirmAccount() = mutex.withLock {
         if (!foreground) throw VkAuthorizedFailure("FOREGROUND_REQUIRED")
         val pending = pendingAccount ?: throw VkAuthorizedFailure("LOGIN_REQUIRED")
-        runOperation { acceptSession(pending, true) }
+        runLoginOperation { acceptSession(pending, true) }
+    }
+
+    private suspend fun <T> runLoginOperation(block: suspend () -> T): T = try {
+        runOperation(block = block)
+    } catch (error: Exception) {
+        // Diagnostic failure must never alter login, cancellation or retry policy.
+        runCatching {
+            data.optJSONObject("login_timing")?.let { timing ->
+                val code = if (error is kotlinx.coroutines.CancellationException) "CANCELLED"
+                    else (error as? VkAuthorizedFailure)?.code ?: "VK_RESPONSE"
+                VkAuthorizedProtocol.recordLoginFailure(timing, code,
+                    android.os.SystemClock.elapsedRealtime() - loginTraceStartedAt)
+                save(); publish()
+            }
+        }
+        throw error
     }
 
     private suspend fun ensureSession() {

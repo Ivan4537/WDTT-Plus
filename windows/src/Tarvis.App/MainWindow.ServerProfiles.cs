@@ -89,7 +89,7 @@ internal sealed partial class MainWindow
         preview.Children.Add(Paragraph("Новые параметры будут использованы после переподключения. Текущий туннель продолжит работу."));
         preview.Children.Add(Paragraph("SSH-доступ, режим VPN/прокси, параметры прокси и локальные правила сохранятся. DNS в режиме VPN защищён."));
         preview.Children.Add(Paragraph("Второй набор хешей останется на сервере. Автоматическое переключение между наборами в Windows не включается."));
-        if (connection.Hashes.Length == 0) preview.Children.Add(Paragraph("Перед подключением добавьте VK-хеши."));
+        if (connection.Hashes.Length == 0) preview.Children.Add(Paragraph("Для подключения без ВК-хешей выберите режим «Без аккаунта»."));
         if (dirty) preview.Children.Add(Paragraph("Несохранённые изменения полей будут потеряны."));
         if (await ClientDialog("Заменить локальное подключение?", preview, "Применить профиль").ShowAsync() != ContentDialogResult.Primary) return;
         Commit(candidate); ClearPendingDocument();

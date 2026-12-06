@@ -50,7 +50,7 @@ import (
 )
 
 const (
-	wdttServerVersion     = "21"
+	wdttServerVersion     = "22"
 	wgIfaceName           = "wdtt0"
 	wgServerAddr          = "10.66.66.1"
 	wgServerCIDR          = wgServerAddr + "/24"

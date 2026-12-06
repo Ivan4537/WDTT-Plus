@@ -17,6 +17,9 @@ class NativeClientStartupConfigTest {
             customVkClientSecret = "client-secret",
             socksUsername = "local-user",
             socksPassword = "local-password",
+            teamsStore = "/local/private/guest.enc",
+            teamsKey = "fixture-guest-key",
+            teamsRetryPending = true,
         )
 
         val line = nativeClientStartupConfigLine(secrets)
@@ -26,6 +29,7 @@ class NativeClientStartupConfigTest {
         assertFalse(line.contains(secrets.connectionPassword))
         assertFalse(line.contains(secrets.customVkClientSecret))
         assertFalse(line.contains(secrets.socksPassword))
+        assertFalse(line.contains(secrets.teamsKey))
 
         val decoded = String(
             Base64.getUrlDecoder().decode(line.substringAfter("START_CONFIG|")),
@@ -38,5 +42,8 @@ class NativeClientStartupConfigTest {
         assertEquals(secrets.customVkClientSecret, json.getString("custom_vk_client_secret"))
         assertEquals(secrets.socksUsername, json.getString("socks_username"))
         assertEquals(secrets.socksPassword, json.getString("socks_password"))
+        assertEquals(secrets.teamsStore, json.getString("teams_store"))
+        assertEquals(secrets.teamsKey, json.getString("teams_key"))
+        assertTrue(json.getBoolean("teams_retry_pending"))
     }
 }

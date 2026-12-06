@@ -15,7 +15,7 @@ public sealed partial class ManagedProfiles(IProfileVault vault, IRemoteGateway 
         store.Profiles[slot].Binding, store.Profiles[slot].Revision, store.Profiles[slot].CapabilityKey, store.Profiles[slot].CapabilityUrl, store.Profiles[slot].Connection,
         store.Profiles[slot].Workers, store.Profiles[slot].Mode, store.Profiles[slot].ProxyPort, store.Profiles[slot].StreamOnly,
         store.Profiles[slot].Sni, store.Profiles[slot].Options, store.Profiles[slot].Routing, store.Profiles[slot].TrustedNetworks,
-        store.Profiles[slot].VkAuthorized, store.Profiles[slot].BrowserId, store.Profiles[slot].VkAccountId });
+        store.Profiles[slot].VkTeams, store.Profiles[slot].TeamsProfileId, store.Profiles[slot].VkAuthorized, store.Profiles[slot].BrowserId, store.Profiles[slot].VkAccountId });
     public async Task<ProfileStore> ReceiveAsync(int slot, string link, CancellationToken token = default)
     {
         _ = RemoteDocuments.DocumentLink(link); Slot(slot);
@@ -192,7 +192,7 @@ public sealed partial class ManagedProfiles(IProfileVault vault, IRemoteGateway 
     public void Forget(int slot)
     {
         Slot(slot); var current = vault.Load(); Required(current, slot);
-        var candidate = ProfileEdits.Clone(current); candidate.Profiles[slot] = new Profile { Slot = slot };
+        var candidate = ProfileEdits.Clone(current); candidate.Profiles[slot] = Profile.Empty(slot);
         vault.Save(candidate); cache.Clear();
     }
     private static void VerifyUnchanged(ProfileStore before, ProfileStore after)
@@ -231,6 +231,9 @@ public sealed partial class ManagedProfiles(IProfileVault vault, IRemoteGateway 
                 Connection = JsonSerializer.Deserialize<ConnectionSettings>(JsonSerializer.Serialize(delivery.Connection))!, Managed = true,
                 Revision = old.Managed ? old.Revision : 0,
                 BrowserId = old.Managed && old.Binding == delivery.CapabilityBinding ? old.BrowserId : "",
+                VkTeams = !old.Managed || old.VkTeams,
+                TeamsProfileId = old.Managed && old.Binding == delivery.CapabilityBinding ? old.TeamsProfileId : Guid.NewGuid().ToString("D"),
+                VkAccountNoticeShown = old.Managed && old.Binding == delivery.CapabilityBinding && old.VkAccountNoticeShown,
                 VkAuthorized = old.Managed && old.Binding == delivery.CapabilityBinding && old.VkAuthorized,
                 VkAccountId = old.Managed && old.Binding == delivery.CapabilityBinding ? old.VkAccountId : "",
                 VkPowerWarningShown = old.Managed && old.Binding == delivery.CapabilityBinding && old.VkPowerWarningShown };

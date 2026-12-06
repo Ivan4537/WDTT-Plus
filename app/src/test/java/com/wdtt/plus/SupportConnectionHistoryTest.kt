@@ -111,8 +111,8 @@ class SupportConnectionHistoryTest {
         fun encode(value: SupportProblemSnapshot) = ByteArrayOutputStream().also {
             SupportHistoryCodec.write(DataOutputStream(it), SupportHistorySnapshot(problem = value))
         }.toByteArray()
-        // Version 2 has neither the screen mode nor the version 4 VK mode flag.
-        val legacy = encode(problem).dropLast(3 + problem.screenOffMode.length).toByteArray()
+        // Version 2 lacks screen mode, the version 4 account flag and version 5 Teams flag.
+        val legacy = encode(problem).dropLast(4 + problem.screenOffMode.length).toByteArray()
         legacy[3] = 2
         val restored = SupportHistoryCodec.read(DataInputStream(ByteArrayInputStream(legacy)))
         assertEquals("unknown", restored.problem?.screenOffMode)
@@ -161,5 +161,40 @@ class SupportConnectionHistoryTest {
             assertNull(snapshot.attempt?.vkAuthorized)
             assertEquals("не зафиксирован", vkCallModeTitle(snapshot.attempt?.vkAuthorized))
         }
+    }
+
+    @Test fun teamsFailureRemainsDistinctAfterRestartAndAnotherProfile() {
+        val recorder = SupportHistoryRecorder(processSession = "first", clock = { 1000 })
+        val id = recorder.begin(1, false, false, vkAuthorized = false, vkTeams = true)
+        recorder.teamsFailure(id, "call", "API_1107")
+        recorder.teamsFailure(id, "fixture-secret", "NETWORK")
+        recorder.teamsFailure(id, "call", "token=fixture-secret")
+        val bytes = ByteArrayOutputStream().also { SupportHistoryCodec.write(DataOutputStream(it), recorder.snapshot()) }.toByteArray()
+        val loaded = SupportHistoryCodec.read(DataInputStream(ByteArrayInputStream(bytes)))
+        assertTrue(loaded.attempt!!.vkTeams)
+        assertEquals("teams_call", loaded.attempt.stage)
+        assertEquals("API_1107", loaded.attempt.failure)
+        val second = SupportHistoryRecorder(loaded, "second", clock = { 2000 })
+        second.processStarted()
+        second.begin(0, false, false, vkAuthorized = true)
+        assertFalse(second.snapshot().attempt!!.vkTeams)
+        assertEquals("API_1107", second.snapshot().entries.first { it.stage == "teams_call" }.failure)
+    }
+
+    @Test fun versionFourKeepsAccountModeAndDoesNotInventTeams() {
+        val bytes = ByteArrayOutputStream().also { raw ->
+            DataOutputStream(raw).apply {
+                writeInt(4); writeLong(1); writeBoolean(true)
+                writeLong(1); writeUTF("old-process"); writeInt(0)
+                writeBoolean(false); writeBoolean(false); writeLong(1000); writeLong(0)
+                writeUTF("CONNECTING"); writeUTF("NONE")
+                writeUTF(""); writeUTF(""); writeUTF(""); writeInt(0)
+                writeByte(1)
+                writeBoolean(false); writeInt(0); writeBoolean(false)
+            }
+        }.toByteArray()
+        val loaded = SupportHistoryCodec.read(DataInputStream(ByteArrayInputStream(bytes)))
+        assertEquals(true, loaded.attempt?.vkAuthorized)
+        assertEquals(false, loaded.attempt?.vkTeams)
     }
 }

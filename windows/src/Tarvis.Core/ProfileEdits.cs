@@ -43,9 +43,9 @@ public static class ProfileEdits
         if (profile.Managed) throw new ProfileEditException("Управляемый профиль нельзя копировать обычным способом.");
         return Replace(store, new Profile { Slot = destination, Name = profile.Name, Connection = profile.Connection,
             Workers = profile.Workers, ProxyPort = profile.ProxyPort, Mode = profile.Mode, StreamOnly = profile.StreamOnly,
-            Sni = profile.Sni, Options = profile.Options, Routing = profile.Routing, TrustedNetworks = profile.TrustedNetworks });
+            Sni = profile.Sni, VkTeams = profile.VkTeams, TeamsProfileId = Guid.NewGuid().ToString("D"), Options = profile.Options, Routing = profile.Routing, TrustedNetworks = profile.TrustedNetworks });
     }
-    public static ProfileStore Clear(ProfileStore store, int slot) => Replace(store, new Profile { Slot = slot });
+    public static ProfileStore Clear(ProfileStore store, int slot) => Replace(store, Profile.Empty(slot));
     public static ProfileStore ReplaceManagedLocal(ProfileStore store, Profile draft)
     {
         store.Validate();
@@ -55,13 +55,30 @@ public static class ProfileEdits
         p.StreamOnly = draft.StreamOnly; p.Sni = draft.Sni; p.Options = JsonSerializer.Deserialize<RuntimeOptions>(JsonSerializer.Serialize(draft.Options))!;
         p.Routing = JsonSerializer.Deserialize<RoutingOptions>(JsonSerializer.Serialize(draft.Routing))!;
         p.TrustedNetworks = JsonSerializer.Deserialize<TrustedNetworkOptions>(JsonSerializer.Serialize(draft.TrustedNetworks))!;
+        p.VkTeams = draft.VkTeams; p.TeamsProfileId = draft.TeamsProfileId; p.VkAccountNoticeShown = draft.VkAccountNoticeShown;
         p.VkAuthorized = draft.VkAuthorized;
         p.VkPowerWarningShown = draft.VkPowerWarningShown;
         p.VkAccountId = draft.VkAccountId;
-        if (p.VkAuthorized) p.Options.VkCallsPreflight = false;
         ValidateDraft(p); return candidate;
     }
     public static ProfileStore Clone(ProfileStore value) => JsonSerializer.Deserialize<ProfileStore>(JsonSerializer.Serialize(value))!;
+
+    public static ProfileStore SelectVkMode(ProfileStore store, int mode)
+    {
+        store.Validate();
+        if (mode is < 0 or > 2) throw new ProfileEditException("Выберите режим ВК.");
+        var candidate = Clone(store); var p = candidate.Profiles[candidate.SelectedSlot];
+        // A mode is a connection preference. Account/browser ownership and
+        // their persisted sessions survive switching away and back.
+        p.VkTeams = mode == 0; p.VkAuthorized = mode == 1;
+        if (p.TeamsProfileId.Length == 0) p.TeamsProfileId = Guid.NewGuid().ToString("D");
+        if (p.VkAuthorized)
+        {
+            p.VkAccountNoticeShown = true;
+            if (p.VkAccountId.Length == 0) p.VkAccountId = Guid.NewGuid().ToString("D");
+        }
+        candidate.Validate(); return candidate;
+    }
 
     // Return a detached candidate. The caller replaces its in-memory store only
     // after the vault has atomically persisted it; Cancel/write failures are inert.
@@ -89,7 +106,7 @@ public static class ProfileEdits
     {
         // Replacing a connection starts with normal local defaults, never stale
         // transport flags or capabilities from the previous server.
-        var profile = new Profile { Slot = slot, Name = connection.Name, Connection = connection };
+        var profile = new Profile { Slot = slot, Name = connection.Name, Connection = connection, VkTeams = true, TeamsProfileId = Guid.NewGuid().ToString("D") };
         if (connection.MaxWorkers > 0) profile.Workers = Math.Min(profile.Workers, connection.MaxWorkers);
         return Replace(current, profile);
     }

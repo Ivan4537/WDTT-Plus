@@ -15,7 +15,7 @@ internal sealed partial class MainWindow
     {
         var p = profiles.Profiles[profiles.SelectedSlot];
         string scope = p.VkAuthorized && p.VkAccountId.Length > 0 ? VkAccountPolicy.Scope(profiles, p.Slot) : "";
-        return hashCheckProfileIdentity == VkHashContext(p.Slot, p.Managed ? p.Connection.Hashes : hashes.Password, p.VkAuthorized, scope) &&
+        return !p.VkTeams && hashCheckProfileIdentity == VkHashContext(p.Slot, p.Managed ? p.Connection.Hashes : hashes.Password, p.VkAuthorized, scope) &&
             snapshot?.Slot == p.Slot && HashCheckPresentation.HasResults(snapshot);
     }
     private void RenderHashCheckResults()

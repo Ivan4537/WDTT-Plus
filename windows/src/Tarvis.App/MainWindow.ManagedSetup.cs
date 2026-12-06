@@ -37,56 +37,68 @@ internal sealed partial class MainWindow
         bool automatic = RemoteProfileRules.CanContinue(profile.ContinuationKey,
             profile.ContinuationUrl, status?.ContinuationAvailable, expires,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        var panel = new StackPanel { Spacing = 12 };
-        panel.Children.Add(Paragraph("Для профиля «" + profile.DisplayName + "». Выберите, как добавить ВК-хеши для подключения."));
-        panel.Children.Add(Paragraph(profile.VkAuthorized ? "Режим «С аккаунтом». Вход и новые хеши настраиваются в меню аккаунта этого профиля."
-            : "ВК ограничил анонимное подключение. Рекомендуем «С аккаунтом»."));
-        if (!string.IsNullOrEmpty(profile.Connection.Hashes)) panel.Children.Add(Paragraph("В профиле уже есть хеши. После сохранения новый набор заменит прежний."));
+        var panel = new StackPanel { Spacing = 12,
+            ChildrenTransitions = new Microsoft.UI.Xaml.Media.Animation.TransitionCollection { new Microsoft.UI.Xaml.Media.Animation.RepositionThemeTransition() } };
+        panel.Children.Add(Paragraph("Для профиля «" + profile.DisplayName + "». Выберите режим подключения ВК."));
+        var mode = new ComboBox { Header = "Звонки ВК", ItemsSource = VkModeNames,
+            SelectedIndex = profile.VkTeams ? 0 : profile.VkAuthorized ? 1 : 2, HorizontalAlignment = HorizontalAlignment.Stretch };
+        panel.Children.Add(mode);
+        var explanation = Paragraph(""); panel.Children.Add(explanation);
+        var actions = new StackPanel { Spacing = 8,
+            ChildrenTransitions = new Microsoft.UI.Xaml.Media.Animation.TransitionCollection { new Microsoft.UI.Xaml.Media.Animation.RepositionThemeTransition() } };
+        panel.Children.Add(actions);
         int choice = 0;
-        var dialog = Dialog("Как добавить ВК-хеши", panel, preferredWidth: 560); dialog.CloseButtonText = "Позже";
-        Button Option(string label, string description, int value, bool enabled = true, string? help = null, bool add = true)
+        var dialog = Dialog("Режим ВК и подключение", panel, "Готово", preferredWidth: 560);
+        dialog.DefaultButton = ContentDialogButton.Primary;
+        Button Option(string label, string description, int value, bool enabled = true)
         {
             var content = new StackPanel { Spacing = 4 };
             content.Children.Add(new TextBlock { Text = label, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
             content.Children.Add(Paragraph(description));
             var button = new Button { Content = content, IsEnabled = enabled, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(14) };
-            Help(button, string.IsNullOrWhiteSpace(help) ? description : help); Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, label);
+            Help(button, description); Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, label);
             button.Click += (_, _) => { choice = value; dialog.Hide(); };
-            if (add) panel.Children.Add(button);
             return button;
         }
-
-        Option(profile.VkAuthorized ? "Аккаунт и хеши ВК" : "С аккаунтом ВК · рекомендуем", "Войдите в аккаунт этого профиля. Если хешей ещё нет, нажмите «Получить ВК-хеши», затем «Применить». Существующие хеши можно оставить.", 5);
-        Option("Заполнить вручную", "Вставить 1–4 хеша или ссылки ВК Звонков.", 3,
-            help: "Если у вас уже есть хеши или ссылки ВК Звонков, вставьте их сюда. Можно добавить от одного до четырёх значений, разделив их пробелом, запятой или новой строкой.");
-        var external = new Button { Content = "Получить хеши на странице сервиса", IsEnabled = automatic };
-        Help(external, "Открывается отдельный способ получения ВК-хешей. Вход для звонков «С аккаунтом» настраивается в меню «Аккаунт ВК».");
-        external.Click += (_, _) => { choice = 4; dialog.Hide(); };
-        if (!profile.VkAuthorized) panel.Children.Add(Details("Другие способы получения",
-            Paragraph("Эти способы добавляют ВК-хеши, но не подключают аккаунт для звонков. Для работы «С аккаунтом» выберите рекомендуемый способ выше."),
-            Option("Получить автоматически", automatic ? "Отдельное получение ВК-хешей во встроенном окне." : "Сейчас недоступно.", 2, automatic, add: false), external));
-        if (profile.Exchange.ActionAvailable)
-            panel.Children.Add(Details("Сохранённые хеши", Option(clean.Clean(profile.Exchange.Label), clean.Clean(profile.Exchange.Message), 1,
-                help: clean.Clean(profile.Exchange.Help), add: false)));
-        await dialog.ShowAsync();
+        var accountAction = Option("Аккаунт и хеши ВК", "Вход и ВК-хеши сохраняются только в этом профиле. Существующие хеши можно оставить.", 5);
+        var manualAction = Option("Вставить ВК-хеши", "Добавить 1–4 хеша или ссылки звонков.", 3);
+        var serviceAction = Option("Получить ВК-хеши", automatic ? "Открыть получение ВК-хешей во встроенном окне." : "Получение через сервис сейчас недоступно.", 2, automatic);
+        var browserAction = Option("Получить в браузере", automatic ? "Открыть страницу сервиса во внешнем браузере." : "Получение через сервис сейчас недоступно.", 4, automatic);
+        var otherActions = Details("Другие способы", manualAction, browserAction);
+        var savedHashes = Paragraph("");
+        var savedAction = Option(clean.Clean(profile.Exchange.Label), clean.Clean(profile.Exchange.Message), 1);
+        actions.Children.Add(accountAction); actions.Children.Add(savedHashes); actions.Children.Add(savedAction);
+        actions.Children.Add(serviceAction); actions.Children.Add(otherActions);
+        void UpdateMode()
+        {
+            explanation.Text = VkModeDescription(mode.SelectedIndex) + (mode.SelectedIndex switch {
+                0 => " Нажмите «Готово», затем «Подключить».",
+                1 => " Откройте «Аккаунт и хеши ВК», чтобы завершить настройку.",
+                _ => " Сохранён для совместимости; использует ВК-хеши без входа."
+            });
+            accountAction.Visibility = mode.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            int count = profile.Connection.Hashes.Split(',', StringSplitOptions.RemoveEmptyEntries).Length;
+            savedHashes.Text = count > 0 ? $"В профиле сохранено ВК-хешей: {count} из 4. Их можно оставить." : "В этом профиле пока нет ВК-хешей. Выберите способ получения или вставьте готовые.";
+            savedHashes.Visibility = mode.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+            serviceAction.Visibility = mode.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+            otherActions.Visibility = mode.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+            savedAction.Visibility = mode.SelectedIndex == 2 && profile.Exchange.ActionAvailable ? Visibility.Visible : Visibility.Collapsed;
+        }
+        mode.SelectionChanged += (_, _) => UpdateMode(); UpdateMode();
+        var result = await dialog.ShowAsync();
+        if (choice == 0 && result != ContentDialogResult.Primary) return;
         if (closing || !AppWindow.IsVisible || profiles.SelectedSlot != slot || profiles.Profiles[slot].Binding != profile.Binding) return;
         if (choice is 1 or 3 && HasPendingManagedAction() && !await ConfirmAsync("Заменить текущий способ?", "Сейчас ожидается результат получения ВК-хешей. Сохранение другим способом заменит набор в этом профиле. Если вы уже завершили вход, сначала проверьте готовность на главном экране.", "Выбрать другой способ")) return;
+        if (!await SetVkModeAsync(mode.SelectedIndex)) { LoadProfile(); return; }
+        LoadProfile();
         switch (choice)
         {
-            case 5:
-                if (!profiles.Profiles[slot].VkAuthorized)
-                {
-                    if (ConnectionPresentation.CanStopRuntime(snapshot)) throw new ProfileEditException("Сначала отключите соединение, чтобы сменить режим ВК.");
-                    if (!await ConfirmAsync("Использовать аккаунт ВК?", VkAccountPolicy.RiskNotice, "Использовать")) break;
-                    var candidate = ProfileEdits.Clone(profiles); var selected = candidate.Profiles[slot]; selected.VkAuthorized = true;
-                    selected.Options.VkCallsPreflight = false; if (selected.VkAccountId.Length == 0) selected.VkAccountId = Guid.NewGuid().ToString("D"); Commit(candidate);
-                }
-                await OpenVkAccountAsync(); break;
+            case 5: await OpenVkAccountAsync(); break;
             case 1: await InvokeExchangeAsync(); NavigateTo("Подключение"); break;
             case 2: await ContinueManagedCoreAsync(false, fromChoice: true); break;
             case 3: await EnterManagedHashesAsync(slot); break;
             case 4: await ContinueManagedCoreAsync(true, fromChoice: true); break;
-            default: notice.Text = "Продолжить настройку ВК-хешей можно в разделе «Доступ и хеши»."; break;
+            default: NavigateTo("Подключение"); notice.Text = profiles.Profiles[slot].VkTeams ? "Профиль готов. Нажмите «Подключить» — вход в ВК и хеши не нужны." : "Режим ВК сохранён."; break;
         }
     }
 

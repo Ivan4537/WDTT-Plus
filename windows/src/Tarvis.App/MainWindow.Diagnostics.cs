@@ -42,7 +42,7 @@ internal sealed partial class MainWindow
         bool ready = uiServiceAvailable && snapshot?.State is "vpn_ready" or "proxy_ready";
         bool active = uiServiceAvailable && ConnectionPresentation.CanStop(snapshot?.State);
         diagnosticsState.Text = !uiServiceAvailable ? LocalServiceAccess.Title(serviceAccessCode) : snapshot == null ? "Проверяем службу…" : StatusText.State(snapshot.State == "hash_check_complete" ? "disconnected" : snapshot.State);
-        diagnosticsConnection.Text = VkConnectionIssue.FromSnapshot(snapshot).Length > 0 ? ConnectionPresentation.Summary(snapshot) : snapshot?.State == "other_user_active" ? StatusText.Error("other_windows_user") : active ? (snapshot!.Slot is >= 0 and < 3 ? "Действующий профиль: «" + profiles.Profiles[snapshot.Slot.Value].DisplayName + "». " : "") +
+        diagnosticsConnection.Text = TeamsDiagnostics.Current(snapshot) != null || VkConnectionIssue.FromSnapshot(snapshot).Length > 0 ? ConnectionPresentation.Summary(snapshot) : snapshot?.State == "other_user_active" ? StatusText.Error("other_windows_user") : active ? (snapshot!.Slot is >= 0 and < 3 ? "Действующий профиль: «" + profiles.Profiles[snapshot.Slot.Value].DisplayName + "». " : "") +
             (snapshot.Mode == "vpn" ? "VPN для Windows." : "Прокси для программ и устройств, настроенных на него.") :
             !uiServiceAvailable ? LocalServiceAccess.Message(serviceAccessCode) : "Подключение не запущено. Сначала настройте профиль и нажмите «Подключить» на главном экране.";
         diagnosticsNetwork.Text = !active ? "Будет определена при подключении" : snapshot!.InterfaceType switch

@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const dnsProbeHost = "login.vk.ru"
+var dnsProbeHost = "login.vk.ru"
 
 // Keep Android's resolver before setupGlobalResolver optionally replaces the
 // process-wide resolver with a direct DNS route optimized for VK. Some public

@@ -34,7 +34,7 @@ internal sealed partial class MainWindow
         serviceUpdateRow = ActionRow("Обновление подключения", "Сохранить настройки, предложенные сервисом. Они начнут действовать после переподключения.", "Применить обновление", UpdateManagedAsync);
         panel.Children.Add(ProfileStatusCard("Доступ к профилю", managedStatus,
             ActionButtons(serviceActionButton, Button("Проверить доступ", RefreshManagedAsync)), serviceUpdateRow));
-        panel.Children.Add(managedHashesCard = Card("ВК-хеши подключения", "Выберите доступный способ получения хешей или заполните их вручную.", ManagedHashControls(compact: false)));
+        panel.Children.Add(managedHashesCard = Card("Подключение через ВК", "Выберите подходящий режим подключения.", ManagedHashControls(compact: false)));
         serviceRecoveryRow = ActionRow("Восстановление доступа", "Открыть страницу, которую сервис предложил после ошибки доступа.", "Открыть действие восстановления", RecoveryManagedAsync);
         serviceSubmitRow = ActionRow("Передать сохранённые хеши", "Отправить сервису полный текущий набор после подтверждения. Локальное подключение этим действием не меняется.", "Передать полный набор хешей", SubmitExchangeAsync);
         serviceExtras = Details("Восстановление и дополнительные действия", remoteProfileActions, cachedActionButton, serviceRecoveryRow, serviceSubmitRow);
@@ -93,7 +93,7 @@ internal sealed partial class MainWindow
         }
         if (result.Status != null) RememberManagedStatus(slot, result.Status);
         if (result.Kind == "update") RememberReturnedDocument(link, profiles.Profiles[slot].Binding);
-        notice.Text = result.Kind == "update" ? "Обновление сохранено в соответствующий профиль." : "Подключение сохранено. Выберите способ заполнения ВК-хешей.";
+        notice.Text = result.Kind == "update" ? "Обновление сохранено в соответствующий профиль." : "Подключение сохранено. Выберите режим ВК.";
         NavigateTo("Доступ и хеши");
         if (result.Kind != "update") await ChooseManagedHashesAsync(result.Status);
     }
@@ -156,7 +156,7 @@ internal sealed partial class MainWindow
         if (!external && (launch.EmbeddedUrl.Length == 0 || launch.Browser == null))
         {
             pendingManagedLaunch = null;
-            throw new ProfileEditException("Сервис не предоставил встроенное окно входа. Проверьте доступ и повторите получение. Внешний браузер можно выбрать отдельно в разделе «Если встроенное окно не подходит».", "managed_access");
+            throw new ProfileEditException("Сервис не предоставил встроенное окно входа. Проверьте доступ и повторите получение. Внешний браузер можно выбрать отдельно в разделе «Другие способы».", "managed_access");
         }
         pendingManagedLaunch = launch; pendingManagedSlot = slot; pendingManagedBinding = profiles.Profiles[slot].Binding;
         if (!external)
@@ -172,7 +172,7 @@ internal sealed partial class MainWindow
             if (launch.Browser?.Compatible == null)
             {
                 pendingManagedLaunch = null;
-                throw new ProfileEditException("Сервис пока не предлагает совместимое встроенное окно. Внешний браузер можно выбрать отдельно в разделе «Если встроенное окно не подходит».", "managed_access");
+                throw new ProfileEditException("Сервис пока не предлагает совместимое встроенное окно. Внешний браузер можно выбрать отдельно в разделе «Другие способы».", "managed_access");
             }
             outcome = await ShowRemoteBrowserAsync(launch, slot, binding, compatible: true);
             if (outcome != BrowserOutcome.SafeFallback) return;
@@ -180,12 +180,15 @@ internal sealed partial class MainWindow
             launch = await ManagedCallAsync(token => managed.BeginAsync(slot, token, useContinuation: true));
             pendingManagedLaunch = launch;
         }
-        if (!await OpenManagedLaunchAsync(launch, fallbackFirst: true)) throw new ProfileEditException("Браузер не открылся. Результат запроса сохранён до закрытия приложения; новое действие автоматически не выполнялось.");
+        // Desktop browsers start at the exact primary action page. Forcing
+        // the mobile sign-in fallback also redirects already signed-in users
+        // through login; successful OS launch does not prove that login resumed.
+        if (!await OpenManagedLaunchAsync(launch)) throw new ProfileEditException("Браузер не открылся. Результат запроса сохранён до закрытия приложения; новое действие автоматически не выполнялось.");
         notice.Text = "Завершите получение в браузере, затем нажмите «Проверить готовность» в ВК-хешах этого профиля. Новое получение автоматически не запускается.";
     }
-    private static async Task<bool> OpenManagedLaunchAsync(RemoteLaunch launch, bool fallbackFirst = false)
+    private static async Task<bool> OpenManagedLaunchAsync(RemoteLaunch launch)
     {
-        foreach (string target in RemoteProfileRules.LaunchTargets(launch, fallbackFirst))
+        foreach (string target in RemoteProfileRules.LaunchTargets(launch))
             if (await Windows.System.Launcher.LaunchUriAsync(new Uri(target))) return true;
         return false;
     }

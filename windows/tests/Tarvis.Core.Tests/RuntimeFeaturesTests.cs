@@ -24,6 +24,7 @@ public sealed class RuntimeFeaturesTests
     public void ConnectionMethodSurvivesProfileSerializationAndReachesNativeTransport(string mode, bool fast)
     {
         var store = ProfileEdits.ImportConnection(new(), 0, new() { Host = "vpn.example", Password = "test", Hashes = "test" });
+        store.Profiles[0].VkTeams = false; // This case exercises the legacy anonymous provider.
         store.Profiles[0].Options.CaptchaMode = mode; store.Profiles[0].Options.VkCallsPreflight = fast;
         store = JsonSerializer.Deserialize<ProfileStore>(JsonSerializer.Serialize(store))!;
         var args = TransportStart.Arguments(RuntimeSettings.CreateStart(store, 0), 12, 0, "192.0.2.53").ToList();
@@ -36,7 +37,8 @@ public sealed class RuntimeFeaturesTests
     {
         var store = ProfileEdits.ImportConnection(new(), 0,
             new() { Host = "203.0.113.17", Password = "connection-test-secret", Hashes = "test_hash" });
-        store.Profiles[0].Mode = "auto"; // These cases exercise proxy options and events.
+        store.Profiles[0].VkTeams = false;
+        store.Profiles[0].Mode = "auto"; // These cases exercise legacy hash/proxy options and events.
         return RuntimeSettings.CreateStart(store, 0);
     }
     [Fact]

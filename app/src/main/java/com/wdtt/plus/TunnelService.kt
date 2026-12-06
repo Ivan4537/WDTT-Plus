@@ -1301,7 +1301,7 @@ class TunnelService : Service() {
                     }
                     rememberConnectionProfile(refreshedParams.profileIndex)
                     lastStartParams = refreshedParams
-                    startOrWaitForTrustedWifi(refreshedParams)
+                    startOrWaitForTrustedWifi(refreshedParams, allowTeamsPendingRetry = true)
                 }
                 is AccessStartDecision.Denied -> {
                     reportAccessDenied(access.status)
@@ -1375,6 +1375,7 @@ class TunnelService : Service() {
         params: TunnelParams,
         fromTrustedWifiResume: Boolean = false,
         restoreSessionTraffic: Boolean = false,
+        allowTeamsPendingRetry: Boolean = false,
     ) {
         if (com.wdtt.plus.vk.VkAuthorizedLogout.blocks(params.profileIndex)) return
         cancelTrustedWifiResumeRetry(resetCount = !fromTrustedWifiResume)
@@ -1417,6 +1418,7 @@ class TunnelService : Service() {
             params = params,
             preserveLogs = fromTrustedWifiResume || restoreSessionTraffic,
             restoreSessionTraffic = restoreSessionTraffic,
+            allowTeamsPendingRetry = allowTeamsPendingRetry && !fromTrustedWifiResume && bootRestoreGeneration == null,
             continueStart = { activeInstance === this && startRequestGate.isCurrent(requestGeneration) &&
                 requestedStopReason == null && !isTunnelPaused && !trustedWifiWaiting },
         )
@@ -2470,10 +2472,11 @@ class TunnelService : Service() {
     private suspend fun startOrWaitForTrustedWifi(
         params: TunnelParams,
         restoreSessionTraffic: Boolean = false,
+        allowTeamsPendingRetry: Boolean = false,
     ) {
         val generation = startRequestGate.current()
         if (tunnelModeUsesLocalProxy(params.mode)) {
-            startTunnel(params, restoreSessionTraffic = restoreSessionTraffic)
+            startTunnel(params, restoreSessionTraffic = restoreSessionTraffic, allowTeamsPendingRetry = allowTeamsPendingRetry)
             return
         }
         val store = SettingsStore(applicationContext)
@@ -2482,7 +2485,7 @@ class TunnelService : Service() {
         if (!startRequestGate.isCurrent(generation)) return
         val wifi = readConnectedWifiState(applicationContext)
         if (isWdttAlwaysOnVpn(applicationContext) && wifi.ssidAvailable && wifi.ssid in trustedSsids) {
-            startTunnel(params, restoreSessionTraffic = restoreSessionTraffic)
+            startTunnel(params, restoreSessionTraffic = restoreSessionTraffic, allowTeamsPendingRetry = allowTeamsPendingRetry)
             TunnelManager.scope.launch {
                 delay(300L)
                 TunnelManager.reportConnectionIssue(
@@ -2505,7 +2508,7 @@ class TunnelService : Service() {
             lastStartParams = params
             enterTrustedWifiWaiting(wifi.ssid)
         } else {
-            startTunnel(params, restoreSessionTraffic = restoreSessionTraffic)
+            startTunnel(params, restoreSessionTraffic = restoreSessionTraffic, allowTeamsPendingRetry = allowTeamsPendingRetry)
         }
     }
 

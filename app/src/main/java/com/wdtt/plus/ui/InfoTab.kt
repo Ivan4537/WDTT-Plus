@@ -417,6 +417,11 @@ fun InfoTab(
             settingsStore.tunnelProfileSnapshot(diagnosticProfile)
         }.getOrNull()
         val diagnosticTunnelMode = normalizeTunnelMode(tunnelProfile?.proxyMode)
+        val diagnosticAccountMode = runCatching {
+            settingsStore.existingLocalContinuationProfile(diagnosticProfile)?.let {
+                com.wdtt.plus.vk.VkAuthorizedGateway.enabled(context.applicationContext, it)
+            } ?: false
+        }.getOrNull()
         val systemVpnMode = tunnelModeNeedsVpnPermission(diagnosticTunnelMode)
         val workers = tunnelProfile?.workersPerHash
             ?: runCatching { settingsStore.workersPerHash.first() }.getOrNull()
@@ -475,7 +480,7 @@ fun InfoTab(
             )
         }
         val clientNetworkDiagnostics = if (!includeNetwork) ClientNetworkDiagnosticsReport(emptyList(), emptyList()) else try {
-            collectClientNetworkDiagnostics(context.applicationContext, includeMasque = tunnelProfile?.rtMasque == true)
+            collectClientNetworkDiagnostics(context.applicationContext, includeMasque = tunnelProfile?.rtMasque == true, teamsMode = tunnelProfile?.vkTeamsEnabled == true)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
@@ -520,6 +525,8 @@ fun InfoTab(
                 workersPerHash = workers,
                 tunnelMode = diagnosticTunnelMode,
                 screenOffMode = screenOffMode,
+                vkAccountMode = diagnosticAccountMode,
+                vkTeamsMode = tunnelProfile?.vkTeamsEnabled == true,
             )
         }
         val relevantNetworkSummary = clientNetworkDiagnostics.summaryLines.filterNot { line ->
@@ -2547,11 +2554,13 @@ private suspend fun buildSupportReportSummary(
         }
         appendLine("Потоки: ${workers ?: "недоступно"}")
         appendLine(
-            "ВК-хеши: заполнено $hashCount, " +
+            if (diagnosticConnectionProfile?.vkTeamsEnabled == true) "ВК-хеши и резерв реквизитов ВК: не используются в режиме «Без аккаунта»"
+            else "ВК-хеши: заполнено $hashCount, " +
                 "автоматический резерв между хешами=${if (hashCount > 1) "включён" else "недоступен"}"
         )
-        appendLine("Режим ВК (настройка профиля): ${com.wdtt.plus.vkCallModeTitle(vkAuthorized)}")
+        appendLine("Режим ВК (настройка профиля): ${if (diagnosticConnectionProfile?.vkTeamsEnabled == true) "Без аккаунта (ВК Teams)" else com.wdtt.plus.vkCallModeTitle(vkAuthorized)}")
         appendLine("Быстрые ВК-звонки (настройка для этого режима): " + when {
+            diagnosticConnectionProfile?.vkTeamsEnabled == true -> "не используются в режиме «Без аккаунта»"
             vkAuthorized == true -> "не используются в режиме «С аккаунтом»"
             vkAuthorized == null || vkCallsEnabled == null -> "недоступно"
             vkCallsEnabled -> "включены"
@@ -2569,7 +2578,7 @@ private suspend fun buildSupportReportSummary(
                 "регистрация WARP=$rtMasqueEnrollment, " +
                 "регистрация по SSH=${rtMasqueServerBootstrap ?: "недоступно"}"
         )
-        appendLine(
+        if (diagnosticConnectionProfile?.vkTeamsEnabled != true) appendLine(
             "Резерв ВК: собственные=${customVkCredentialsEnabled ?: "недоступно"}, " +
                 "заполнены=${customVkCredentialsComplete ?: "недоступно"}, встроенных=${builtInVkClientCount ?: "недоступно"}"
         )

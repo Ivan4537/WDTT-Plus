@@ -28,6 +28,18 @@ internal sealed partial class TransportRuntime
         }
         finally { gate.Release(); }
     }
+    public async Task ResetTeamsAsync(TeamsSessionScope scope, CancellationToken token)
+    {
+        await gate.WaitAsync(token);
+        try
+        {
+            if (disposed || desired is { VkTeams: true } active && active.DeviceId == scope.DeviceId && active.Slot == scope.Slot && active.TeamsProfileId == scope.ProfileId) throw new RuntimeBusyException();
+            Tarvis.Platform.TeamsSessionStore.Remove(teamsUser, scope);
+            if (lastSlot == scope.Slot && desired == null)
+            { lock (stateLock) teamsIssues.Clear(); Event("disconnected", "Сохранённый гостевой доступ удалён. Следующее подключение получит новый."); }
+        }
+        finally { gate.Release(); }
+    }
     public async Task DisconnectCurrentAsync(RuntimeExpectation expected, CancellationToken token)
     {
         await gate.WaitAsync(token);

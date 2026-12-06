@@ -255,18 +255,22 @@ class TransferCodecTest {
     }
 
     @Test
-    fun connectionLinkWithoutHashes_canBeStoredButCannotStartVpn() {
+    fun connectionLinkWithoutHashes_keepsLegacyRequirementAndExplainsGuestMode() {
         val link = WdttTransferCodec.buildConnectionLink(
             WdttLinkParts("vpn.example.org", 56000, 56001, 9000, "secret", "")
         )
 
         assertFalse(WdttDeepLink.validate(link).canStartVpn)
-        assertNotNull(WdttDeepLink.parse(link, allowMissingHashes = true))
-        assertTrue(
-            WdttDeepLink.validate(link, allowMissingHashes = true)
-                .userMessage()
-                .contains("Добавьте свой VK-хеш")
-        )
+        val imported = WdttDeepLink.validate(link, allowMissingHashes = true)
+        assertNotNull(imported.parts)
+        assertTrue(imported.errors.isEmpty())
+        assertTrue(imported.userMessage().contains("Без аккаунта"))
+        assertTrue(imported.userMessage().contains("для другого режима"))
+        assertFalse(imported.canStartVpn)
+        val guest = WdttDeepLink.validate(link, allowMissingHashes = true, ignoreHashes = true)
+        assertNotNull(guest.parts)
+        assertTrue(guest.errors.isEmpty())
+        assertTrue(guest.warnings.isEmpty())
     }
 
     @Test

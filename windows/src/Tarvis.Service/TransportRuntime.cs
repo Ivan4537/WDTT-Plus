@@ -28,9 +28,13 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
     private bool sleeping, disposed;
     private NetworkLifecycle networkLifecycle = new();
     private string? readyState;
+    private string pendingVkAccessIssue = "";
     private bool checkingHashes;
     private int? lastSlot;
-    private bool lastVkAuthorized;
+    private bool lastVkAuthorized, lastVkTeams;
+    private string teamsUser = "";
+    private readonly Dictionary<int, TeamsIssue> teamsIssues = [];
+    internal void SetTeamsUser(string sid) { lock (stateLock) { if (teamsUser.Length > 0 && teamsUser != sid) throw new UnauthorizedAccessException(); teamsUser = sid; } }
     private long startedAt, transportEpoch;
     private string trafficStatus = "";
     private string runtimeVersion = "", transportPath = "";
@@ -72,7 +76,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
             telemetry.Snapshot(state, DateTimeOffset.UtcNow.ToUnixTimeSeconds()),trafficStatus,
             traffic.Snapshot(state is "vpn_ready" or "proxy_ready", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
             desired?.Options.ProxyAccess ?? "device", state == "proxy_ready" ? proxyNetwork?.Address ?? "" : "", mobileSharing.Snapshot ?? sharing.Snapshot,
-            vkTurns.Count(DateTimeOffset.UtcNow.ToUnixTimeSeconds()), desired?.VkAuthorized ?? lastVkAuthorized, hashCheckAvailableAt);
+            vkTurns.Count(DateTimeOffset.UtcNow.ToUnixTimeSeconds()), desired?.VkAuthorized ?? lastVkAuthorized, hashCheckAvailableAt, desired?.VkTeams ?? lastVkTeams, teamsIssues.Values.ToArray());
     }
     public bool UsesMachineNetwork => desired != null || Volatile.Read(ref process) != null || sharing.Snapshot != null || mobileSharing.Snapshot != null;
     private void Event(string? nextState, string message, string level = "info", string code = "")
@@ -177,11 +181,11 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
             networkLifecycle = new();
             lock (stateLock)
             {
-                lastSlot = start.Slot; lastVkAuthorized = start.VkAuthorized; startedAt = 0; runtimeVersion = transportPath = ""; pathSamples.Reset();
+                lastSlot = start.Slot; lastVkAuthorized = start.VkAuthorized; lastVkTeams = start.VkTeams; teamsIssues.Clear(); startedAt = 0; runtimeVersion = transportPath = ""; pathSamples.Reset();
                 if (!checkHashes) traffic.Reset(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 hashProgress.Reset(checkHashes ? VkHashes.Normalize(start.Connection.Hashes)!.Split(',', StringSplitOptions.RemoveEmptyEntries).Length : 0);
             }
-            Event(null, VkAccountDiagnostics.StartSummary(start.VkAuthorized, start.Options.VkCallsPreflight, checkHashes));
+            Event(null, VkAccountDiagnostics.StartSummary(start.VkAuthorized, start.Options.VkCallsPreflight, checkHashes, start.VkTeams));
             underlay = selectUnderlay();
             networkLifecycle.Update(sleeping, underlay != null);
             if (await HoldForTrustedAsync(underlay)) return;
@@ -189,7 +193,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
             // Сеть могла перестать быть доверенной, пока завершался прежний процесс.
             if (!checkHashes && start.Mode == "vpn" && !start.ConfirmRemoteDisconnect && remoteManagementActive())
             { CancelDesired(); Event("disconnected", "Запуск VPN остановлен: требуется подтверждение удалённого доступа"); throw new RemoteManagementException(); }
-            await LaunchAsync(start, underlay, token);
+            await LaunchAsync(start, underlay, token, retryPending: expected == null);
         }
         catch (ProxyNetworkUnavailableException) when (changingConnection && desired != null)
         { await StopChildAsync(); Event("waiting_network", "Выбранная сеть прокси недоступна. Ожидаем её восстановления."); }
@@ -204,7 +208,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         {
             // A failed validation/preflight must leave the existing operation
             // untouched. Only clean up after replacement actually began.
-            if (changingConnection) { CancelDesired(); Event("error", "Не удалось запустить транспорт", "error"); await StopChildAsync(); }
+            if (changingConnection) { CancelDesired(); Event("error", teamsIssues.Count > 0 ? TeamsDiagnostics.Message(teamsIssues.Values.Last()) : "Не удалось запустить транспорт", "error"); await StopChildAsync(); }
             throw;
         }
         finally { gate.Release(); }
@@ -447,8 +451,20 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         }
         finally { gate.Release(); }
     }
-    private async Task LaunchAsync(StartRequest start, Underlay network, CancellationToken token)
+    private async Task LaunchAsync(StartRequest start, Underlay network, CancellationToken token, bool retryPending = false)
     {
+        TeamsStartup? teams = null;
+        if (start.VkTeams)
+        {
+            try { teams = TeamsSessionStore.Open(teamsUser, start, retryPending); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException)
+            {
+                var issue = new TeamsIssue(0, "storage", "STORAGE", false);
+                lock (stateLock) teamsIssues[0] = issue;
+                Event(null, TeamsDiagnostics.Log(issue), "warning", "vk_teams_STORAGE");
+                throw new IOException("Guest storage unavailable");
+            }
+        }
         string executable = Path.Combine(AppContext.BaseDirectory, "tarvis-client.exe");
         string manifest = Path.Combine(AppContext.BaseDirectory, "tarvis-client.exe.sha256");
         string expected = (await File.ReadAllTextAsync(manifest, token)).Trim();
@@ -488,7 +504,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
             requireMobileHostRules: !checkingHashes && VpnSharingPolicy.Mobile(start) && start.Options.MobileUseHostVpn &&
                 (start.Routing.Mode != "all" || start.Routing.Applications.Mode != "all"))) throw new InvalidDataException("Runtime protocol mismatch");
         lock (stateLock) runtimeVersion = RuntimeContract.Version;
-        await process.StandardInput.WriteLineAsync(TransportStart.StartupLine(start, checkingHashes).AsMemory(), token);
+        await process.StandardInput.WriteLineAsync(TransportStart.StartupLine(start, checkingHashes, teams).AsMemory(), token);
         await process.StandardInput.FlushAsync(token);
         _ = ObserveExitAsync(process, thisGeneration, readers);
         if (checkingHashes) { hashDeadline = new(); _ = HashCheckDeadlineAsync(thisGeneration, hashDeadline.Token); }
@@ -528,10 +544,13 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
                         Event("waiting_network", "Выбранная сеть прокси недоступна. Ожидаем её восстановления.");
                         return;
                     }
-                    string failure = TransportFailure.Describe("Процесс подключения завершился. Повторите подключение.", desired.Mode, OtherVpnObserved());
+                    string accessIssue = !checkingHashes && readyState == null ? pendingVkAccessIssue : "";
+                    string failure = accessIssue.Length > 0 ? VkConnectionIssue.Message(accessIssue) : teamsIssues.Count > 0 ? TeamsDiagnostics.Message(teamsIssues.Values.Last()) : TransportFailure.Describe("Процесс подключения завершился. Повторите подключение.", desired.Mode, OtherVpnObserved());
                     CancelDesired(); lock (stateLock) { hashProgress.Interrupt("cancelled"); transportPath = ""; pathSamples.Reset(); }
                     await StopChildAsync();
-                    if (!reportedFailure) Event(completed ? "hash_check_complete" : "error", completed ? "Проверка VK-хешей завершена" : failure, completed ? "info" : "error");
+                    if (!reportedFailure) Event(completed ? "hash_check_complete" : accessIssue.Length > 0 ? "user_interaction_required" : "error",
+                        completed ? "Проверка VK-хешей завершена" : failure, completed ? "info" : accessIssue.Length > 0 ? "warning" : "error",
+                        accessIssue.Length > 0 ? "vk_account_" + accessIssue : "");
                 }
             }
             finally { gate.Release(); }
@@ -581,11 +600,11 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         if (generation != startedGeneration || state is "user_interaction_required" or "error") return;
         if (line.StartsWith("VK_AUTH_REQUEST|", StringComparison.Ordinal))
         {
-            if (desired != null && networkLifecycle.Available)
+            if (desired is { VkAuthorized: true, VkTeams: false } && networkLifecycle.Available)
                 vkTurns.Add(line, instanceId, generation, desired, checkingHashes, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             return; // Reserved IPC frames must never enter diagnostic parsers/logs.
         }
-        if (desired != null && line.StartsWith("CAPTCHA_SOLVE|", StringComparison.Ordinal))
+        if (desired is { VkTeams: false } && line.StartsWith("CAPTCHA_SOLVE|", StringComparison.Ordinal))
         {
             var prompt = CaptchaInteraction.Parse(line, instanceId, generation, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             if (prompt != null && !networkLifecycle.Available) return;
@@ -597,7 +616,22 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         if (desired == null || RuntimeEvents.Parse(line, desired, checkingHashes, proxyNetwork) is not { } item) return;
         switch (item.Kind)
         {
-            case "vk_issue": Event(checkingHashes ? null : "user_interaction_required", item.Message, item.Level, "vk_account_" + item.Value); interaction = !checkingHashes; break;
+            case "teams_ready":
+                if (teamsIssues.Remove(item.Index)) Event(null, $"ВК Teams: гостевой доступ группы {item.Index + 1} восстановлен.", "info", "vk_teams_READY");
+                break;
+            case "teams_issue":
+                var issue = TeamsDiagnostics.Parse(line)!; teamsIssues[issue.Group] = issue;
+                Event(null, item.Message, "warning", "vk_teams_" + issue.Code); break;
+            case "vk_issue":
+                // A short-lived web token can expire while saved Calls/TURN
+                // sessions still work. Let the native client report terminal
+                // startup failure; this individual request must not stop peers.
+                bool accessRefresh = desired.VkAuthorized && item.Value is "API_REFRESH_REQUIRED" or "SESSION_EXPIRED";
+                if (accessRefresh) pendingVkAccessIssue = item.Value;
+                Event(checkingHashes || accessRefresh ? null : "user_interaction_required",
+                    accessRefresh ? "Для одного из запросов нужен свежий доступ ВК. Работающие каналы VPN сохраняются. Откройте «Аккаунт и хеши», чтобы обновить доступ." : item.Message,
+                    item.Level, "vk_account_" + item.Value);
+                interaction = !checkingHashes && !accessRefresh; break;
             case "traffic_counters": if (item.Traffic != null) traffic.Apply(item.Traffic, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); break;
             case "traffic_status": if (trafficStatus != item.Value) { bool initial=trafficStatus.Length==0; trafficStatus=item.Value; if (!initial || item.Value!="available") Event(null,item.Message,item.Level); } break;
             case "telemetry": if (item.Telemetry != null) telemetry.Apply(item.Telemetry, DateTimeOffset.UtcNow.ToUnixTimeSeconds()); break;
@@ -657,7 +691,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         hashDeadline?.Cancel(); hashDeadline?.Dispose(); hashDeadline = null;
         // Invalidate state events before awaiting the child, retaining only a
         // narrow numeric-counter drain until its stdout/stderr readers finish.
-        lock (stateLock) { drainingTrafficGeneration = process == null ? -1 : generation; generation++; transportEpoch++; transportPath = ""; pathSamples.Reset(); vpnInterfaceIndex = 0; readyState = null; captchas.Clear(); vkTurns.Clear(); telemetry.Reset(); trafficStatus=""; }
+        lock (stateLock) { drainingTrafficGeneration = process == null ? -1 : generation; generation++; transportEpoch++; transportPath = ""; pathSamples.Reset(); vpnInterfaceIndex = 0; readyState = null; pendingVkAccessIssue = ""; captchas.Clear(); vkTurns.Clear(); telemetry.Reset(); trafficStatus=""; }
         var firewall = proxyFirewall; proxyFirewall = null;
         lock (stateLock) proxyNetwork = null;
         try { firewall?.Dispose(); }

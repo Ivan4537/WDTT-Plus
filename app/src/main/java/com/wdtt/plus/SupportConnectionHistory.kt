@@ -31,6 +31,7 @@ internal data class SupportProblemSnapshot(
     val activeChannels: Int, val path: String, val recovering: Boolean, val offline: Boolean, val paused: Boolean,
     val screenOffMode: String = "unknown",
     val vkAuthorized: Boolean? = null,
+    val vkTeams: Boolean = false,
 )
 internal data class SupportConnectionAttempt(
     val id: Long, val processSession: String, val profile: Int, val streamOnly: Boolean,
@@ -40,6 +41,7 @@ internal data class SupportConnectionAttempt(
     val path: String = "", val stage: String = "", val failure: String = "",
     val maxChannels: Int = 0,
     val vkAuthorized: Boolean? = null,
+    val vkTeams: Boolean = false,
 )
 internal data class SupportHistoryEntry(
     val time: Long, val attemptId: Long, val profile: Int, val kind: SupportHistoryEvent,
@@ -70,13 +72,13 @@ internal class SupportHistoryRecorder(
         }
     }
 
-    @Synchronized fun begin(profile: Int, streamOnly: Boolean, masque: Boolean, vkAuthorized: Boolean? = null): Long {
+    @Synchronized fun begin(profile: Int, streamOnly: Boolean, masque: Boolean, vkAuthorized: Boolean? = null, vkTeams: Boolean = false): Long {
         val old = state.attempt
         if (old != null && old.processSession == processSession && old.endedAt == 0L) {
             end(old.id, SupportAttemptReason.RESTART)
         }
         val id = (old?.id ?: 0L) + 1L
-        state = state.copy(attempt = SupportConnectionAttempt(id, processSession, profile, streamOnly, masque, clock(), vkAuthorized = vkAuthorized))
+        state = state.copy(attempt = SupportConnectionAttempt(id, processSession, profile, streamOnly, masque, clock(), vkAuthorized = vkAuthorized, vkTeams = vkTeams))
         append(SupportHistoryEvent.ATTEMPT_STARTED)
         return id
     }
@@ -113,6 +115,13 @@ internal class SupportHistoryRecorder(
         if (bounded <= attempt.maxChannels) return
         state = state.copy(attempt = attempt.copy(maxChannels = bounded, result = SupportAttemptResult.CHANNELS_ACTIVE))
         append(SupportHistoryEvent.CHANNELS_ACTIVE)
+    }
+
+    @Synchronized fun teamsFailure(id: Long, stage: String, code: String) {
+        val attempt = current(id) ?: return
+        if (!attempt.vkTeams || stage !in teamsCredentialStages || !validTeamsFailureCode(code)) return
+        state = state.copy(attempt = attempt.copy(stage = "teams_$stage", failure = code))
+        append(SupportHistoryEvent.CHANNEL_FAILURE, stage = "teams_$stage", failure = code)
     }
 
     @Synchronized fun end(id: Long, reason: SupportAttemptReason, failed: Boolean = false) {
@@ -157,10 +166,10 @@ internal class SupportHistoryRecorder(
 
 internal object SupportHistoryCodec {
     private val paths = setOf("", "udp", "tcp", "tls", "tls-front", "h2", "h3")
-    private val stages = setOf("", "turn", "dtls", "registration", "protocol", "confirmation", "active")
+    private val stages = setOf("", "turn", "dtls", "registration", "protocol", "confirmation", "active") + teamsCredentialStages.keys.map { "teams_$it" }
     private val failures = setOf("", "timeout", "network", "closed", "limit", "capacity", "auth", "protocol", "interrupted")
     fun write(out: DataOutputStream, value: SupportHistorySnapshot) {
-        out.writeInt(4)
+        out.writeInt(5)
         out.writeLong(value.revision)
         out.writeBoolean(value.attempt != null)
         value.attempt?.let { a ->
@@ -169,6 +178,7 @@ internal object SupportHistoryCodec {
             out.writeUTF(a.result.name); out.writeUTF(a.endReason.name)
             out.writeUTF(a.path); out.writeUTF(a.stage); out.writeUTF(a.failure); out.writeInt(a.maxChannels)
             out.writeByte(if (a.vkAuthorized == null) -1 else if (a.vkAuthorized) 1 else 0)
+            out.writeBoolean(a.vkTeams)
         }
         out.writeBoolean(value.lastResponse != null)
         value.lastResponse?.let { out.writeLong(it.time); out.writeInt(it.profile); out.writeUTF(it.path) }
@@ -187,14 +197,15 @@ internal object SupportHistoryCodec {
             out.writeInt(p.activeChannels); out.writeUTF(p.path); out.writeBoolean(p.recovering); out.writeBoolean(p.offline); out.writeBoolean(p.paused)
             out.writeUTF(p.screenOffMode)
             out.writeByte(if (p.vkAuthorized == null) -1 else if (p.vkAuthorized) 1 else 0)
+            out.writeBoolean(p.vkTeams)
         }
     }
     fun read(input: DataInputStream): SupportHistorySnapshot {
-        val version = input.readInt().also { require(it in 1..4) }
+        val version = input.readInt().also { require(it in 1..5) }
         val revision = input.readLong().also { require(it >= 0) }
         fun path() = input.readUTF().also { require(it in paths) }
         fun stage() = input.readUTF().also { require(it in stages) }
-        fun failure() = input.readUTF().also { require(it in failures) }
+        fun failure() = input.readUTF().also { require(it in failures || validTeamsFailureCode(it)) }
         fun flag(): Boolean? = when (input.readByte().toInt()) { -1 -> null; 0 -> false; 1 -> true; else -> error("invalid flag") }
         val attempt = if (input.readBoolean()) SupportConnectionAttempt(
             input.readLong().also { require(it > 0) }, input.readUTF().also { require(it.matches(Regex("[A-Za-z0-9-]{1,64}"))) },
@@ -203,6 +214,7 @@ internal object SupportHistoryCodec {
             SupportAttemptReason.valueOf(input.readUTF()), path(), stage(), failure(),
             input.readInt().also { require(it in 0..500) },
             if (version >= 4) flag() else null,
+            if (version >= 5) input.readBoolean() else false,
         ) else null
         val response = if (input.readBoolean()) SupportServerResponse(input.readLong(), input.readInt(), path()) else null
         val count = input.readInt().also { require(it in 0..50) }
@@ -216,6 +228,7 @@ internal object SupportHistoryCodec {
             input.readInt().also { require(it in 0..500) }, path(), input.readBoolean(), input.readBoolean(), input.readBoolean(),
             if (version >= 3) input.readUTF().also { require(it in setOf("unknown", "balanced", "hold_connection", "save_battery")) } else "unknown",
             if (version >= 4) flag() else null,
+            if (version >= 5) input.readBoolean() else false,
         ) else null
         require(input.read() == -1)
         return SupportHistorySnapshot(revision, attempt, response, entries, problem)

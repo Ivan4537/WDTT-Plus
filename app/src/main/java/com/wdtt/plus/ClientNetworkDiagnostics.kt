@@ -115,7 +115,6 @@ internal val reserveVkDiagnosticHosts = linkedSetOf(
     "id.vk.com",
     "static.vk.com"
 )
-private val vkDnsHosts = (primaryVkDiagnosticHosts + reserveVkDiagnosticHosts).toList()
 private val vkHttpsTargets = listOf(
     "api.vk.me" to "https://api.vk.me/method/users.get?v=5.276",
     "calls.okcdn.ru" to "https://calls.okcdn.ru/fb.do",
@@ -129,8 +128,14 @@ private val vkHttpsTargets = listOf(
     "static.vk.com" to "https://static.vk.com/"
 )
 
-suspend fun collectClientNetworkDiagnostics(context: Context, includeMasque: Boolean = false): ClientNetworkDiagnosticsReport =
-    collectClientNetworkDiagnostics(context, retryOnNetworkChange = true, includeMasque = includeMasque)
+internal val teamsDiagnosticHosts = linkedSetOf("u.myteam.vmailru.net", "calls.okcdn.ru")
+private val teamsHttpsTargets = listOf(
+    "u.myteam.vmailru.net" to "https://u.myteam.vmailru.net/api/v149/",
+    "calls.okcdn.ru" to "https://calls.okcdn.ru/fb.do",
+)
+
+suspend fun collectClientNetworkDiagnostics(context: Context, includeMasque: Boolean = false, teamsMode: Boolean = false): ClientNetworkDiagnosticsReport =
+    collectClientNetworkDiagnostics(context, retryOnNetworkChange = true, includeMasque = includeMasque, teamsMode = teamsMode)
 
 internal suspend fun collectVpnDnsRuntimeDiagnostic(
     context: Context,
@@ -216,6 +221,7 @@ private suspend fun collectClientNetworkDiagnostics(
     context: Context,
     retryOnNetworkChange: Boolean,
     includeMasque: Boolean,
+    teamsMode: Boolean,
 ): ClientNetworkDiagnosticsReport =
     withContext(Dispatchers.IO) {
         val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
@@ -236,11 +242,15 @@ private suspend fun collectClientNetworkDiagnostics(
             )
         }
 
+        val primaryHosts = if (teamsMode) teamsDiagnosticHosts else primaryVkDiagnosticHosts
+        val reserveHosts = if (teamsMode) emptySet() else reserveVkDiagnosticHosts
+        val dnsHost = if (teamsMode) "u.myteam.vmailru.net" else clientDnsProbeHost
+        val serviceName = if (teamsMode) "ВК Teams" else "основного VKCalls"
         val networkItem = buildNetworkPathItem(diagnosticNetwork)
         val (networkResults, extraItems) = coroutineScope {
-            val systemDns = async { probeSystemDns(diagnosticNetwork.network) }
-            val clientDns = async { probeClientDns(diagnosticNetwork.network) }
-            val vkHttps = async { probeVkHttps(diagnosticNetwork.network) }
+            val systemDns = async { probeSystemDns(diagnosticNetwork.network, (primaryHosts + reserveHosts).toList()) }
+            val clientDns = async { probeClientDns(diagnosticNetwork.network, dnsHost) }
+            val vkHttps = async { probeVkHttps(diagnosticNetwork.network, if (teamsMode) teamsHttpsTargets else vkHttpsTargets) }
             val masque = async { if (includeMasque) probeMasqueApi(diagnosticNetwork.network) else emptyList() }
             val ordinaryHttps = async { probeOrdinaryHttps(diagnosticNetwork.network) }
             Triple(systemDns.await(), clientDns.await(), vkHttps.await()) to
@@ -255,6 +265,7 @@ private suspend fun collectClientNetworkDiagnostics(
                     context,
                     retryOnNetworkChange = false,
                     includeMasque = includeMasque,
+                    teamsMode = teamsMode,
                 )
                 return@withContext retried.copy(
                     summaryLines = listOf(
@@ -271,18 +282,18 @@ private suspend fun collectClientNetworkDiagnostics(
             )
         }
 
-        val primaryDnsResults = dnsResults.filter { it.label in primaryVkDiagnosticHosts }
-        val reserveDnsResults = dnsResults.filter { it.label in reserveVkDiagnosticHosts }
+        val primaryDnsResults = dnsResults.filter { it.label in primaryHosts }
+        val reserveDnsResults = dnsResults.filter { it.label in reserveHosts }
         val primaryDnsOk = primaryDnsResults.count { it.success }
         val clientUdp = clientDnsResults.filter { it.label.endsWith("UDP") }
         val clientTcp = clientDnsResults.filter { it.label.endsWith("TCP") }
         val clientUdpOk = clientUdp.count { it.success }
         val clientTcpOk = clientTcp.count { it.success }
-        val primaryHttpsResults = httpsResults.filter { it.label in primaryVkDiagnosticHosts }
-        val reserveHttpsResults = httpsResults.filter { it.label in reserveVkDiagnosticHosts }
+        val primaryHttpsResults = httpsResults.filter { it.label in primaryHosts }
+        val reserveHttpsResults = httpsResults.filter { it.label in reserveHosts }
         val primaryHttpsOk = primaryHttpsResults.count { it.success }
 
-        val systemPrimaryApiWorks = dnsResults.firstOrNull { it.label == clientDnsProbeHost }?.success == true
+        val systemPrimaryApiWorks = dnsResults.firstOrNull { it.label == dnsHost }?.success == true
         val successfulClientDnsRoutes = clientDnsResults
             .filter { it.success }
             .mapTo(linkedSetOf()) { it.label }
@@ -297,12 +308,12 @@ private suspend fun collectClientNetworkDiagnostics(
         )
 
         val dnsItem = DeviceCheckItem(
-            title = "DNS основного VKCalls на телефоне",
+            title = "DNS $serviceName на телефоне",
             status = "$primaryDnsOk из ${primaryDnsResults.size} основных узлов разрешаются",
-            details = primaryDnsResults.joinToString(". ") { it.display() } + ". " +
-                "Резервные legacy- и совместимые узлы: " +
-                reserveDnsResults.joinToString(". ") { it.display() } + ".",
-            recommendation = if (!primaryDnsHasProblem) "" else
+            details = primaryDnsResults.joinToString(". ") { it.display() } + "." +
+                (if (teamsMode) " Личный аккаунт и ВК-хеши не используются." else " Резервные legacy- и совместимые узлы: " +
+                reserveDnsResults.joinToString(". ") { it.display() } + "."),
+            recommendation = if (!primaryDnsHasProblem) "" else if (teamsMode) "Проверьте DNS и доступность ВК Teams через текущую сеть. Можно выбрать другой режим ВК." else
                 "Быстрый VKCalls может быть недоступен. Проверьте системный DNS, сеть оператора" +
                     privateDnsRecommendationTail(privateDnsState) +
                     "; приложение также попробует legacy-резерв.",
@@ -321,13 +332,13 @@ private suspend fun collectClientNetworkDiagnostics(
         )
 
         val httpsItem = DeviceCheckItem(
-            title = "Основной VKCalls HTTPS с телефона",
+            title = "HTTPS $serviceName с телефона",
             status = "$primaryHttpsOk из ${primaryHttpsResults.size} основных узлов отвечают",
             details = primaryHttpsResults.joinToString(". ") { it.display() } + ". " +
-                "Резервные legacy- и совместимые узлы: " +
-                reserveHttpsResults.joinToString(". ") { it.display() } +
+                (if (teamsMode) "Проверяется только доступность гостевого сервиса. Гость и звонок не создаются" else "Резервные legacy- и совместимые узлы: " +
+                reserveHttpsResults.joinToString(". ") { it.display() }) +
                 ". Любой HTTP-код означает, что DNS, TCP и TLS до узла отработали; авторизация и VK-хеш не используются.",
-            recommendation = if (primaryHttpsOk == primaryHttpsResults.size) "" else
+            recommendation = if (primaryHttpsOk == primaryHttpsResults.size) "" else if (teamsMode) "Сеть должна пропускать u.myteam.vmailru.net и calls.okcdn.ru. Повторите проверку в другой сети или выберите другой режим ВК." else
                 "Для быстрого VKCalls сеть должна пропускать api.vk.me и calls.okcdn.ru. При их недоступности приложение попробует legacy-резерв.",
             severity = if (primaryHttpsOk == primaryHttpsResults.size) DeviceCheckSeverity.Ok else DeviceCheckSeverity.Warning,
             action = if (primaryHttpsOk == primaryHttpsResults.size) null else DeviceCheckAction.NetworkSettings
@@ -338,9 +349,9 @@ private suspend fun collectClientNetworkDiagnostics(
             summaryLines = listOf(
                 "Физическая сеть диагностики: ${networkPathSummary(diagnosticNetwork)}",
                 "Android Private DNS: ${privateDnsState.display}",
-                "DNS основного VKCalls: $primaryDnsOk/${primaryDnsResults.size}",
+                "DNS $serviceName: $primaryDnsOk/${primaryDnsResults.size}",
                 "DNS клиента: ${clientDnsAssessment.status}; UDP $clientUdpOk/${clientUdp.size}, TCP $clientTcpOk/${clientTcp.size}",
-                "HTTPS основного VKCalls: $primaryHttpsOk/${primaryHttpsResults.size}"
+                "HTTPS $serviceName: $primaryHttpsOk/${primaryHttpsResults.size}"
             ),
             items = buildList {
                 add(networkItem)
@@ -585,8 +596,8 @@ private fun networkPathSummary(network: DiagnosticNetwork): String {
         "Локальные IP-адреса телефона в отчёт не включаются."
 }
 
-private suspend fun probeSystemDns(network: Network): List<NetworkProbeResult> = coroutineScope {
-    vkDnsHosts.map { host ->
+private suspend fun probeSystemDns(network: Network, hosts: List<String>): List<NetworkProbeResult> = coroutineScope {
+    hosts.map { host ->
         async(Dispatchers.IO) {
             timedProbe(host) {
                 val addresses = resolveWithSystemDns(network, host)
@@ -629,14 +640,14 @@ private suspend fun resolveWithSystemDns(network: Network, host: String): List<I
         }
     }
 
-private suspend fun probeClientDns(network: Network): List<NetworkProbeResult> = coroutineScope {
+private suspend fun probeClientDns(network: Network, host: String): List<NetworkProbeResult> = coroutineScope {
     clientDnsServers.flatMap { server ->
         listOf(
             async(Dispatchers.IO) {
-                timedProbe("$server UDP") { directDnsQuery(network, server, useTcp = false) }
+                timedProbe("$server UDP") { directDnsQuery(network, server, useTcp = false, host = host) }
             },
             async(Dispatchers.IO) {
-                timedProbe("$server TCP") { directDnsQuery(network, server, useTcp = true) }
+                timedProbe("$server TCP") { directDnsQuery(network, server, useTcp = true, host = host) }
             }
         )
     }.awaitAll()
@@ -724,8 +735,8 @@ internal fun parseDnsResponse(response: ByteArray, expectedId: Int): DnsResponse
     )
 }
 
-private suspend fun probeVkHttps(network: Network): List<NetworkProbeResult> = coroutineScope {
-    vkHttpsTargets.map { (label, url) ->
+private suspend fun probeVkHttps(network: Network, targets: List<Pair<String, String>>): List<NetworkProbeResult> = coroutineScope {
+    targets.map { (label, url) ->
         async(Dispatchers.IO) {
             timedProbe(label) { httpsProbe(network, url) }
         }

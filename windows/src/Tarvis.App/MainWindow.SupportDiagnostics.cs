@@ -84,23 +84,28 @@ internal sealed partial class MainWindow
         Add("Сохранённые настройки", "Режим", profile.Mode is "vpn" or "auto" or "socks5" or "http" ? profile.Mode : "некорректный");
         Add("Сохранённые настройки", "Адрес заполнен", profile.Connection.Host.Length > 0);
         Add("Сохранённые настройки", "Пароль заполнен", profile.Connection.Password.Length > 0);
-        Add("Сохранённые настройки", "ВК-хешей", profile.Connection.Hashes.Split(',', StringSplitOptions.RemoveEmptyEntries).Length);
+        Add("Сохранённые настройки", "ВК-хеши", profile.VkTeams ? "не используются" : profile.Connection.Hashes.Split(',', StringSplitOptions.RemoveEmptyEntries).Length.ToString());
         Add("Сохранённые настройки", "Потоки / максимум", $"{profile.Workers} / {profile.Connection.MaxWorkers}");
         Add("Сохранённые настройки", "Маршрутизация адресов", RoutingPresentation.Description(profile.Routing.Mode));
         Add("Сохранённые настройки", "Маршрутизация приложений", profile.Routing.Applications.Mode is "all" or "include" or "exclude" ? profile.Routing.Applications.Mode : "некорректный");
         Add("Сохранённые настройки", "Приложений в списке", profile.Routing.Applications.Paths.Count());
         Add("Сохранённые настройки", "SSH-доступ сохранён", profile.Server != null);
         Add("Параметры транспорта", "Только TURN TCP/TLS", profile.StreamOnly);
-        Add("Параметры транспорта", "Резерв групп хешей", profile.Options.HashFallback);
+        Add("Параметры транспорта", "Резерв групп хешей", !profile.VkTeams && profile.Options.HashFallback);
         Add("Параметры транспорта", "Конфигурация при старте", profile.Options.ConfigFirstStart);
         data.AddRange(VkAccountDiagnostics.Facts(profile, vkAccounts.LoadedView(profiles, reportSlot)));
         data.AddRange(VkAccountDiagnostics.OperationFacts(reportSnapshot));
-        Add("Параметры транспорта", "Быстрые ВК-звонки", !profile.VkAuthorized && profile.Options.VkCallsPreflight);
+        Add("Параметры транспорта", "Быстрые ВК-звонки", !profile.VkTeams && !profile.VkAuthorized && profile.Options.VkCallsPreflight);
         Add("Параметры транспорта", "SOCKS UDP", profile.Options.ProxyUdp);
         Add("Параметры транспорта", "Аутентификация прокси", profile.Options.ProxyAuthentication);
-        Add("Параметры транспорта", "CAPTCHA", profile.Options.CaptchaMode is "auto" or "wv" or "rjs" ? profile.Options.CaptchaMode : "не определено");
+        Add("Параметры транспорта", "CAPTCHA", profile.VkTeams ? "не используется" : profile.Options.CaptchaMode is "auto" or "wv" or "rjs" ? profile.Options.CaptchaMode : "не определено");
         try { Add("Приложение", "WebView2", Microsoft.Web.WebView2.Core.CoreWebView2Environment.GetAvailableBrowserVersionString()); }
         catch { Add("Приложение", "WebView2", "версия недоступна"); }
+        if (networkReport && (reportSnapshot?.VkTeams == true || profile.VkTeams))
+        {
+            Add("Сервис ВК Teams", "Проверка", "Прямой HTTPS без входа, создания гостя или звонка. Ответ узла не подтверждает выдачу гостевого доступа.");
+            foreach (var probe in await TeamsServiceNetwork.CollectAsync()) Add("Сервис ВК Teams", probe.Host, TeamsServiceDiagnostics.Describe(probe));
+        }
         Add("Автозапуск", "Запуск с Windows", startupEnabled);
         Add("Автозапуск", "Режим", startupPreferences.Mode);
         Add("Автозапуск", "Профиль", startupPreferences.ProfileSlot is int startupSlot ? (startupSlot + 1).ToString(CultureInfo.InvariantCulture) : "последний выбранный");

@@ -37,6 +37,7 @@ public static class RuntimeSettings
             Workers = profile.Workers, Mode = profile.Mode, ProxyPort = profile.ProxyPort, StreamOnly = profile.StreamOnly,
             Sni = profile.Sni, Options = profile.Options, Routing = RoutingRules.Active(profile.Routing),
             TrustedNetworks = profile.TrustedNetworks, ManagedProfile = profile.Managed,
+            VkTeams = profile.VkTeams, TeamsProfileId = profile.TeamsProfileId,
             VkAuthorized = profile.VkAuthorized, VkAccountScope = profile.VkAuthorized ? VkAccountPolicy.Scope(store, slot) : "" };
         StartValidation.Validate(result);
         return result;

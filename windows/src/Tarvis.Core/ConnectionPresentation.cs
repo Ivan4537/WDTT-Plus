@@ -49,7 +49,7 @@ public static class ConnectionPresentation
     {
         if (string.IsNullOrWhiteSpace(profile.Connection.Host)) return "Добавьте адрес сервера в параметрах подключения.";
         if (string.IsNullOrEmpty(profile.Connection.Password)) return "Добавьте пароль подключения, выданный владельцем сервера.";
-        if (requireHashes && string.IsNullOrWhiteSpace(profile.Connection.Hashes)) return profile.Managed
+        if (requireHashes && !profile.VkTeams && string.IsNullOrWhiteSpace(profile.Connection.Hashes)) return profile.Managed
             ? "Для подключения нужны VK-хеши. Откройте «Доступ и хеши» и выберите способ заполнения."
             : "Добавьте VK-хеши или ссылки звонков в параметрах подключения.";
         return "";
@@ -66,6 +66,7 @@ public static class ConnectionPresentation
     public static string Summary(ServiceSnapshot? value)
     {
         if (value == null) return "Проверяем локальную службу подключения…";
+        if (TeamsDiagnostics.Current(value) is { } teams) return TeamsDiagnostics.Message(teams);
         if (value.PendingCaptchas > 0) return HashCheckPresentation.HasResults(value)
             ? "Для проверки сохранённых VK-хешей требуется CAPTCHA. Откройте её; после ответа проверка продолжится."
             : "Откройте текущую CAPTCHA. После ответа подключение продолжится.";
@@ -107,6 +108,7 @@ public static class ConnectionPresentation
         // removes current profile secrets before this text reaches the window.
         // A timeout can enter the error state through a warning. Prefer the
         // latest failure over an older error left in the bounded service log.
+        if (TeamsDiagnostics.Current(value) is { } teams) return TeamsDiagnostics.Message(teams);
         if (VkConnectionIssue.FromSnapshot(value) is { Length: > 0 } vkIssue) return VkConnectionIssue.Message(vkIssue);
         var failure = value.Logs.LastOrDefault(x => x.Level is "error" or "warning");
         if (failure?.Code is "proxy_firewall" or "proxy_firewall_policy") return StatusText.Error(failure.Code);

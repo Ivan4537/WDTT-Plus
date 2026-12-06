@@ -140,6 +140,9 @@ fun FloatingToolbar(
         settingsStore.sleepBatteryMode.collectAsStateWithLifecycle(initialValue = SleepBatteryMode.DELAYED_PAUSE)
     val resumeVpnDuringSleepDelayMinutes by
         settingsStore.resumeVpnDuringSleepDelayMinutes.collectAsStateWithLifecycle(initialValue = 5)
+    val teamsMode by remember(settingsStore, activeProfile) {
+        settingsStore.teamsEnabledForProfile(activeProfile)
+    }.collectAsStateWithLifecycle(initialValue = false)
     val customVkCredentialsEnabled by settingsStore.customVkCredentialsEnabled.collectAsStateWithLifecycle(initialValue = false)
     val customVkCredentialsComplete by settingsStore.customVkCredentialsComplete.collectAsStateWithLifecycle(initialValue = false)
     val savedToolbarYFraction by settingsStore.floatingToolbarYFraction.collectAsStateWithLifecycle(
@@ -727,7 +730,7 @@ fun FloatingToolbar(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
 
-                    Row(
+                    if (!teamsMode) Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .remoteFocusOutline(RoundedCornerShape(8.dp))

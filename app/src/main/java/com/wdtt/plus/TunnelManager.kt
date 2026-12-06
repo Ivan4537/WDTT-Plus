@@ -362,6 +362,7 @@ enum class ConnectionIssueKind {
     ACCESS,
     PROXY_PORT_IN_USE,
     VK_GUEST_AUTH_REQUIRED,
+    VK_MODE_SETTINGS,
 }
 
 @Stable
@@ -1870,6 +1871,7 @@ object TunnelManager {
         isSwitching: Boolean = false,
         preserveLogs: Boolean = false,
         restoreSessionTraffic: Boolean = false,
+        allowTeamsPendingRetry: Boolean = false,
         continueStart: (() -> Boolean)? = null,
     ) {
         if (continueStart?.invoke() == false) return
@@ -1890,9 +1892,10 @@ object TunnelManager {
         
                 val appContext = context.applicationContext // Защита от Memory Leak
                 val authorizedProfile = SettingsStore(appContext).localContinuationProfile(params.profileIndex)
-                val authorizedVk = com.wdtt.plus.vk.VkAuthorizedGateway.enabled(appContext, authorizedProfile)
+                val teamsMode = SettingsStore(appContext).teamsEnabledForProfile(params.profileIndex).first()
+                val authorizedVk = !teamsMode && com.wdtt.plus.vk.VkAuthorizedGateway.enabled(appContext, authorizedProfile)
                 SupportConnectionHistory.initialize(appContext)
-                startedSupportAttempt = SupportConnectionHistory.begin(params.profileIndex, params.rtNetwork, params.rtMasque, authorizedVk)
+                startedSupportAttempt = SupportConnectionHistory.begin(params.profileIndex, params.rtNetwork, params.rtMasque, authorizedVk, teamsMode)
                 supportAttemptId = startedSupportAttempt
                 val trafficStore = sessionTrafficStore ?: TunnelSessionTrafficStore(appContext).also {
                     sessionTrafficStore = it
@@ -1946,7 +1949,12 @@ object TunnelManager {
                 wgHelper = if (requestedMode == TUNNEL_MODE_VPN) WireGuardHelper(appContext) else null
 
                 currentNativeAuthorized = authorizedVk
-                updateLog("vk_mode_info", "[ВК] Режим звонков: ${vkCallModeTitle(authorizedVk)}; профиль=${params.profileIndex + 1}; быстрые звонки=${params.vkCallsPreflight && !authorizedVk}", 1)
+                val vkModeSummary = when {
+                    teamsMode -> "Без аккаунта · ВК Teams"
+                    authorizedVk -> vkCallModeTitle(true)
+                    else -> "${vkCallModeTitle(false)} · быстрые звонки ${if (params.vkCallsPreflight) "включены" else "выключены"}"
+                }
+                updateLog("vk_mode_info", "[ВК] Режим звонков: $vkModeSummary", 1)
                 val savedAuthorized = if (authorizedVk) com.wdtt.plus.vk.VkAuthorizedGateway.state(appContext, authorizedProfile) else null
                 val targetHash = (if (savedAuthorized?.optBoolean("applied_now") == true) "" else if (activeHashIndex == 0) params.vkHashes else params.secondaryVkHash).ifBlank {
                     if (authorizedVk) com.wdtt.plus.vk.VkAuthorizedProtocol.links(savedAuthorized?.optJSONArray("profile_links")).joinToString(",") else ""
@@ -1957,7 +1965,7 @@ object TunnelManager {
                     clientId = params.customVkClientId,
                     clientSecret = params.customVkClientSecret
                 )
-                (if (authorizedVk) null else customVkCredentialsError(customCredentials))?.let { error ->
+                (if (authorizedVk || teamsMode) null else customVkCredentialsError(customCredentials))?.let { error ->
                     updateLog("custom_vk_credentials_error", "Ошибка: пользовательские реквизиты ВК не заполнены", 99, true)
                     setConnectionIssue(
                         "Не заполнены реквизиты ВК",
@@ -1975,7 +1983,7 @@ object TunnelManager {
                     .filter { it.isNotEmpty() }
                     .take(4)
 
-                if (hashList.isEmpty()) {
+                if (hashList.isEmpty() && !teamsMode) {
                     val title = "ВК-хеш не указан"
                     updateLog("hash_error", "Ошибка: Хеш не указан", 99, true)
                     setConnectionIssue(title, "Откройте настройку ВК-хешей и добавьте ссылку ВК-звонка или хеш после /join/.")
@@ -2063,7 +2071,7 @@ object TunnelManager {
                 )
                 
                 val hashMode = if (activeHashIndex == 0) "Основной" else "Запасной"
-                updateLog("config_info", "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers", 1)
+                updateLog("config_info", if (teamsMode) "[Без аккаунта] Потоков=$totalWorkers · ВК-хеши не используются" else "[$hashMode] Хешей=$hashCount, Потоков=$totalWorkers", 1)
 
                 val binaryPath = context.applicationInfo.nativeLibraryDir + "/libclient.so"
                 val binaryFile = File(binaryPath)
@@ -2135,11 +2143,11 @@ object TunnelManager {
                     restoreVkCallsPreflightCooldown(appContext),
                 )
                 val useVkCallsPreflight = shouldUseVkCallsPreflight(
-                    enabledByUser = params.vkCallsPreflight && !authorizedVk,
+                    enabledByUser = params.vkCallsPreflight && !authorizedVk && !teamsMode,
                     cooldownUntilMs = vkCallsPreflightCooldownUntilMs,
                 )
                 cmd.add("-vkcalls-preflight=$useVkCallsPreflight")
-                if (!authorizedVk && params.vkCallsPreflight && !useVkCallsPreflight) {
+                if (!teamsMode && !authorizedVk && params.vkCallsPreflight && !useVkCallsPreflight) {
                     val remainingSeconds = ((vkCallsPreflightCooldownUntilMs -
                         System.currentTimeMillis()).coerceAtLeast(0L) + 999L) / 1_000L
                     updateLog(
@@ -2232,7 +2240,7 @@ object TunnelManager {
                     // Each group keeps its assigned hash as primary. Every other
                     // configured hash remains an eligible reserve regardless of the
                     // selected worker count or the number of resulting groups.
-                    if (shouldUseHashFallback(hashCount)) {
+                    if (!teamsMode && shouldUseHashFallback(hashCount)) {
                         cmd.add("-hash-fallback=true")
                     }
                 }
@@ -2241,6 +2249,20 @@ object TunnelManager {
                 cmd.add(params.captchaMode)
 
                 if (authorizedVk) cmd.add("-vk-authorized=true")
+                val teamsAccess = if (teamsMode) try {
+                    TeamsGuestStorage.access(appContext, authorizedProfile.identity)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (_: Exception) {
+                    val failure = TeamsCredentialFailure("storage", "STORAGE")
+                    SupportConnectionHistory.teamsFailure(startedSupportAttempt, failure.stage, failure.code)
+                    updateLog("vk_teams_error", failure.log, 99, true)
+                    setConnectionIssue("Без аккаунта: не удалось подключиться", failure.message, kind = ConnectionIssueKind.VK_MODE_SETTINGS)
+                    closeWarpApiSshRelay()
+                    running.value = false
+                    currentParams = null
+                    return@launch
+                } else null
+                if (teamsMode) cmd.add("-vk-teams=true")
                 currentNativeHashes = hashList
                 val pb = ProcessBuilder(cmd)
                 pb.directory(context.filesDir)
@@ -2255,12 +2277,15 @@ object TunnelManager {
                 peerDnsWaitStartedAtMs = 0L
                 val startupLine = nativeClientStartupConfigLine(
                     NativeClientStartupSecrets(
-                        vkHashes = hashList.joinToString(","),
+                        vkHashes = if (teamsMode) "" else hashList.joinToString(","),
                         connectionPassword = params.connectionPassword,
-                        customVkClientId = if (params.customVkCredentialsEnabled) params.customVkClientId else "",
-                        customVkClientSecret = if (params.customVkCredentialsEnabled) params.customVkClientSecret else "",
+                        customVkClientId = if (!teamsMode && !authorizedVk && params.customVkCredentialsEnabled) params.customVkClientId else "",
+                        customVkClientSecret = if (!teamsMode && !authorizedVk && params.customVkCredentialsEnabled) params.customVkClientSecret else "",
                         socksUsername = if (params.socksAuthEnabled) params.socksUsername else "",
                         socksPassword = if (params.socksAuthEnabled) params.socksPassword else "",
+                        teamsStore = teamsAccess?.path.orEmpty(),
+                        teamsKey = teamsAccess?.key.orEmpty(),
+                        teamsRetryPending = allowTeamsPendingRetry && !isSwitching && !restoreSessionTraffic,
                     )
                 )
                 synchronized(processInputLock) {
@@ -2279,7 +2304,7 @@ object TunnelManager {
                     // Передаём сохранённое состояние после запуска процесса.
                     updateDeviceSleepTransportPolicy(force = true)
                 }
-                startConnectionMonitor(appContext, params)
+                startConnectionMonitor(appContext, params, teamsMode)
                 startWatchdog(appContext, params)
 
             } catch (e: Exception) {
@@ -2327,6 +2352,16 @@ object TunnelManager {
 
     fun noteAuthorizedVkEvent(code: String, affectsConnection: Boolean = true) {
         val message = if (code == "LINKS_SAVED") "Ссылки звонков сохранены в выбранном профиле." else com.wdtt.plus.vk.VkAuthorizedProtocol.message(code)
+        if (code in setOf("API_REFRESH_REQUIRED", "SESSION_EXPIRED")) {
+            // Web access may expire before saved Calls/TURN sessions. This is
+            // a failed individual request, not proof that the VPN has failed.
+            val warning = "Для одного из запросов нужен свежий доступ ВК. Работающие каналы VPN сохраняются. Откройте «Аккаунт и хеши», чтобы обновить доступ."
+            updateWarningLog("vk_authorized_$code", "[ВК Авторизация] $warning", 20)
+            if (affectsConnection && connectionIssue.value?.isError != true) {
+                setConnectionIssue("ВК: обновление доступа", warning, isError = false)
+            }
+            return
+        }
         updateLog("vk_authorized_$code", "[ВК Авторизация] $message", 20, code !in setOf("LINKS_SAVED", "MODE_ON", "MODE_OFF"))
         if (affectsConnection && code !in setOf("LINKS_SAVED", "MODE_ON", "MODE_OFF")) setConnectionIssue("ВК: требуется действие", message)
     }
@@ -2342,6 +2377,7 @@ object TunnelManager {
             var collectingConfig = false
             var guestAccessRejected = false
             var sawActiveChannel = false
+            val teamsIssues = mutableMapOf<Int, ConnectionIssue>()
             val configBuilder = StringBuilder()
 
             try {
@@ -2351,6 +2387,27 @@ object TunnelManager {
                     // Output buffered by a process that has just been replaced must
                     // not poison the recovery state of the new transport generation.
                     if (!isActive || process !== observedProcess) return@forEachLine
+                    if (line.startsWith("TEAMS_READY|")) {
+                        val group = parseTeamsReadyGroup(line) ?: return@forEachLine
+                        val resolved = teamsIssues.remove(group)
+                        if (resolved != null && connectionIssue.value === resolved) connectionIssue.value = teamsIssues.values.lastOrNull()
+                        return@forEachLine
+                    }
+                    if (line.startsWith("TEAMS_ERROR|") || line.startsWith("TEAMS_RETRY|")) {
+                        val failure = parseTeamsCredentialFailure(line) ?: return@forEachLine
+                        SupportConnectionHistory.teamsFailure(observedSupportAttempt, failure.stage, failure.code)
+                        if (failure.retrying) updateWarningLog("vk_teams_retry", failure.log, 99)
+                        else updateLog("vk_teams_error", failure.log, 99, true)
+                        setConnectionIssue(
+                            if (failure.retrying) "Без аккаунта: ожидание ВК Teams" else "Без аккаунта: не удалось получить доступ",
+                            failure.message, isError = !failure.retrying, kind = ConnectionIssueKind.VK_MODE_SETTINGS,
+                        )
+                        connectionIssue.value?.let { teamsIssues[failure.group] = it }
+                        // The native client owns retry/terminal startup decisions.
+                        // A zero worker snapshot is normal during sleep or handover.
+                        if (!failure.retrying && !sawActiveChannel) guestAccessRejected = true
+                        return@forEachLine
+                    }
                     if (line.startsWith("VK_AUTH_REQUEST|")) {
                         val authContext = lastContext
                         if (authContext != null && observedProfile != null) scope.launch {
@@ -3125,7 +3182,7 @@ object TunnelManager {
                                 lineTrim.contains("Throttling", true) ->
                                     updateLog("vk_credentials_throttle", "[ВК] Безопасная пауза между запросами к ВК", 20, false)
                                 lineTrim.contains("Credentials cache invalidated", true) ->
-                                    updateLog("vk_credentials_refresh", "[ВК] TURN-данные устарели — получаем свежие", 5, false)
+                                    updateLog("vk_credentials_refresh", "[ВК] Кеш TURN-данных сброшен — получаем новые", 5, false)
                                 lineTrim.contains("Multiple auth errors", true) ->
                                     updateWarningLog(
                                         "vk_credentials_refresh_after_auth",
@@ -3562,9 +3619,10 @@ object TunnelManager {
         }
     }
 
-    private fun startConnectionMonitor(context: Context, params: TunnelParams) {
+    private fun startConnectionMonitor(context: Context, params: TunnelParams, teamsMode: Boolean) {
         connectionRecoveryJob?.cancel()
-                val observedProcess = process ?: return
+        val observedProcess = process ?: return
+        val (firstHost, secondHost) = connectionReachabilityHosts(teamsMode)
         connectionRecoveryJob = scope.launch(Dispatchers.IO) {
             var reachability = ConnectionReachability()
             var lastCheck = 0L
@@ -3589,8 +3647,8 @@ object TunnelManager {
                     (!baselineChecked || activeWorkers.value == 0) && now - lastCheck >= 30_000L
                 ) {
                     lastCheck = now
-                    val first = ConnectionNetwork.reachable(network, "vk.com")
-                    val second = ConnectionNetwork.reachable(network, "max.ru")
+                    val first = ConnectionNetwork.reachable(network, firstHost)
+                    val second = ConnectionNetwork.reachable(network, secondHost)
                     if (process !== observedProcess || key != ConnectionNetwork.cacheKey(context, params) ||
                         availabilityGeneration != underlyingNetworkAvailabilityGeneration
                     ) continue

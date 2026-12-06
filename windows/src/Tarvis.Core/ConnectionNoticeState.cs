@@ -50,6 +50,13 @@ public sealed class ConnectionNoticeState
             lastTraffic = ""; ownsMessage = false; return new(TrafficAvailability.Message("available")!);
         }
         if (value.TrafficStatus.Length == 0) lastTraffic = "";
+        if (TeamsDiagnostics.Current(value) is { } teams)
+        {
+            string key = $"teams:{value.InstanceId}:{value.Generation}:{teams.Group}:{teams.Stage}:{teams.Code}:{teams.Retrying}";
+            if (lastIssue == key) return null;
+            lastIssue = key; ownsMessage = true;
+            return new(TeamsDiagnostics.Message(teams), "warning", "vk_teams_" + teams.Code);
+        }
         if (!ok || value.PendingCaptchas > 0 || value.State is "error" or "user_interaction_required" or "vpn_conflict")
         {
             string vkIssue = VkConnectionIssue.FromSnapshot(value);

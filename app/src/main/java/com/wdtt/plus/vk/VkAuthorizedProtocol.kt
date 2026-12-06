@@ -106,7 +106,26 @@ internal object VkAuthorizedProtocol {
         else (API + method + "?client_id=51542479") to (fields + ("v" to API_VERSION))
     }
     fun loginTimingSummary(timing: JSONObject): String? {
-        if (!timing.has("session_saved")) return null
+        if (!timing.has("session_saved")) {
+            if (!timing.has("failed_at")) return null
+            val stages = listOf(
+                "network_ready" to "сеть подготовлена",
+                "navigation_started" to "страница открывается",
+                "return_started" to "возврат после входа",
+                "return_ready" to "страница возврата готова",
+                "script_injected" to "скрипт передан в WebView",
+                "capture_started" to "скрипт на странице запущен",
+                "site_ready" to "страница готова к получению сессии",
+                "session_reply" to "ответ страницы получен",
+                "identity_verified" to "профиль проверен",
+            )
+            val stage = stages.lastOrNull { timing.has(it.first) }
+            val waiting = (timing.optLong("failed_at") - (stage?.let { timing.optLong(it.first) } ?: 0L))
+                .coerceIn(0L, 600_000L)
+            val code = loginFailureCode(timing.optString("failure"))
+            return "[ВК] ${if (code == "CANCELLED") "Вход отменён" else "Вход не завершён"}: $code; " +
+                "последний этап: ${stage?.second ?: "подготовка входа"}; после этапа: $waiting мс."
+        }
         val start = timing.optLong("return_started", timing.optLong("capture_started"))
         fun elapsed(end: String, from: Long) = (timing.optLong(end) - from).coerceIn(0L, 600_000L)
         return "[ВК] Завершение входа: ${elapsed("session_saved", start)} мс; " +
@@ -114,6 +133,19 @@ internal object VkAuthorizedProtocol {
             "токен: ${elapsed("session_reply", timing.optLong("site_ready"))} мс; " +
             "проверка профиля: ${elapsed("identity_verified", timing.optLong("session_reply"))} мс."
     }
+
+    fun recordLoginFailure(timing: JSONObject, code: String, elapsedMs: Long) {
+        timing.put("failure", loginFailureCode(code)).put("failed_at", elapsedMs.coerceIn(0L, 600_000L))
+    }
+
+    private fun loginFailureCode(code: String): String = code.takeIf {
+        it in setOf("CANCELLED", "WEBVIEW_REQUIRED", "LOGIN_REQUIRED", "WEB_LOGIN_REQUIRED", "WEB_PROTOCOL",
+            "WEB_SESSION_TIMEOUT", "WEB_NETWORK", "WEB_HTTP", "WEB_RENDER", "WEB_RENDER_KILLED", "WEB_RENDER_CRASH",
+            "NETWORK_REQUIRED", "NETWORK_BLOCKED", "NETWORK_DNS", "NETWORK_CHANGED", "NETWORK", "TIMEOUT", "TLS",
+            "SESSION_EXPIRED", "API_REFRESH_REQUIRED", "ACCOUNT_CHANGED", "ACCOUNT_RESTRICTED", "CAPTCHA_REQUIRED",
+            "CAPTCHA_UNAVAILABLE", "LIMITED", "LOGOUT_PENDING", "VK_RESPONSE") ||
+            it.matches(Regex("(?:VK|HTTP)_[0-9]{1,6}"))
+    } ?: "VK_RESPONSE"
     fun definitiveCreationRejection(code: String): Boolean = (code.matches(Regex("VK_[0-9]+")) &&
         code !in setOf("VK_1", "VK_10", "VK_13", "VK_36")) ||
         code in setOf("SDK_10", "CAPTCHA_REQUIRED", "LIMITED", "SESSION_EXPIRED", "API_REFRESH_REQUIRED", "ACCOUNT_RESTRICTED", "CALL_UNAVAILABLE")

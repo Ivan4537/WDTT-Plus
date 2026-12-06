@@ -26,7 +26,7 @@ internal sealed partial class MainWindow
         var panel = new StackPanel { Spacing = 10 };
         panel.Children.Add(Paragraph("QR содержит пароль и VK-хеши. Показывайте его только получателю."));
         if (ConnectionLink.Parse(link, allowMissingHashes: true).Hashes.Length == 0)
-            panel.Children.Add(Paragraph("VK-хеши ещё не заданы. Получатель сможет добавить подключение и заполнить хеши перед первым включением VPN."));
+            panel.Children.Add(Paragraph("В режиме «Без аккаунта» ВК-хеши не нужны. Получатель сможет подключиться после добавления профиля; другие режимы настраиваются отдельно."));
         var image = new Image(); SetQrArtwork(image, artwork);
         panel.Children.Add(QrPreview(image));
         var dialog = Dialog("QR-код подключения", new ScrollViewer { Content = panel, MaxHeight = 540, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled }, "Сохранить изображение", preferredWidth: 520);

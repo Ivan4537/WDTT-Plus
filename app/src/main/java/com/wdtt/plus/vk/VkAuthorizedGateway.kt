@@ -151,11 +151,12 @@ object VkAuthorizedGateway {
             // Only bounded timings/codes enter the ordinary diagnostic log. No
             // account identity, token, cookie, hash or provider response is copied.
             val timing = result.optJSONObject("login_timing") ?: JSONObject()
+            val loginSummary = VkAuthorizedProtocol.loginTimingSummary(timing)
             val creation = result.optJSONObject("last_creation") ?: JSONObject()
-            val signature = "${timing.optLong("at")}:${creation.optLong("at")}:${creation.optInt("error") }"
+            val signature = "${timing.optLong("at")}:$loginSummary:${creation.optLong("at")}:${creation.optInt("error") }"
             if (lastDiagnostics[profile.identity] != signature) {
                 lastDiagnostics[profile.identity] = signature
-                VkAuthorizedProtocol.loginTimingSummary(timing)?.let {
+                loginSummary?.let {
                     TunnelManager.noteSystemLifecycleEvent("vk_login_timing_${profile.index}", it)
                 }
                 val oldCode = creation.optInt("error").takeIf { it > 0 }?.let { "VK_$it" }.orEmpty()

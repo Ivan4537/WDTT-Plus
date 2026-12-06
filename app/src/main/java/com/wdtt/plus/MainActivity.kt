@@ -890,7 +890,7 @@ class MainActivity : ComponentActivity() {
                                 ?.hashes
                                 .isNullOrBlank()
                         ) {
-                            append(" Добавьте свой ВК-хеш перед запуском соединения.")
+                            append(" Выберите «Без аккаунта» либо добавьте ВК-хеши для другого режима.")
                         }
                     }
                 }
@@ -2510,6 +2510,9 @@ private fun WdttConnectActivationDialog(
     var unavailableAutoMessage by rememberSaveable { mutableStateOf<String?>(null) }
     val selectedProfile = (flow as? WdttConnectFlow.SelectHashes)?.profile
     var activationAccountMode by remember(selectedProfile) { mutableStateOf<Boolean?>(null) }
+    val activationTeamsMode by remember(selectedProfile) {
+        selectedProfile?.let(settingsStore::teamsEnabledForProfile) ?: kotlinx.coroutines.flow.flowOf(false)
+    }.collectAsStateWithLifecycle(initialValue = false)
     val existingHashes by remember(selectedProfile) {
         selectedProfile?.let(settingsStore::vkHashesForProfile) ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -2633,7 +2636,7 @@ private fun WdttConnectActivationDialog(
                             Text(reason)
                             Text(
                                 "Это ограничение относится только к автоматическому получению " +
-                                    "ВК-хешей. Сам профиль можно добавить и заполнить вручную.",
+                                    "ВК-хешей. Сам профиль можно добавить: выберите «Без аккаунта» либо заполните хеши вручную для другого режима.",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 style = MaterialTheme.typography.bodySmall,
                             )
@@ -2641,64 +2644,69 @@ private fun WdttConnectActivationDialog(
                     }
                     is WdttConnectFlow.SelectHashes -> {
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text("Выберите режим и добавьте ВК-хеши профиля.")
+                            Text(if (activationTeamsMode) "Для выбранного режима вход и ВК-хеши не нужны. Можно завершить настройку."
+                                else "Выберите режим ВК. Для режимов «Анонимно» и «С аккаунтом» добавьте ВК-хеши профиля.")
                             com.wdtt.plus.ui.VkAuthorizedSettings(
                                 settingsStore, state.profile, tunnelRunning, existingHashes,
                                 onModeChanged = { activationAccountMode = it },
                                 onHashesApplied = onDismiss,
+                                initialTeamsMode = activationTeamsMode,
+                                initialAccountMode = activationAccountMode,
                             )
-                            if (existingHashes.isNotEmpty()) Text(
-                                "Добавлено ВК-хешей: ${existingHashes.size}. Можно завершить настройку.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            if (state.access.exchange.actionAvailable) {
-                                HashMethodRow(
-                                    title = localizeVkUiText(state.access.exchange.label.ifBlank {
-                                        "Получить сохранённые данные"
-                                    }),
-                                    body = localizeVkUiText(state.access.exchange.message.ifBlank {
-                                        "Добавить данные, сохранённые для этого профиля"
-                                    }),
-                                    onHelp = { helpMethod = "restore" },
-                                    onClick = {
-                                        onRestoreSavedHashes(state.profile, state.access)
-                                    }
+                            if (!activationTeamsMode) {
+                                if (existingHashes.isNotEmpty()) Text(
+                                    "Добавлено ВК-хешей: ${existingHashes.size}. Можно завершить настройку.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                            }
-                            if (activationAccountMode == false) HashMethodRow(
-                                title = "Получить новые хеши автоматически",
-                                body = if (state.continuation.available) {
-                                    "Создать новые ссылки. Вход для звонков настраивается отдельно выше."
-                                } else {
-                                    "Недоступно — нажмите, чтобы узнать, что делать"
-                                },
-                                onHelp = { helpMethod = "auto" },
-                                onClick = {
-                                    if (state.continuation.available) {
-                                        onStartExternalAction(state.profile, state.continuation)
+                                if (state.access.exchange.actionAvailable) {
+                                    HashMethodRow(
+                                        title = localizeVkUiText(state.access.exchange.label.ifBlank {
+                                            "Получить сохранённые данные"
+                                        }),
+                                        body = localizeVkUiText(state.access.exchange.message.ifBlank {
+                                            "Добавить данные, сохранённые для этого профиля"
+                                        }),
+                                        onHelp = { helpMethod = "restore" },
+                                        onClick = {
+                                            onRestoreSavedHashes(state.profile, state.access)
+                                        }
+                                    )
+                                }
+                                if (activationAccountMode == false) HashMethodRow(
+                                    title = "Получить новые хеши автоматически",
+                                    body = if (state.continuation.available) {
+                                        "Создать новые ссылки. Вход для звонков настраивается отдельно выше."
                                     } else {
-                                        unavailableAutoMessage = state.continuation.message.ifBlank {
-                                            "Автоматическое получение сейчас недоступно."
+                                        "Недоступно — нажмите, чтобы узнать, что делать"
+                                    },
+                                    onHelp = { helpMethod = "auto" },
+                                    onClick = {
+                                        if (state.continuation.available) {
+                                            onStartExternalAction(state.profile, state.continuation)
+                                        } else {
+                                            unavailableAutoMessage = state.continuation.message.ifBlank {
+                                                "Автоматическое получение сейчас недоступно."
+                                            }
                                         }
                                     }
-                                }
-                            )
-                            HashMethodRow(
-                                title = "Заполнить вручную",
-                                body = "Вставить существующие хеши без создания звонков.",
-                                onHelp = { helpMethod = "manual" },
-                                onClick = { selectedHashMethod = "manual" }
-                            )
-                            if (selectedHashMethod == "manual") {
-                                OutlinedTextField(
-                                    value = manualHashes,
-                                    onValueChange = { manualHashes = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    label = { Text("ВК-хеши или ссылки") },
-                                    minLines = 2,
-                                    maxLines = 4
                                 )
+                                HashMethodRow(
+                                    title = "Заполнить вручную",
+                                    body = "Вставить существующие хеши без создания звонков.",
+                                    onHelp = { helpMethod = "manual" },
+                                    onClick = { selectedHashMethod = "manual" }
+                                )
+                                if (selectedHashMethod == "manual") {
+                                    OutlinedTextField(
+                                        value = manualHashes,
+                                        onValueChange = { manualHashes = it },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        label = { Text("ВК-хеши или ссылки") },
+                                        minLines = 2,
+                                        maxLines = 4
+                                    )
+                                }
                             }
                         }
                     }
@@ -2732,7 +2740,7 @@ private fun WdttConnectActivationDialog(
                     }
                 }
                 is WdttConnectFlow.SelectHashes -> {
-                    if (selectedHashMethod == "manual") {
+                    if (!activationTeamsMode && selectedHashMethod == "manual") {
                         TextButton(
                             enabled = manualHashes.isNotBlank(),
                             onClick = { onSaveManualHashes(flow.profile, manualHashes) }
@@ -2783,8 +2791,8 @@ private fun WdttConnectActivationDialog(
                     }
                 }
                 is WdttConnectFlow.SelectHashes -> {
-                    TextButton(onClick = if (existingHashes.isNotEmpty()) onDismiss else onSkipHashes) {
-                        Text(if (existingHashes.isNotEmpty()) "Готово" else "Пропустить")
+                    TextButton(onClick = if (activationTeamsMode || existingHashes.isNotEmpty()) onDismiss else onSkipHashes) {
+                        Text(if (activationTeamsMode || existingHashes.isNotEmpty()) "Готово" else "Пропустить")
                     }
                 }
                 is WdttConnectFlow.Failed -> {
@@ -2849,7 +2857,7 @@ private fun WdttConnectActivationDialog(
             title = { Text("Автоматическое получение недоступно") },
             text = {
                 Text(
-                    "$message\n\nСейчас можно заполнить ВК-хеши вручную или пропустить этот шаг."
+                    "$message\n\nМожно выбрать «Без аккаунта», заполнить ВК-хеши вручную для другого режима или пропустить этот шаг."
                 )
             },
             confirmButton = {

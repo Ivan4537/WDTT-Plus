@@ -96,6 +96,7 @@ import com.wdtt.plus.DeviceCheckSeverity
 import com.wdtt.plus.DeviceCompatibilityReport
 import com.wdtt.plus.ServerAdminClient
 import com.wdtt.plus.buildSshExecStdinPlan
+import com.wdtt.plus.buildAdminRootStdinExecPlan
 import com.wdtt.plus.friendlyAdminSudoError
 import com.wdtt.plus.ServerAdminProfileInfo
 import com.wdtt.plus.ServerAdminTarget
@@ -6414,7 +6415,7 @@ internal fun serverDiagnosticsScript(
     }
     wdtt_diag_missing_installable_tools() {
       missing_tools=""
-      for tool in bash curl ip ss iptables nft wg wg-quick free df sha256sum; do
+      for tool in bash curl ip ss free df sha256sum; do
         if ! wdtt_diag_cmd "${'$'}tool"; then
           missing_tools="${'$'}missing_tools ${'$'}tool"
         fi
@@ -6625,9 +6626,10 @@ internal fun serverDiagnosticsScript(
       wdtt_diag_emit "OK" "Пакетный менеджер" "${'$'}PKG_MANAGER" "Будет использоваться для установки curl, WireGuard tools, iproute/iptables и других зависимостей, если они отсутствуют." ""
     fi
 
+    OUT_MODE="${'$'}(wdtt_diag_outbound_mode)"
     MISSING_BEFORE="${'$'}(wdtt_diag_missing_installable_tools)"
     if [ "${'$'}PKG_MANAGER" = "не найден" ]; then
-      wdtt_diag_emit "WARNING" "Подготовка диагностики" "пакетный менеджер не найден" "Не удалось автоматически доустановить диагностические инструменты. До установки отсутствовали:${'$'}{MISSING_BEFORE:- нет}." "На нестандартной ОС установите недостающие утилиты вручную или используйте поддерживаемый пакетный менеджер."
+      wdtt_diag_emit "INFO" "Подготовка диагностики" "пакетный менеджер не найден" "Диагностика не устанавливает пакеты. Отсутствующие диагностические инструменты:${'$'}{MISSING_BEFORE:- нет}." "Если нужны недостающие инструменты, установите их вручную."
     elif [ -z "${'$'}MISSING_BEFORE" ]; then
       wdtt_diag_emit "OK" "Подготовка диагностики" "доустановка не нужна" "Все основные диагностические инструменты уже доступны." ""
     else
@@ -6636,7 +6638,7 @@ internal fun serverDiagnosticsScript(
 
     TOOLS=""
     MISSING=""
-    for tool in bash sh curl ip ss wg wg-quick iptables nft systemctl awk sed grep sha256sum; do
+    for tool in bash sh curl ip ss systemctl awk sed grep sha256sum; do
       if wdtt_diag_cmd "${'$'}tool"; then
         TOOLS="${'$'}TOOLS ${'$'}tool"
       else
@@ -6665,12 +6667,8 @@ internal fun serverDiagnosticsScript(
     fi
     WG_KERNEL="${'$'}(wdtt_diag_wireguard_kernel)"
     WG_KERNEL_CODE="${'$'}?"
-    if [ "${'$'}WG_KERNEL_CODE" != "0" ]; then
-      STACK_SEVERITY="WARNING"
-      STACK_STATUS="есть ограничения"
-    fi
     STACK_DETAILS="TUN: ${'$'}TUN_STATE. net.ipv4.ip_forward=${'$'}{IP_FORWARD:-не прочитано}. ${'$'}WG_KERNEL. wg: ${'$'}(wdtt_diag_cmd wg && echo есть || echo нет), wg-quick: ${'$'}(wdtt_diag_cmd wg-quick && echo есть || echo нет)."
-    wdtt_diag_emit "${'$'}STACK_SEVERITY" "Сетевой стек TARVIS" "${'$'}STACK_STATUS" "${'$'}STACK_DETAILS" "Для TARVIS и режимов выхода нужны TUN, маршрутизация IPv4 и рабочий WireGuard-стек. На VPS с урезанным ядром WARP/VPN-выход может не подняться."
+    wdtt_diag_emit "${'$'}STACK_SEVERITY" "Сетевой стек TARVIS" "${'$'}STACK_STATUS" "${'$'}STACK_DETAILS Основной сервер использует встроенную реализацию WireGuard." "Для основного сервера нужны TUN и маршрутизация IPv4. Модуль WireGuard ядра и wg/wg-quick проверяются отдельно для дополнительного WireGuard/WARP-выхода."
 
     MEM_INFO=""
     if wdtt_diag_cmd free; then
@@ -6686,13 +6684,8 @@ internal fun serverDiagnosticsScript(
     fi
     wdtt_diag_emit "INFO" "Диск" "${'$'}{DISK_INFO:-не удалось прочитать}" "Для установки нужны место под бинарник сервера, временные файлы, WireGuard/WARP-профили и журналы systemd." ""
 
-    OUT_MODE="${'$'}(wdtt_diag_outbound_mode)"
     WDTT_SERVICE_FOR_ROUTING="${'$'}(wdtt_diag_service_state wdtt.service)"
     FIREWALL_DETAILS=""
-    NAT_RULES=0
-    DIRECT_NAT_ACTIVE=0
-    WG_NAT_ACTIVE=0
-    WG_POLICY_RULE_ACTIVE=0
     WG_DEFAULT_ROUTE_ACTIVE=0
     WG_INTERFACE_ACTIVE=0
     WG_SERVICE_ACTIVE=0
@@ -6734,23 +6727,21 @@ internal fun serverDiagnosticsScript(
     TUN_INTERFACE="${'$'}(cat /etc/wdtt-plus/tun-exit/interface 2>/dev/null | head -n 1)"
     TUN_INTERFACE_ACTIVE=0
     TUN_SERVICE_ACTIVE=0
-    TUN_POLICY_RULE_ACTIVE=0
     TUN_DEFAULT_ROUTE_ACTIVE=0
     TUN_FAIL_CLOSED_ACTIVE=0
     TUN_FORWARD_RULES_ACTIVE=0
     TUN_IP_FORWARD_ACTIVE=0
     [ "${'$'}(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = "1" ] && TUN_IP_FORWARD_ACTIVE=1
+    ${serverRoutingSnapshotScript().replace("\n", "\n    ")}
     if wdtt_diag_cmd iptables; then
-      NAT_RULES="${'$'}(iptables -t nat -S 2>/dev/null | grep -c 'WDTT\\|wdtt\\|MASQUERADE' 2>/dev/null)"
       FIREWALL_DETAILS="iptables найден; NAT-правил TARVIS/MASQUERADE: ${'$'}NAT_RULES."
       FIREWALL_SEVERITY="OK"
       FIREWALL_STATUS="iptables доступен"
-      iptables -t nat -S POSTROUTING 2>/dev/null |
-        grep -q -- '--comment WDTT_MANAGED .*MASQUERADE' &&
-        DIRECT_NAT_ACTIVE=1
-      iptables -t nat -S POSTROUTING 2>/dev/null |
-        grep -q -- "-o wg-wdtt-exit .*--comment WDTT_EXIT .*MASQUERADE" &&
-        WG_NAT_ACTIVE=1
+      if [ "${'$'}IPTABLES_NAT_CHECKED" != "1" ]; then
+        FIREWALL_SEVERITY="WARNING"
+        FIREWALL_STATUS="NAT не проверен"
+        FIREWALL_DETAILS="${'$'}FIREWALL_DETAILS Не удалось прочитать правила iptables; отсутствие NAT не установлено."
+      fi
       iptables -t nat -C PREROUTING -i wdtt0 -p tcp -j WDTT_PROXY_OUT 2>/dev/null &&
         EXTERNAL_PROXY_ROUTE_ACTIVE=1
       iptables -t nat -S WDTT_PROXY_OUT 2>/dev/null |
@@ -6766,22 +6757,23 @@ internal fun serverDiagnosticsScript(
       FIREWALL_STATUS="не найден"
     fi
     if wdtt_diag_cmd ip; then
-      RULES="${'$'}(ip rule show 2>/dev/null | grep -c 'lookup 100\\|from .* table 100' 2>/dev/null)"
-      ROUTE100="${'$'}(ip route show table 100 2>/dev/null | head -n 2 | tr '\n' '; ')"
+      ROUTE100_SNAPSHOT="${'$'}(ip route show table 100 2>/dev/null)"
+      ROUTE100_CODE="${'$'}?"
+      ROUTE100="${'$'}(printf '%s\n' "${'$'}ROUTE100_SNAPSHOT" | head -n 2 | tr '\n' '; ')"
+      [ "${'$'}ROUTE100_CODE" = "0" ] || ROUTE100="не удалось проверить"
       FIREWALL_DETAILS="${'$'}FIREWALL_DETAILS Policy routing table 100 rules: ${'$'}RULES. table 100: ${'$'}{ROUTE100:-пусто}."
-      ip rule show 2>/dev/null |
-        grep -Eq 'from [^ ]+ lookup 100([[:space:]]|${'$'})|from [^ ]+ lookup wdtt-exit([[:space:]]|${'$'})|from [^ ]+ table 100([[:space:]]|${'$'})' &&
-        WG_POLICY_RULE_ACTIVE=1
-      ip route show table 100 2>/dev/null |
-        grep -Eq '^default([[:space:]].*)? dev wg-wdtt-exit([[:space:]]|${'$'})' &&
-        WG_DEFAULT_ROUTE_ACTIVE=1
+      if [ "${'$'}ROUTE100_CODE" = "0" ]; then
+        printf '%s\n' "${'$'}ROUTE100_SNAPSHOT" |
+          grep -Eq '^default([[:space:]].*)? dev wg-wdtt-exit([[:space:]]|${'$'})' &&
+          WG_DEFAULT_ROUTE_ACTIVE=1
+      else
+        WG_DEFAULT_ROUTE_ACTIVE=unknown
+      fi
       ip link show dev wg-wdtt-exit >/dev/null 2>&1 && WG_INTERFACE_ACTIVE=1
       if [ -n "${'$'}TUN_INTERFACE" ] &&
          ip -o link show dev "${'$'}TUN_INTERFACE" 2>/dev/null | grep -q '<[^>]*UP[,>]'; then
         TUN_INTERFACE_ACTIVE=1
       fi
-      ip rule show 2>/dev/null | grep -Eq 'from [^ ]+ lookup 110([[:space:]]|${'$'})' &&
-        TUN_POLICY_RULE_ACTIVE=1
       if [ -n "${'$'}TUN_INTERFACE" ] &&
          ip route show table 110 2>/dev/null |
            grep -Eq "^default([[:space:]].*)? dev ${'$'}TUN_INTERFACE([[:space:]]|${'$'})"; then
@@ -6815,9 +6807,17 @@ internal fun serverDiagnosticsScript(
            [ "${'$'}WG_EXIT_PROBE_CODE" = "0" ]; then
           FIREWALL_SEVERITY="OK"
           FIREWALL_STATUS="WireGuard-выход исправен"
-        else
+        elif [ "${'$'}WG_INTERFACE_ACTIVE" = "0" ] ||
+             [ "${'$'}WG_SERVICE_ACTIVE" = "0" ] ||
+             [ "${'$'}WG_POLICY_RULE_ACTIVE" = "0" ] ||
+             [ "${'$'}WG_DEFAULT_ROUTE_ACTIVE" = "0" ] ||
+             [ "${'$'}WG_NAT_ACTIVE" = "0" ] ||
+             [ "${'$'}WG_EXIT_PROBE_CODE" = "1" ]; then
           FIREWALL_SEVERITY="ERROR"
           FIREWALL_STATUS="WireGuard-выход запущен не полностью"
+        else
+          FIREWALL_SEVERITY="WARNING"
+          FIREWALL_STATUS="WireGuard-выход проверен частично"
         fi
         ;;
       tun_interface)
@@ -6855,7 +6855,10 @@ internal fun serverDiagnosticsScript(
         fi
         ;;
       direct|"")
-        if [ "${'$'}WDTT_SERVICE_FOR_ROUTING" = "active" ] && [ "${'$'}DIRECT_NAT_ACTIVE" != "1" ]; then
+        if [ "${'$'}WDTT_SERVICE_FOR_ROUTING" = "active" ] && [ "${'$'}IPTABLES_NAT_CHECKED" != "1" ]; then
+          FIREWALL_SEVERITY="WARNING"
+          FIREWALL_STATUS="NAT прямого выхода не проверен"
+        elif [ "${'$'}WDTT_SERVICE_FOR_ROUTING" = "active" ] && [ "${'$'}DIRECT_NAT_ACTIVE" != "1" ]; then
           FIREWALL_SEVERITY="ERROR"
           FIREWALL_STATUS="NAT прямого выхода отсутствует"
         elif [ "${'$'}WDTT_SERVICE_FOR_ROUTING" = "active" ]; then
@@ -6893,6 +6896,13 @@ internal fun serverDiagnosticsScript(
          { [ "${'$'}TUN_POLICY_RULE_ACTIVE" = "1" ] || [ "${'$'}TUN_DEFAULT_ROUTE_ACTIVE" = "1" ] || [ "${'$'}TUN_FORWARD_RULES_ACTIVE" = "1" ]; }; then
       FIREWALL_SEVERITY="ERROR"
       FIREWALL_STATUS="остались компоненты TUN-выхода"
+    fi
+    if [ "${'$'}IP_RULES_CHECKED" != "1" ]; then
+      FIREWALL_DETAILS="${'$'}FIREWALL_DETAILS Правила policy routing не удалось проверить."
+      if [ "${'$'}FIREWALL_SEVERITY" = "OK" ]; then
+        FIREWALL_SEVERITY="WARNING"
+        FIREWALL_STATUS="маршрутизация проверена частично"
+      fi
     fi
     wdtt_diag_emit "${'$'}FIREWALL_SEVERITY" "Маршрутизация и NAT" "${'$'}FIREWALL_STATUS" "${'$'}FIREWALL_DETAILS" "Для WARP/VPN нужны активные интерфейс и служба, правило ip rule, маршрут таблицы 100, NAT WDTT_EXIT и успешный HTTPS-выход. Для существующего TUN нужны интерфейс, служба TARVIS, таблица 110, помеченные FORWARD-правила и успешный HTTPS-выход. Для внешнего TCP-прокси нужны активные redsocks, автозапуск, локальный порт и оба правила перенаправления. Откройте выбранный режим в «Выходной IP и прокси» и повторите включение."
 
@@ -7026,6 +7036,8 @@ internal fun serverDiagnosticsScript(
     fi
     wdtt_diag_emit "${'$'}PORT_EXPECT_SEVERITY" "Порты активного профиля" "${'$'}PORT_EXPECT_STATUS" "${'$'}PORT_EXPECT_DETAILS" "Если порты не совпадают, выполните установку/обновление с сохранением данных или проверьте ручные порты в параметрах сервера."
 
+    ${serverHandshakeDiagnosticsScript().replace("\n", "\n    ")}
+
     LISTEN_INFO=""
     if wdtt_diag_cmd ss; then
       LISTEN_INFO="${'$'}(ss -lntu 2>/dev/null | awk 'NR>1 && (${'$'}5 ~ /:(22|56000|56001|9000|1080|12345|51820)${'$'}/) {printf "%s %s; ", ${'$'}1, ${'$'}5}' | head -c 600)"
@@ -7037,7 +7049,7 @@ internal fun serverDiagnosticsScript(
     if wdtt_diag_cmd wg; then
       WG_IFACES="${'$'}(wg show interfaces 2>/dev/null)"
     fi
-    wdtt_diag_emit "INFO" "WireGuard" "${'$'}WG_TOOLS" "Интерфейсы wg: ${'$'}{WG_IFACES:-нет или недоступно}. /etc/wireguard/wg-wdtt-exit.conf: ${'$'}(wdtt_diag_file_state /etc/wireguard/wg-wdtt-exit.conf)." "PrivateKey и содержимое конфигов не читаются."
+    ${serverWireGuardToolsDiagnosticScript().replace("\n", "\n    ")}
 
     WG_EXIT="${'$'}(wdtt_diag_service_state wdtt-wg-exit.service)"
     WARP_TIMER="${'$'}(wdtt_diag_service_state wdtt-warp-watchdog.timer)"
@@ -7110,47 +7122,51 @@ internal fun serverDiagnosticsScript(
       wdtt_diag_emit "INFO" "Telegram API" "не проверен как обязательный" "api.telegram.org не отвечает: ${'$'}TG_HTTP. Бот на сервере не выглядит настроенным, поэтому это не мешает основному туннелю." ""
     fi
 
-    WARP_WARN=0
-    WARP_DETAILS=""
-    WARP_API_HTTP="${'$'}(wdtt_diag_http_probe https://api.cloudflareclient.com/)"; WARP_API_HTTP_CODE="${'$'}?"
-    [ "${'$'}WARP_API_HTTP_CODE" = "0" ] || WARP_WARN=1
-    WARP_DETAILS="${'$'}WARP_DETAILS регистрация api.cloudflareclient.com: ${'$'}WARP_API_HTTP;"
-    CF_TRACE="${'$'}(curl -4fsS --connect-timeout 3 --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
-    if [ -n "${'$'}CF_TRACE" ]; then
-      CF_WARP="${'$'}(printf '%s\n' "${'$'}CF_TRACE" | sed -n 's/^warp=//p' | head -n 1)"
-      CF_COLO="${'$'}(printf '%s\n' "${'$'}CF_TRACE" | sed -n 's/^colo=//p' | head -n 1)"
-      WARP_DETAILS="${'$'}WARP_DETAILS Cloudflare trace доступен: warp=${'$'}{CF_WARP:-не указано}, colo=${'$'}{CF_COLO:-не указано};"
+    if [ "${'$'}OUT_MODE" = "warp_free" ]; then
+      WARP_WARN=0
+      WARP_DETAILS=""
+      WARP_API_HTTP="${'$'}(wdtt_diag_http_probe https://api.cloudflareclient.com/)"; WARP_API_HTTP_CODE="${'$'}?"
+      [ "${'$'}WARP_API_HTTP_CODE" = "0" ] || WARP_WARN=1
+      WARP_DETAILS="${'$'}WARP_DETAILS регистрация api.cloudflareclient.com: ${'$'}WARP_API_HTTP;"
+      CF_TRACE="${'$'}(curl -4fsS --connect-timeout 3 --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
+      if [ -n "${'$'}CF_TRACE" ]; then
+        CF_WARP="${'$'}(printf '%s\n' "${'$'}CF_TRACE" | sed -n 's/^warp=//p' | head -n 1)"
+        CF_COLO="${'$'}(printf '%s\n' "${'$'}CF_TRACE" | sed -n 's/^colo=//p' | head -n 1)"
+        WARP_DETAILS="${'$'}WARP_DETAILS Cloudflare trace доступен: warp=${'$'}{CF_WARP:-не указано}, colo=${'$'}{CF_COLO:-не указано};"
+      else
+        WARP_WARN=1
+        WARP_DETAILS="${'$'}WARP_DETAILS Cloudflare trace недоступен;"
+      fi
+      WGCF_HTTP="${'$'}(wdtt_diag_http_probe "${'$'}WDTT_WGCF_URL")"; WGCF_HTTP_CODE="${'$'}?"
+      [ "${'$'}WGCF_HTTP_CODE" = "0" ] || WARP_WARN=1
+      WARP_DETAILS="${'$'}WARP_DETAILS wgcf download: ${'$'}WGCF_HTTP;"
+      WGCF_API_HTTP="${'$'}(wdtt_diag_http_probe "${'$'}WDTT_WGCF_API")"; WGCF_API_HTTP_CODE="${'$'}?"
+      [ "${'$'}WGCF_API_HTTP_CODE" = "0" ] || WARP_WARN=1
+      WARP_DETAILS="${'$'}WARP_DETAILS GitHub API wgcf: ${'$'}WGCF_API_HTTP;"
+      ENGAGE_IP="${'$'}(wdtt_diag_resolve_host engage.cloudflareclient.com)"
+      if [ -n "${'$'}ENGAGE_IP" ]; then
+        WARP_DETAILS="${'$'}WARP_DETAILS engage.cloudflareclient.com DNS: ${'$'}ENGAGE_IP;"
+      else
+        WARP_WARN=1
+        WARP_DETAILS="${'$'}WARP_DETAILS engage.cloudflareclient.com DNS: не разрешается;"
+      fi
+      WARP_UDP_2408="${'$'}(wdtt_diag_udp_probe engage.cloudflareclient.com 2408)"; WARP_UDP_2408_CODE="${'$'}?"
+      [ "${'$'}WARP_UDP_2408_CODE" = "1" ] && WARP_WARN=1
+      WARP_DETAILS="${'$'}WARP_DETAILS UDP 2408: ${'$'}WARP_UDP_2408;"
+      WARP_UDP_500="${'$'}(wdtt_diag_udp_probe engage.cloudflareclient.com 500)"; WARP_UDP_500_CODE="${'$'}?"
+      [ "${'$'}WARP_UDP_500_CODE" = "1" ] && WARP_WARN=1
+      WARP_DETAILS="${'$'}WARP_DETAILS UDP 500: ${'$'}WARP_UDP_500;"
+      WARP_STACK="${'$'}(wdtt_diag_wireguard_kernel)"
+      WARP_STACK_CODE="${'$'}?"
+      [ "${'$'}WARP_STACK_CODE" = "0" ] || WARP_WARN=1
+      WARP_DETAILS="${'$'}WARP_DETAILS ${'$'}WARP_STACK; wg=${'$'}(wdtt_diag_cmd wg && echo есть || echo нет); wg-quick=${'$'}(wdtt_diag_cmd wg-quick && echo есть || echo нет)."
+      if [ "${'$'}WARP_WARN" = "0" ]; then
+        wdtt_diag_emit "OK" "Бесплатный WARP" "предпосылки выглядят рабочими" "${'$'}WARP_DETAILS" "Это не гарантирует регистрацию WARP: Cloudflare может временно ограничивать регион/VPS, но базовая сеть и инструменты выглядят пригодными."
+      else
+        wdtt_diag_emit "WARNING" "Бесплатный WARP" "есть риск, что не заработает" "${'$'}WARP_DETAILS" "Проверьте исходящий HTTPS к Cloudflare/GitHub, UDP к WARP endpoint, WireGuard-стек ядра и попробуйте другой MTU/endpoint или регион VPS."
+      fi
     else
-      WARP_WARN=1
-      WARP_DETAILS="${'$'}WARP_DETAILS Cloudflare trace недоступен;"
-    fi
-    WGCF_HTTP="${'$'}(wdtt_diag_http_probe "${'$'}WDTT_WGCF_URL")"; WGCF_HTTP_CODE="${'$'}?"
-    [ "${'$'}WGCF_HTTP_CODE" = "0" ] || WARP_WARN=1
-    WARP_DETAILS="${'$'}WARP_DETAILS wgcf download: ${'$'}WGCF_HTTP;"
-    WGCF_API_HTTP="${'$'}(wdtt_diag_http_probe "${'$'}WDTT_WGCF_API")"; WGCF_API_HTTP_CODE="${'$'}?"
-    [ "${'$'}WGCF_API_HTTP_CODE" = "0" ] || WARP_WARN=1
-    WARP_DETAILS="${'$'}WARP_DETAILS GitHub API wgcf: ${'$'}WGCF_API_HTTP;"
-    ENGAGE_IP="${'$'}(wdtt_diag_resolve_host engage.cloudflareclient.com)"
-    if [ -n "${'$'}ENGAGE_IP" ]; then
-      WARP_DETAILS="${'$'}WARP_DETAILS engage.cloudflareclient.com DNS: ${'$'}ENGAGE_IP;"
-    else
-      WARP_WARN=1
-      WARP_DETAILS="${'$'}WARP_DETAILS engage.cloudflareclient.com DNS: не разрешается;"
-    fi
-    WARP_UDP_2408="${'$'}(wdtt_diag_udp_probe engage.cloudflareclient.com 2408)"; WARP_UDP_2408_CODE="${'$'}?"
-    [ "${'$'}WARP_UDP_2408_CODE" = "1" ] && WARP_WARN=1
-    WARP_DETAILS="${'$'}WARP_DETAILS UDP 2408: ${'$'}WARP_UDP_2408;"
-    WARP_UDP_500="${'$'}(wdtt_diag_udp_probe engage.cloudflareclient.com 500)"; WARP_UDP_500_CODE="${'$'}?"
-    [ "${'$'}WARP_UDP_500_CODE" = "1" ] && WARP_WARN=1
-    WARP_DETAILS="${'$'}WARP_DETAILS UDP 500: ${'$'}WARP_UDP_500;"
-    WARP_STACK="${'$'}(wdtt_diag_wireguard_kernel)"
-    WARP_STACK_CODE="${'$'}?"
-    [ "${'$'}WARP_STACK_CODE" = "0" ] || WARP_WARN=1
-    WARP_DETAILS="${'$'}WARP_DETAILS ${'$'}WARP_STACK; wg=${'$'}(wdtt_diag_cmd wg && echo есть || echo нет); wg-quick=${'$'}(wdtt_diag_cmd wg-quick && echo есть || echo нет)."
-    if [ "${'$'}WARP_WARN" = "0" ]; then
-      wdtt_diag_emit "OK" "Бесплатный WARP" "предпосылки выглядят рабочими" "${'$'}WARP_DETAILS" "Это не гарантирует регистрацию WARP: Cloudflare может временно ограничивать регион/VPS, но базовая сеть и инструменты выглядят пригодными."
-    else
-      wdtt_diag_emit "WARNING" "Бесплатный WARP" "есть риск, что не заработает" "${'$'}WARP_DETAILS" "Проверьте исходящий HTTPS к Cloudflare/GitHub, UDP к WARP endpoint, WireGuard-стек ядра и попробуйте другой MTU/endpoint или регион VPS."
+      wdtt_diag_emit "INFO" "Бесплатный WARP" "не используется в выбранном режиме" "Дополнительные проверки WARP не выполнялись и не влияют на результат выбранного выхода." "Для проверки WARP откройте его окно в разделе «Выходной IP и прокси»."
     fi
 
     printf '%s\n' 'WDTT_SERVER_DIAG_COMPLETE=1'
@@ -7324,6 +7340,8 @@ private suspend fun collectServerDiagnostics(
         severity = DeviceCheckSeverity.Info,
     )
     var directInspection = false
+    val diagnosticConnection = connectionProfile?.let { com.wdtt.plus.buildTunnelParams(it) }
+    var passwordCheckOutput = ""
     val inspectionStartedAt = System.nanoTime()
     var clockStartedAt = System.currentTimeMillis()
     var clockStartedNanos = System.nanoTime()
@@ -7341,6 +7359,20 @@ private suspend fun collectServerDiagnostics(
         timeout = 80_000L,
     ) { ssh ->
         directInspection = true
+        diagnosticConnection?.let { connection ->
+            val plan = buildAdminRootStdinExecPlan(
+                command = serverPasswordDiagnosticCommand(),
+                sudoPassword = target.pass,
+                stdinPayload = serverPasswordDiagnosticPayload(connection.connectionPassword),
+                shell = "sh",
+            )
+            passwordCheckOutput = ssh.exec(
+                plan.command,
+                timeout = 6_000L,
+                stdinPayload = plan.stdinPayload,
+                preservePartialOnFailure = true,
+            )
+        }
         val diagnosticsOutput = ssh.exec(
             rootShCommand(
                 serverDiagnosticsScript(
@@ -7372,6 +7404,7 @@ private suspend fun collectServerDiagnostics(
         clockEndedAt = System.currentTimeMillis()
     }
     localItems += com.wdtt.plus.serverClockDiagnosticItem(clockOutput, clockStartedAt, clockEndedAt, clockElapsedMs)
+    localItems += serverPasswordDiagnosticItem(passwordCheckOutput, diagnosticConnection, target.host, directInspection)
     val parsedRemoteItems = parseServerDiagnosticsItems(output)
     val remoteItems = if (parsedRemoteItems.isEmpty()) emptyList() else withServerIdentityDiagnostics(parsedRemoteItems)
     val outputIssue = serverDiagnosticsOutputIssue(output)
@@ -7395,7 +7428,7 @@ private suspend fun collectServerDiagnostics(
         val completionItem = serverDiagnosticsCompletionItem(output, directInspection)
         DeviceCompatibilityReport(
             checkedAt = System.currentTimeMillis(),
-            items = localItems + remoteItems + listOfNotNull(completionItem),
+            items = localItems + remoteItems + serverConnectionDiagnosticSummary(localItems + remoteItems) + listOfNotNull(completionItem),
         )
     } else {
         val sudoFailure = friendlyAdminSudoError(output)
@@ -7593,6 +7626,7 @@ private class SSHClient(private val session: Session, private val pass: String) 
         command: String,
         timeout: Long = CMD_TIMEOUT,
         preservePartialOnFailure: Boolean = false,
+        stdinPayload: String? = null,
     ): String {
         if (!session.isConnected) {
             DeployManager.writeError("SSH: соединение с сервером потеряно перед выполнением команды.")
@@ -7605,7 +7639,7 @@ private class SSHClient(private val session: Session, private val pass: String) 
         val startedAt = System.nanoTime()
 
         return try {
-            val plan = buildSshExecStdinPlan(command, pass)
+            val plan = buildSshExecStdinPlan(command, pass, stdinPayload)
             channel = session.openChannel("exec") as ChannelExec
             // Root-команды сами явно выбирают sudo -S. Нельзя переписывать
             // произвольный текст: строка `command -v sudo` — это проверка

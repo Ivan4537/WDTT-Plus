@@ -219,7 +219,7 @@ internal fun buildTunnelParams(saved: TunnelProfileSnapshot): TunnelParams? {
     val configFirstStart = shouldUseConfigFirstStart()
     val linkParts = saved.link
         .takeIf { saved.linkMode }
-        ?.let { WdttDeepLink.validate(it).parts }
+        ?.let { WdttDeepLink.validate(it, allowMissingHashes = saved.vkTeamsEnabled, ignoreHashes = saved.vkTeamsEnabled).parts }
 
     return if (linkParts != null) {
         TunnelParams(
@@ -261,7 +261,7 @@ internal fun buildTunnelParams(saved: TunnelProfileSnapshot): TunnelParams? {
         val basePeer = saved.peer.trim()
         val hashes = saved.vkHashes.trim()
         val password = saved.connectionPassword
-        if (basePeer.isBlank() || hashes.isBlank() || password.isBlank()) return null
+        if (basePeer.isBlank() || (!saved.vkTeamsEnabled && hashes.isBlank()) || password.isBlank()) return null
 
         val serverDtlsPort = if (saved.manualPortsEnabled) saved.serverDtlsPort else 56000
         val localPort = if (saved.manualPortsEnabled) saved.listenPort else 9000

@@ -187,7 +187,9 @@ public sealed class AdminProfileTests : IDisposable
     {
         var owner = LocalOwner(hashes: "", name: ""); var store = LocalStore(); store.Profiles[0].Name = "Мой профиль";
         var secondary = owner.PrepareLocal(store, 0, "example.org", 18, "secondary"); Assert.Equal(owner.SecondaryHash, secondary.Profiles[0].Connection.Hashes);
-        var primary = owner.PrepareLocal(store, 0, "example.org", 18, "main"); Assert.Empty(primary.Profiles[0].Connection.Hashes); Assert.Equal("Мой профиль", primary.Profiles[0].Name);
+        var primary = owner.PrepareLocal(store, 0, "example.org", 18, "main"); Assert.Empty(primary.Profiles[0].Connection.Hashes);
+        Assert.True(primary.Profiles[0].VkTeams); Assert.Empty(AutomaticStartupProfile.Problem(primary));
+        primary.Profiles[0].VkTeams = false; Assert.Equal("Мой профиль", primary.Profiles[0].Name);
         Assert.Contains("добавьте VK-хеши", owner.DescribeLocal(primary, 0, "main")); Assert.Throws<ArgumentException>(() => RuntimeSettings.CreateStart(primary, 0));
     }
     [Theory]

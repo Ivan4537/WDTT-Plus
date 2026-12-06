@@ -84,7 +84,7 @@ public sealed class ContractTests
     [Fact]
     public async Task ReportsAndOptionsRoundTripWithoutChangingNativeContract()
     {
-        Assert.Equal(15, PipeProtocol.Version); Assert.EndsWith(".v15", PipeProtocol.PipeName);
+        Assert.Equal(16, PipeProtocol.Version); Assert.EndsWith(".v16", PipeProtocol.PipeName);
         var request = new RpcRequest { Operation = "check_hashes", Start = new() { Options = new() { ProxyAuthentication = true, ProxyUsername = "fixture-user", ProxyPassword = "fixture-password" } } };
         using var stream = new MemoryStream(); await PipeProtocol.WriteAsync(stream, request, default); stream.Position = 0;
         var decoded = await PipeProtocol.ReadAsync<RpcRequest>(stream, default);

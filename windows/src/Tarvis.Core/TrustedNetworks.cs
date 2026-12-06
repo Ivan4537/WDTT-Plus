@@ -30,7 +30,7 @@ public static class TrustedNetworks
     {
         string Identity(StartRequest value) => JsonSerializer.Serialize(new { value.Slot, value.Connection, value.Workers,
             value.Mode, value.ProxyPort, value.StreamOnly, value.Sni, value.DeviceId, value.Options, value.Routing,
-            value.TrustedNetworks, value.ManagedProfile, value.VkAuthorized, value.VkAccountScope }, PipeProtocol.Json);
+            value.TrustedNetworks, value.ManagedProfile, value.VkTeams, value.TeamsProfileId, value.VkAuthorized, value.VkAccountScope }, PipeProtocol.Json);
         return Identity(before) == Identity(after);
     }
 }

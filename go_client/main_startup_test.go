@@ -15,6 +15,9 @@ func TestDecodeNativeStartupSecrets(t *testing.T) {
 		CustomVKClientSecret: "client-secret",
 		SocksUsername:        "local-user",
 		SocksPassword:        "local-password",
+		TeamsStore:           "/local/private/guest.enc",
+		TeamsKey:             "fixture-key",
+		TeamsRetryPending:    true,
 	}
 	raw, err := json.Marshal(want)
 	if err != nil {

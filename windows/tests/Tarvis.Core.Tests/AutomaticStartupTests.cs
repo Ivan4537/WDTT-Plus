@@ -185,7 +185,7 @@ public sealed class AutomaticStartupTests
     }
     [Fact] public void ValidatesTheSavedProfileIncludingHashesForManagedProfiles()
     {
-        var s = Store(); Assert.Equal("", AutomaticStartupProfile.Problem(s));
+        var s = Store(); s.Profiles[0].VkTeams = false; Assert.Equal("", AutomaticStartupProfile.Problem(s));
         s.Profiles[0].Connection.Hashes = ""; Assert.NotEmpty(AutomaticStartupProfile.Problem(s));
         s.Profiles[0].Managed = true; Assert.NotEmpty(AutomaticStartupProfile.Problem(s));
         s.SelectedSlot = 2; Assert.NotEmpty(AutomaticStartupProfile.Problem(s));

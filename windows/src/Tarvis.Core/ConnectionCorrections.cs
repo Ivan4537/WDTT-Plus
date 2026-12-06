@@ -38,6 +38,8 @@ public static class ConnectionCorrections
 
     public static ConnectionCorrection Runtime(string code, ServiceSnapshot? state, ProxyCheck? check, bool managed)
     {
+        if (TeamsDiagnostics.Current(state) != null || code.StartsWith("vk_teams_", StringComparison.Ordinal))
+            return new("Открыть режим ВК", "Параметры профиля", "vkMode");
         if (code.StartsWith("vk_account_", StringComparison.Ordinal) && VkConnectionIssue.Known(code[11..]) ||
             VkConnectionIssue.FromSnapshot(state).Length > 0)
             return new("Открыть режим ВК", "Параметры профиля", "vkMode");

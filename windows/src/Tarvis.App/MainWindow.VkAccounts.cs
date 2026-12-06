@@ -13,9 +13,16 @@ namespace Tarvis.App;
 internal sealed partial class MainWindow
 {
     private readonly VkAccounts vkAccounts = new();
-    private readonly ComboBox vkMode = new() { Header = "Звонки ВК", ItemsSource = new[] { "Анонимно", "С аккаунтом" }, SelectedIndex = 0, MinWidth = 210 };
+    private static readonly string[] VkModeNames = ["Без аккаунта", "С аккаунтом", "Анонимно"];
+    private static string VkModeDescription(int mode) => mode switch
+    {
+        0 => "Гостевое подключение через ВК Teams. Вход в ВК и ВК-хеши не нужны.",
+        1 => "Подключение с сохранённым входом ВК и ВК-хешами этого профиля.",
+        _ => "ВК ограничил этот способ. Выберите «Без аккаунта» или «С аккаунтом»."
+    };
+    private readonly ComboBox vkMode = new() { Header = "Звонки ВК", ItemsSource = VkModeNames, SelectedIndex = 0, MinWidth = 210 };
     private readonly TextBlock vkIdentity = Paragraph("");
-    private readonly TextBlock vkModeHint = Paragraph("ВК ограничил анонимное подключение. Рекомендуем «С аккаунтом».");
+    private readonly TextBlock vkModeHint = Paragraph("Без аккаунта — ВК Teams. Вход в ВК и ВК-хеши не нужны.");
     private Button? vkAccountButton;
     private Button? hashAccountButton;
     private Task? vkTurnWork;
@@ -28,28 +35,39 @@ internal sealed partial class MainWindow
     private FrameworkElement VkModeControls()
     {
         vkAccountButton = Button("Аккаунт ВК", OpenVkAccountAsync);
-        Help(vkMode, "Анонимно — без аккаунта. С аккаунтом — используется вход, сохранённый только в этом профиле. Быстрые ВК-звонки относятся к анонимному режиму.");
+        Help(vkMode, "Без аккаунта — гостевое подключение через ВК Teams, без входа и хешей. С аккаунтом — сохранённый вход ВК и хеши профиля. Анонимно — прежний способ по ВК-хешам без входа. Сейчас ВК ограничил этот способ.");
         Help(vkAccountButton, "Вход, ВК-хеши и выход только для выбранного профиля.");
         var panel = new StackPanel { Spacing = 8 };
+        panel.ChildrenTransitions = new Microsoft.UI.Xaml.Media.Animation.TransitionCollection { new Microsoft.UI.Xaml.Media.Animation.RepositionThemeTransition() };
         panel.Children.Add(vkMode); panel.Children.Add(vkModeHint); panel.Children.Add(vkIdentity); panel.Children.Add(vkAccountButton);
+        teamsResetButton = Button("Обновить гостевой доступ", async () =>
+        {
+            if (ConnectionPresentation.CanStopRuntime(snapshot)) throw new ProfileEditException("Сначала отключите соединение.");
+            if (!await ConfirmAsync("Обновить гостевой доступ?", "Следующее подключение получит новый гостевой доступ. Вход ВК, хеши и настройки сервера сохранятся.", "Обновить")) return;
+            await RemoveTeamsSessionAsync(profiles.SelectedSlot, required: true);
+            var candidate = Draft(); candidate.Profiles[candidate.SelectedSlot].TeamsProfileId = Guid.NewGuid().ToString("D"); Commit(candidate); LoadProfile();
+        });
+        panel.Children.Add(teamsResetButton);
         vkMode.SelectionChanged += async (_, _) =>
         {
             if (loading) return;
-            bool selected = vkMode.SelectedIndex == 1;
-            await RunAsync(async () =>
-            {
-                if (ConnectionPresentation.CanStopRuntime(snapshot)) throw new ProfileEditException("Сначала отключите соединение, чтобы сменить режим ВК.");
-                if (selected && !profiles.Profiles[profiles.SelectedSlot].VkAuthorized &&
-                    !await ConfirmAsync("Использовать аккаунт ВК?", VkAccountPolicy.RiskNotice, "Использовать")) { LoadProfile(); return; }
-                var candidate = Draft(); var p = candidate.Profiles[candidate.SelectedSlot];
-                p.VkAuthorized = selected;
-                if (selected) { if (p.VkAccountId.Length == 0) p.VkAccountId = Guid.NewGuid().ToString("D"); p.Options.VkCallsPreflight = false; }
-                Commit(candidate);
-            }, "Режим ВК");
+            int selected = vkMode.SelectedIndex;
+            await RunAsync(async () => { await SetVkModeAsync(selected); }, "Режим ВК");
             LoadProfile();
         };
         return panel;
     }
+    private async Task<bool> SetVkModeAsync(int index)
+    {
+        if (index is < 0 or > 2) throw new ProfileEditException("Выберите режим ВК.");
+        if (ConnectionPresentation.CanStopRuntime(snapshot)) throw new ProfileEditException("Сначала отключите соединение, чтобы сменить режим ВК.");
+        var old = profiles.Profiles[profiles.SelectedSlot];
+        if (index == 1 && !old.VkAccountNoticeShown &&
+            !await ConfirmAsync("Использовать аккаунт ВК?", VkAccountPolicy.RiskNotice, "Использовать")) return false;
+        var candidate = ProfileEdits.SelectVkMode(Draft(), index);
+        Commit(candidate); return true;
+    }
+    private Button? teamsResetButton;
     private bool VkOwner(int slot, string scope)
     {
         if (closing || exitPending || !vaultAvailable || profiles.Profiles[slot].VkAccountId.Length == 0) return false;
@@ -71,16 +89,25 @@ internal sealed partial class MainWindow
     private void RefreshVkMode()
     {
         if (vkAccountButton == null || closing || exitPending) return;
-        var p = profiles.Profiles[profiles.SelectedSlot]; bool account = p.VkAuthorized;
+        var p = profiles.Profiles[profiles.SelectedSlot]; bool account = p.VkAuthorized, teams = p.VkTeams;
         if (hashAccountButton != null) {
             hashAccountButton.Visibility = account ? Visibility.Visible : Visibility.Collapsed;
             hashAccountButton.IsEnabled = !busy;
         }
-        bool previous = loading; loading = true; vkMode.SelectedIndex = account ? 1 : 0; loading = previous;
+        bool previous = loading; loading = true; vkMode.SelectedIndex = teams ? 0 : account ? 1 : 2; loading = previous;
         vkMode.IsEnabled = !busy && !ConnectionPresentation.CanStopRuntime(snapshot);
-        vkCalls.IsEnabled = !busy && !account; vkCalls.Visibility = account ? Visibility.Collapsed : Visibility.Visible;
+        vkCalls.IsEnabled = !busy && !account && !teams; vkCalls.Visibility = account || teams ? Visibility.Collapsed : Visibility.Visible;
+        captchaMode.Visibility = captchaExplanation.Visibility = hashFallback.Visibility = teams ? Visibility.Collapsed : Visibility.Visible;
+        if (profileHashSettings != null) profileHashSettings.Visibility = teams ? Visibility.Collapsed : Visibility.Visible;
+        foreach (var controls in hashCheckPanels) controls.Visibility = teams ? Visibility.Collapsed : Visibility.Visible;
+        if (teamsResetButton != null)
+        {
+            teamsResetButton.Visibility = teams && snapshot?.Slot == p.Slot && TeamsDiagnostics.Current(snapshot) != null ? Visibility.Visible : Visibility.Collapsed;
+            teamsResetButton.IsEnabled = !busy && !ConnectionPresentation.CanStopRuntime(snapshot);
+        }
+        vkModeHint.Text = VkModeDescription(teams ? 0 : account ? 1 : 2);
         vkAccountButton.Visibility = vkIdentity.Visibility = account ? Visibility.Visible : Visibility.Collapsed;
-        vkModeHint.Visibility = account ? Visibility.Collapsed : Visibility.Visible;
+        vkModeHint.Visibility = Visibility.Visible;
         vkAccountButton.IsEnabled = !busy;
         vkIdentity.Text = "";
         if (account && p.VkAccountId.Length > 0)
@@ -321,12 +348,12 @@ internal sealed partial class MainWindow
             RefreshVkMode();
         }
     }
-    private async Task StopVkProfileAsync(int slot)
+    private async Task StopVkProfileAsync(int slot, bool includeGuest = false)
     {
         if (PipeClient.IsServiceStopped() || PipeClient.IsConfiguredForAnotherUser()) return;
         var latest = await client.CallAsync(new());
         if (!latest.Ok || latest.Snapshot == null) throw new ProfileEditException("Не удалось подтвердить остановку. Выход из ВК не выполнен.");
-        if (latest.Snapshot.Slot != slot || !latest.Snapshot.VkAuthorized || !ConnectionPresentation.CanStopRuntime(latest.Snapshot)) return;
+        if (latest.Snapshot.Slot != slot || !(latest.Snapshot.VkAuthorized || includeGuest && latest.Snapshot.VkTeams) || !ConnectionPresentation.CanStopRuntime(latest.Snapshot)) return;
         var reply = await connectionCommands.SendAsync(new() { Operation = "disconnect_current", ExpectedRuntime = new(latest.Snapshot.InstanceId, latest.Snapshot.Generation) });
         Update(reply);
         if (!reply.Ok || reply.Snapshot == null || reply.Snapshot.Slot == slot && ConnectionPresentation.CanStopRuntime(reply.Snapshot))
@@ -342,8 +369,22 @@ internal sealed partial class MainWindow
         await StopVkProfileAsync(slot); await actor.FinishLogoutAsync();
         await ClearVkBrowserAsync(scope); actor.CompleteLogout(); RefreshVkMode();
     }
+    private async Task RemoveTeamsSessionAsync(int slot, bool required = false)
+    {
+        var p = profiles.Profiles[slot];
+        if (p.TeamsProfileId.Length == 0) return;
+        if (!uiServiceAvailable)
+        {
+            if (required) throw new ProfileEditException("Служба подключения недоступна. Дождитесь её запуска и повторите обновление гостевого доступа.");
+            return;
+        }
+        var reply = await client.CallAsync(new() { Operation = "teams_reset", Teams = new(profiles.DeviceId, slot, p.TeamsProfileId) });
+        if (!reply.Ok) throw new ProfileEditException("Не удалось подтвердить очистку гостевого доступа. Сначала отключите соединение и повторите действие.");
+    }
     private async Task RemoveVkProfileAsync(int slot)
     {
+        await StopVkProfileAsync(slot, includeGuest: true);
+        await RemoveTeamsSessionAsync(slot);
         if (profiles.Profiles[slot].VkAccountId.Length == 0) return;
         string scope = VkAccountPolicy.Scope(profiles, slot);
         await LogoutVkAsync(vkAccounts.Get(profiles, slot), slot, scope, confirmed: true);
