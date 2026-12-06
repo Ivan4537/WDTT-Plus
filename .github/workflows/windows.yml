@@ -74,11 +74,12 @@ jobs:
           ./windows/installer/build.ps1 -PayloadDirectory windows/artifacts/x64 -OutputDirectory windows/artifacts/msi -Wix windows/artifacts/wix/wix.exe
       - name: Проверка единого установочного EXE
         shell: pwsh
+        working-directory: windows
         run: |
-          dotnet restore windows/src/Tarvis.Setup/Tarvis.Setup.csproj --locked-mode
+          dotnet restore src/Tarvis.Setup/Tarvis.Setup.csproj --locked-mode
           if ($LASTEXITCODE -ne 0) { throw 'Зависимости установщика не восстановлены' }
-          $packages = @(Get-ChildItem windows/artifacts/msi -File -Filter '*.msi')
+          $packages = @(Get-ChildItem artifacts/msi -File -Filter '*.msi')
           if ($packages.Count -ne 1) { throw 'Ожидается один проверенный MSI.' }
-          ./windows/installer/build-setup.ps1 -Package $packages[0].FullName -Icon windows/artifacts/x64/app/Tarvis.ico -OutputDirectory windows/artifacts/setup
+          ./installer/build-setup.ps1 -Package $packages[0].FullName -Icon artifacts/x64/app/Tarvis.ico -OutputDirectory artifacts/setup
       # Результаты не публикуются до прохождения контрактов Linux/Android.
       # Этот workflow проверяет сборку; он не создаёт релизы и не загружает файлы.
