@@ -99,6 +99,9 @@ PersistentKeepalive = 25
 
     # Simulate an existing unrelated VPN's firewall, including a restrictive policy.
     run('iptables', '-P', 'FORWARD', 'DROP')
+    # Ordinary VPN forwarding must not require risk consent, and must survive cleanup.
+    run('iptables', '-A', 'FORWARD', '-i', 'csqtt1', '-m', 'comment', '--comment', 'MRTT_MANAGED', '-j', 'ACCEPT')
+    run('iptables', '-A', 'FORWARD', '-o', 'csqtt1', '-m', 'comment', '--comment', 'MRTT_MANAGED', '-j', 'ACCEPT')
     run('iptables', '-A', 'FORWARD', '-i', 'spare0', '-o', 'eth0', '-j', 'ACCEPT')
     run('iptables', '-A', 'FORWARD', '-i', 'eth0', '-o', 'spare0', '-m', 'conntrack', '--ctstate', 'RELATED,ESTABLISHED', '-j', 'ACCEPT')
     run('iptables', '-t', 'nat', '-A', 'POSTROUTING', '-o', 'eth0', '-j', 'MASQUERADE')

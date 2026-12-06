@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VERSION="1.4.0"
+VERSION="1.4.1"
 PROGRAM_NAME="Менеджер WARP-маршрутизации"
 
 INSTALL_BIN="/usr/local/sbin/warp-interface-manager"
@@ -64,8 +64,24 @@ fi
 say() { printf '%s\n' "$*"; }
 info() { printf '%s%s%s\n' "$C_CYAN" "$*" "$C_RESET"; }
 ok() { printf '%s%s%s\n' "$C_GREEN" "$*" "$C_RESET"; }
-warn() { printf '%sПредупреждение: %s%s\n' "$C_YELLOW" "$*" "$C_RESET" >&2; }
-die() { printf '%sОшибка: %s%s\n' "$C_RED" "$*" "$C_RESET" >&2; exit 1; }
+warn() {
+    [[ ${SERVICE_UP_DIAGNOSTICS_ACTIVE:-0} != 1 ]] || SERVICE_UP_FAILURE_DETAIL="$*"
+    printf '%sПредупреждение: %s%s\n' "$C_YELLOW" "$*" "$C_RESET" >&2
+}
+die() {
+    [[ ${SERVICE_UP_DIAGNOSTICS_ACTIVE:-0} != 1 ]] || SERVICE_UP_FAILURE_DETAIL="$*"
+    printf '%sОшибка: %s%s\n' "$C_RED" "$*" "$C_RESET" >&2
+    exit 1
+}
+
+normalize_confirmation() {
+    local value=$1
+    value=${value//$'\u00a0'/ }
+    value=${value//$'\u202f'/ }
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
 
 format_server_datetime() {
     local value=${1:-}
@@ -449,35 +465,71 @@ iface_has_foreign_policy_rules() {
 }
 
 iface_has_foreign_firewall_rules() {
-    local iface=$1
-    if command -v iptables-save >/dev/null 2>&1 &&
-       iptables-save 2>/dev/null |
-           awk -v iface="$iface" -v marker="$RULE_COMMENT" '
+    local iface=$1 rules result
+    if command -v iptables-save >/dev/null 2>&1; then
+        rules="$(iptables-save 2>/dev/null)" || return 0
+        if awk -v iface="$iface" -v marker="$RULE_COMMENT" '
+               function simple_forward_accept(    line, fields, count) {
+                   if (table != "filter") return 0
+                   line=$0
+                   # Only an optional comment is ignored, never extra matches/actions.
+                   sub(/ -m comment --comment ("[^"\\]*"|[^"[:space:]\\]+)/, "", line)
+                   count=split(line, fields, /[[:space:]]+/)
+                   return count == 6 && fields[1] == "-A" && fields[2] == "FORWARD" &&
+                       (fields[3] == "-i" || fields[3] == "-o") && fields[4] == iface &&
+                       fields[5] == "-j" && fields[6] == "ACCEPT"
+               }
+               /^\*/ { table=substr($0, 2); next }
                index($0, marker) { next }
                {
                    for (i=1; i<=NF; i++) {
-                       if (($i == "-i" || $i == "-o") && $(i+1) == iface) { found=1; exit }
+                       if (($i == "-i" || $i == "-o") && $(i+1) == iface && !simple_forward_accept()) found=1
                    }
                }
                END { exit !found }
-           '; then
-        return 0
+           ' <<<"$rules"; then
+            return 0
+        else
+            result=$?
+            ((result == 1)) || return 0
+        fi
     fi
-    if command -v nft >/dev/null 2>&1 &&
-       nft list ruleset 2>/dev/null |
-           awk -v iface="$iface" -v marker="$RULE_COMMENT" '
+    if command -v nft >/dev/null 2>&1; then
+        rules="$(nft list ruleset 2>/dev/null)" || return 0
+        if awk -v iface="$iface" -v marker="$RULE_COMMENT" '
+               function simple_forward_accept(line,    fields, count, position) {
+                   if (!filter_table || chain != "FORWARD") return 0
+                   sub(/ comment "[^"\\]*"/, "", line)
+                   gsub(/"/, "", line)
+                   count=split(line, fields, /[[:space:]]+/)
+                   if ((fields[1] != "iifname" && fields[1] != "oifname") || fields[2] != iface) return 0
+                   position=3
+                   if (fields[position] == "counter") {
+                       position++
+                       if (fields[position] == "packets" && fields[position+1] ~ /^[0-9]+$/ &&
+                           fields[position+2] == "bytes" && fields[position+3] ~ /^[0-9]+$/) position+=4
+                   }
+                   return position == count && fields[position] == "accept"
+               }
+               /^[[:space:]]*table / { filter_table=(($2 == "ip" || $2 == "inet") && $3 == "filter"); chain=""; next }
+               /^[[:space:]]*chain / { chain=$2; next }
+               /^[[:space:]]*}/ { chain=""; next }
                index($0, marker) { next }
                {
-                   line=$0; gsub(/"/, "", line); count=split(line, values, /[[:space:]]+/)
+                   line=$0; sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
+                   unquoted=line; gsub(/"/, "", unquoted); count=split(unquoted, values, /[[:space:]]+/)
                    for (i=1; i<=count; i++) {
-                       if ((values[i] == "iifname" || values[i] == "oifname") && values[i+1] == iface) {
-                           found=1; exit
-                       }
+                       if ((values[i] == "iifname" || values[i] == "oifname") && values[i+1] == iface &&
+                           !simple_forward_accept(line)) found=1
                    }
                }
                END { exit !found }
-           '; then
-        return 0
+           ' <<<"$rules"; then
+            return 0
+        else
+            result=$?
+            ((result == 1)) || return 0
+        fi
     fi
     return 1
 }
@@ -829,7 +881,7 @@ choose_interface() {
     say "1) Только рекомендуемые [по умолчанию]"
     say "2) Все активные — ручное решение администратора"
     say "0) Назад"
-    read -r -p "Выберите режим [1]: " answer
+    read -r -p "Выберите режим [1]: " answer || return 2
     [[ "$answer" == "0" ]] && return 2
     [[ "$answer" != "2" ]] || mode=1
     scan_interfaces "$mode"
@@ -840,7 +892,7 @@ choose_interface() {
     fi
     ((${#SELECTABLE_IFACES[@]} > 0)) || die "нет активных интерфейсов, которые можно выбрать."
     while true; do
-        read -r -p "Номера интерфейсов через пробел (до 16) [0 — назад]: " answer
+        read -r -p "Номера интерфейсов через пробел (до 16) [0 — назад]: " answer || return 2
         [[ "$answer" == "0" ]] && return 2
         IFS=' ' read -r -a numbers <<<"$answer"
         selected=(); risky=""; invalid=0
@@ -862,7 +914,8 @@ choose_interface() {
             if [[ -n "$reason" ]]; then
                 [[ "$mode" == "1" ]] || { invalid=1; break; }
                 warn "$iface защищён: $reason."
-                read -r -p "Для выбора введите РИСК $iface: " confirm
+                IFS= read -r -p "Для выбора введите РИСК $iface: " confirm || return 2
+                confirm="$(normalize_confirmation "$confirm")"
                 [[ "$confirm" == "РИСК $iface" ]] || { invalid=1; break; }
                 risky+="${risky:+,}$iface"
             fi
@@ -889,7 +942,7 @@ choose_routing_mode() {
         say "1) Трафик выбранных входных интерфейсов [по умолчанию]"
         say "2) Исходящий IPv4-трафик самого сервера"
         say "0) Вернуться в главное меню"
-        read -r -p "Выберите режим [1]: " answer
+        read -r -p "Выберите режим [1]: " answer || return 2
         [[ "$answer" == "0" ]] && return 2
         if [[ "$answer" != "2" ]]; then
             if choose_interface; then return 0; fi
@@ -902,10 +955,14 @@ choose_routing_mode() {
         warn "исходящие IPv4-соединения сервера будут направлены через WARP."
         say "Ответы на входящие соединения, SSH и endpoint WARP сохранят обычный маршрут."
         say "IPv6 не переключается. Трафик VPN-клиентов добавляется отдельным выбором."
-        read -r -p "Для продолжения введите ВЕСЬ ТРАФИК: " confirm
-        [[ "$confirm" == "ВЕСЬ ТРАФИК" ]] || continue
+        IFS= read -r -p "Для продолжения введите ВЕСЬ ТРАФИК: " confirm || return 2
+        confirm="$(normalize_confirmation "$confirm")"
+        if [[ "$confirm" != "ВЕСЬ ТРАФИК" ]]; then
+            warn "подтверждение не совпало. Введите ВЕСЬ ТРАФИК заглавными буквами; 0 в меню отменяет выбор."
+            continue
+        fi
         CHOSEN_IFACE="-"
-        read -r -p "Направлять также трафик выбранных VPN-интерфейсов? [нет]: " answer
+        read -r -p "Направлять также трафик выбранных VPN-интерфейсов? [нет]: " answer || return 2
         if [[ "$answer" == "да" || "$answer" == "д" ]]; then
             if ! choose_interface; then continue; fi
         fi
@@ -1487,7 +1544,10 @@ runtime_down() {
         return 1
     fi
     rm -f "$RUNTIME_FILE" || return 1
-    write_health disabled "Маршрутизация через WARP отключена"
+    # ExecStop and repeated cleanup must retain the reason for a failed start.
+    if [[ "$(state_get STATUS "$HEALTH_FILE")" != failed ]]; then
+        write_health disabled "Маршрутизация через WARP отключена"
+    fi
     log_event ROUTING "маршрутизация WARP отключена; режим $ROUTING_MODE; интерфейсы $TARGET_IFACES"
 }
 
@@ -1603,19 +1663,20 @@ perform_full_host_test() {
 service_up_steps() {
     local waited=0 prior_rp=0 filters="" warp_ip main_routes endpoint_ips="" endpoint port foreign_evidence iface_index iface live_ips
     local -a endpoints=() ports=()
+    SERVICE_UP_FAILURE_DETAIL="Не удалось проверить сохранённую конфигурацию WARP"
     load_state
     foreign_evidence="$(foreign_warp_evidence | awk '!seen[$0]++')"
     [[ -z "$foreign_evidence" ]] || { warn "обнаружен сторонний WARP: $(awk 'NR==1 {print;exit}' <<<"$foreign_evidence")"; return 1; }
     if [[ "$ROUTING_MODE" == "host" ]]; then
         ssh_ports_cover_detected || { warn "настройки SSH изменились."; return 1; }
-        ip_rule_supports_ports || return 1
+        ip_rule_supports_ports || { warn "система не поддерживает защитные правила SSH."; return 1; }
         check_full_host_routing_is_clear || return 1
         if ! endpoint_ips="$(resolve_warp_endpoint_ipv4)" || ! validate_ipv4_list "$endpoint_ips"; then
             warn "не удалось определить endpoint WARP."; return 1
         fi
     fi
     [[ -f "$WG_CONFIG" && ! -L "$WG_CONFIG" ]] || { warn "профиль WARP не найден."; return 1; }
-    grep -q '^# Managed by warp-interface-manager\.' "$WG_CONFIG" || return 1
+    grep -q '^# Managed by warp-interface-manager\.' "$WG_CONFIG" || { warn "профиль WARP не принадлежит менеджеру."; return 1; }
     grep -Eqi '^[[:space:]]*Table[[:space:]]*=[[:space:]]*off[[:space:]]*$' "$WG_CONFIG" || { warn "в профиле нет Table = off."; return 1; }
     for iface in "${TARGET_LIST[@]}"; do
         waited=0
@@ -1630,6 +1691,7 @@ service_up_steps() {
             return 1
         fi
         warn "восстанавливаю оставшийся интерфейс, подтверждённый сохранённым профилем."
+        SERVICE_UP_CLEANUP_NEEDED=1
         runtime_down || return 1
         SERVICE_UP_PREEXISTING_IFACE=0
         log_event RECOVERY "оставшийся интерфейс подтверждён профилем и остановлен перед запуском"
@@ -1637,27 +1699,32 @@ service_up_steps() {
     for iface in "${TARGET_LIST[@]}"; do
         if [[ -e "$PROC_SYS_IPV4_CONF_ROOT/$iface/rp_filter" ]]; then
             prior_rp="$(<"$PROC_SYS_IPV4_CONF_ROOT/$iface/rp_filter")"
-            [[ "$prior_rp" =~ ^[0-2]$ ]] || return 1
+            [[ "$prior_rp" =~ ^[0-2]$ ]] || { warn "недопустимое значение rp_filter для $iface."; return 1; }
             filters+="${filters:+,}$iface:$prior_rp"
         fi
     done
+    SERVICE_UP_CLEANUP_NEEDED=1
+    SERVICE_UP_FAILURE_DETAIL="Не удалось сохранить состояние или настроить IPv4 forwarding/rp_filter"
     save_runtime_state "$prior_rp" "$endpoint_ips" "" "$filters" || return 1
     for iface in "${TARGET_LIST[@]}"; do
         [[ ! -e "$PROC_SYS_IPV4_CONF_ROOT/$iface/rp_filter" ]] || printf '0' >"$PROC_SYS_IPV4_CONF_ROOT/$iface/rp_filter" || return 1
     done
     if ((${#TARGET_LIST[@]})); then sysctl -q -w net.ipv4.ip_forward=1 >/dev/null || return 1; fi
-    wg-quick up "$WG_CONFIG" >/dev/null || return 1
+    wg-quick up "$WG_CONFIG" >/dev/null || { warn "wg-quick не смог поднять интерфейс $WG_IFACE; подробности в журнале службы."; return 1; }
     iface_index="$(interface_ifindex)" || { warn "не удалось определить индекс WARP."; return 1; }
     if [[ "$ROUTING_MODE" == "host" ]]; then
         # wg may resolve another address than preflight DNS. Protect its actual
         # endpoint before enabling local WARP routing, without rewriting the profile.
-        live_ips="$(live_endpoint_ipv4)" || return 1
+        live_ips="$(live_endpoint_ipv4)" || { warn "не удалось прочитать endpoint поднятого WireGuard-интерфейса."; return 1; }
         endpoint_ips="$(printf '%s\n' "$endpoint_ips" "$live_ips" | tr ',' '\n' | sed '/^$/d' | sort -u | paste -sd ',' -)"
     fi
+    SERVICE_UP_FAILURE_DETAIL="Не удалось сохранить состояние поднятого WARP-интерфейса"
     save_runtime_state "$prior_rp" "$endpoint_ips" "$iface_index" "$filters" || return 1
+    SERVICE_UP_FAILURE_DETAIL="Не удалось прочитать основную таблицу IPv4-маршрутов"
     main_routes="$(ip -4 route show table main)" || return 1
     if grep -Eq "(^|[[:space:]])dev[[:space:]]+$WG_IFACE([[:space:]]|$)" <<<"$main_routes"; then warn "WARP появился в основной таблице."; return 1; fi
-    warp_ip="$(profile_ipv4)"; [[ -n "$warp_ip" ]] || return 1
+    warp_ip="$(profile_ipv4)"; [[ -n "$warp_ip" ]] || { warn "в профиле WARP нет IPv4-адреса."; return 1; }
+    SERVICE_UP_FAILURE_DETAIL="Не удалось установить маршруты или firewall-правила WARP"
     ip -4 route add default dev "$WG_IFACE" table "$TABLE_ID" || return 1
     warp_nat_rule A || return 1
     if [[ "$ROUTING_MODE" == "host" ]]; then
@@ -1680,33 +1747,55 @@ service_up_steps() {
         iptables -I FORWARD 1 -i "$WG_IFACE" -o "$iface" -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment "$RULE_COMMENT" -j ACCEPT || return 1
         ip -4 rule add iif "$iface" table "$TABLE_ID" priority "$((RULE_PRIORITY + 1))" || return 1
     done
+    SERVICE_UP_FAILURE_DETAIL="Фактическая проверка WARP не прошла"
     perform_warp_test && managed_routing_is_good || return 1
     if [[ "$ROUTING_MODE" == "host" ]]; then perform_full_host_test || { warn "локальный выход сервера не прошёл проверку."; return 1; }; fi
     write_health healthy "WARP работает; выходной IP ${WARP_EXIT_IP:-не определён}"
 }
 
-service_up() {
-    local rc=0
+service_up_failed() {
+    local rc=$1 detail=${SERVICE_UP_FAILURE_DETAIL:-Запуск WARP не удался}
+    ((rc != 0)) || return 0
+    SERVICE_UP_DIAGNOSTICS_ACTIVE=0
+    if ((SERVICE_UP_CLEANUP_NEEDED)); then
+        if ((SERVICE_UP_PREEXISTING_IFACE == 0)) && runtime_down; then
+            detail+="; выполнен откат"
+        else
+            detail+="; полный откат не подтверждён, требуется проверка оставшегося состояния"
+        fi
+    fi
+    write_health failed "$detail"
+    log_event ERROR "$detail"
+}
+
+service_up() (
+    # Contain die/exit from validation too: the EXIT trap records the exact cause.
+    # Validate ownership before creating diagnostic state, including on system boot.
+    ensure_owned_paths_are_safe
+    load_state
     SERVICE_UP_PREEXISTING_IFACE=0
+    SERVICE_UP_CLEANUP_NEEDED=0
+    SERVICE_UP_DIAGNOSTICS_ACTIVE=1
+    SERVICE_UP_FAILURE_DETAIL="Запуск WARP не удался"
+    write_health starting "Выполняется запуск и проверка WARP"
+    trap 'service_up_failed "$?"' EXIT
     if service_up_steps; then
         if [[ "$ROUTING_MODE" == "host" ]]; then
-            log_event "ROUTING" "весь исходящий IPv4-трафик сервера направлен через WARP; SSH-порты $SSH_PORTS защищены"
+            log_event ROUTING "весь исходящий IPv4-трафик сервера направлен через WARP; SSH-порты $SSH_PORTS защищены"
         else
-            log_event "ROUTING" "WARP включён только для интерфейсов $TARGET_IFACES"
+            log_event ROUTING "WARP включён только для интерфейсов $TARGET_IFACES"
         fi
-        return 0
     else
-        rc=$?
-        if ((SERVICE_UP_PREEXISTING_IFACE == 0)) && runtime_down; then
-            write_health "failed" "Запуск или проверка WARP не удались; выполнен откат"
-            log_event "ERROR" "запуск WARP в режиме $ROUTING_MODE для $TARGET_IFACES не прошёл проверку; выполнен откат"
-        else
-            write_health "failed" "Запуск WARP не удался; требуется проверка оставшегося интерфейса"
-            log_event "ERROR" "запуск WARP в режиме $ROUTING_MODE для $TARGET_IFACES не удался; полный откат не подтверждён"
-        fi
-        ((rc != 0)) || rc=1
-        return "$rc"
+        exit "$?"
     fi
+)
+
+report_start_failure() {
+    if [[ "$(state_get STATUS "$HEALTH_FILE")" != failed ]]; then
+        write_health failed "Служба WARP не запустилась; подробности в журнале systemd"
+    fi
+    warn "причина отказа: $(state_get DETAIL "$HEALTH_FILE")"
+    say "Подробности: sudo journalctl -u $SERVICE -n 100 --no-pager"
 }
 
 write_units() {
@@ -1903,11 +1992,13 @@ install_manager() {
     write_units
     systemctl enable "$SERVICE" >>"$INSTALL_LOG" 2>&1
     info "Запускаю WARP и выполняю фактическую проверку..."
+    write_health starting "Выполняется запуск службы WARP"
     if ! systemctl start "$SERVICE" >>"$INSTALL_LOG" 2>&1; then
         systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
         if ! runtime_down; then
             die "установка сохранена, но интерфейс $WG_IFACE остался. Повторный запуск остановлен; проверьте журнал службы."
         fi
+        report_start_failure
         warn "установка сохранена, но WARP отключён из-за ошибки проверки."
         die "посмотрите: journalctl -u $SERVICE -n 50 --no-pager"
     fi
@@ -1944,11 +2035,13 @@ enable_manager() {
         ok "WARP уже включён и работает для сохранённой конфигурации."
         return 0
     fi
+    write_health starting "Выполняется запуск службы WARP"
     if ! systemctl restart "$SERVICE" >/dev/null 2>&1; then
         systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
         if ! runtime_down; then
             die "WARP не удалось включить; интерфейс $WG_IFACE остался. Повторный запуск остановлен."
         fi
+        report_start_failure
         die "WARP не прошёл проверку и оставлен отключённым."
     fi
     systemctl enable --now "$CHECK_TIMER" >/dev/null 2>&1
@@ -1969,6 +2062,7 @@ disable_manager() {
     systemctl disable --now "$CHECK_TIMER" >/dev/null 2>&1 || true
     systemctl disable --now "$SERVICE" >/dev/null 2>&1 || runtime_down
     runtime_down || die "отключение WARP не завершено: интерфейс $WG_IFACE остался."
+    write_health disabled "Маршрутизация через WARP отключена пользователем"
     log_event "ACTION" "WARP отключён пользователем с сохранением настроек"
     ok "WARP безопасно отключён. Регистрация, профиль и выбранный режим сохранены."
 }
@@ -2068,8 +2162,12 @@ health_check() {
             write_health "failed" "Служба WARP не активна, но интерфейс остался"
             warn "служба WARP не активна, но интерфейс $WG_IFACE остался."
         else
-            write_health "disabled" "Служба WARP не активна"
-            warn "WARP отключён."
+            if [[ "$(state_get STATUS "$HEALTH_FILE")" == failed ]]; then
+                warn "WARP отключён после ошибки: $(state_get DETAIL "$HEALTH_FILE")"
+            else
+                write_health "disabled" "Служба WARP не активна"
+                warn "WARP отключён."
+            fi
         fi
         return 1
     fi
@@ -2149,6 +2247,9 @@ show_status() {
     say "WARP активен: $active; автозапуск: $enabled; автопроверка: $timer"
     say "Установленный wgcf: $(installed_wgcf_version || true)"
     say "Последняя проверка: ${health:-неизвестно}; $(format_server_datetime "$checked")"
+    if [[ "$health" == failed ]]; then
+        say "Причина отказа: $(state_get DETAIL "$HEALTH_FILE")"
+    fi
     if ip -4 route show table main 2>/dev/null | grep -Eq "(^|[[:space:]])dev[[:space:]]+$WG_IFACE([[:space:]]|$)"; then
         warn "WARP неожиданно присутствует в основной таблице маршрутов."
     fi

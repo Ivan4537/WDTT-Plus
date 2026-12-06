@@ -8,7 +8,8 @@ SCRIPT="$ROOT_DIR/warp-interface-manager.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 bash -n "$SCRIPT"
 bash -n "$0"
-[[ "$(bash "$SCRIPT" --version)" == *1.4.0* ]] || fail 'неверная версия'
+[[ "$(bash "$SCRIPT" --version)" == *1.4.1* ]] || fail 'неверная версия'
+bash "$ROOT_DIR/tests/regression-tests.sh"
 bash "$SCRIPT" self-test >/dev/null
 bash "$SCRIPT" scan >/dev/null
 help_output="$(bash "$SCRIPT" --help)"
@@ -124,8 +125,27 @@ ip -4 rule add iif tun-test table 51999 priority 17000
 [[ "$(interface_protection_reason tun-test)" == 'уже участвует в сторонней policy routing' ]] || fail 'не обнаружена чужая policy routing'
 ip -4 rule del iif tun-test table 51999 priority 17000
 iptables -A FORWARD -i tun-test -m comment --comment FOREIGN_TEST_RULE -j ACCEPT
-[[ "$(interface_protection_reason tun-test)" == 'уже участвует в сторонних firewall-правилах' ]] || fail 'не обнаружен чужой firewall'
+[[ -z "$(interface_protection_reason tun-test)" ]] || fail 'простое разрешающее правило защищает интерфейс'
+select_state tun-test
+service_up
+health_is_good || fail 'разрешающие правила VPN мешают WARP'
+runtime_down
+iptables -C FORWARD -i tun-test -m comment --comment FOREIGN_TEST_RULE -j ACCEPT || fail 'потеряно чужое разрешающее правило'
 iptables -D FORWARD -i tun-test -m comment --comment FOREIGN_TEST_RULE -j ACCEPT
+iptables -A FORWARD -i tun-test -m comment --comment MRTT_MANAGED -j DROP
+[[ "$(interface_protection_reason tun-test)" == 'уже участвует в сторонних firewall-правилах' ]] || fail 'не обнаружен чужой firewall'
+if service_up >/dev/null 2>&1; then fail 'неподтверждённый конфликт запустил WARP'; fi
+[[ "$(state_get STATUS "$HEALTH_FILE")" == failed && "$(state_get DETAIL "$HEALTH_FILE")" == *'интерфейс tun-test защищён'* ]] || fail 'потеряна причина отказа проверки интерфейса'
+iptables -C FORWARD -i tun-test -m comment --comment MRTT_MANAGED -j DROP || fail 'потеряно чужое ограничение'
+iptables -D FORWARD -i tun-test -m comment --comment MRTT_MANAGED -j DROP
+runtime_down
+[[ "$(state_get STATUS "$HEALTH_FILE")" == failed ]] || fail 'очистка затёрла отказ статусом disabled'
+failed_health_hash="$(sha256sum "$HEALTH_FILE")"
+if health_check 0 >/dev/null 2>&1; then fail 'остановленная после ошибки служба прошла проверку'; fi
+[[ "$(sha256sum "$HEALTH_FILE")" == "$failed_health_hash" ]] || fail 'проверка остановленной службы затёрла отказ'
+[[ "$(show_status)" == *'Причина отказа: интерфейс tun-test защищён'* ]] || fail 'статус скрывает причину отказа'
+disable_manager >/dev/null
+[[ "$(state_get STATUS "$HEALTH_FILE")" == disabled ]] || fail 'явное отключение не сбросило старую ошибку'
 export WIM_TEST_FOREIGN_WARP_EVIDENCE='тестовый сторонний WARP'
 if (assert_no_foreign_warp >/dev/null 2>&1); then fail 'разрешён сторонний WARP'; fi
 unset WIM_TEST_FOREIGN_WARP_EVIDENCE
@@ -275,6 +295,10 @@ assert_clean
 select_state tun-test,tun-second host 2222
 export WIM_MOCK_FAIL_CURL=1
 if service_up; then fail 'провал trace принят'; fi
+[[ "$(state_get STATUS "$HEALTH_FILE")" == failed && "$(state_get DETAIL "$HEALTH_FILE")" == *'Cloudflare trace недоступен'* ]] || fail 'потеряна причина провала trace'
+if (enable_manager >"$mock_root/enable-error" 2>&1); then fail 'неудачный enable принят'; fi
+grep -q 'причина отказа: Cloudflare trace недоступен' "$mock_root/enable-error" || fail 'enable скрывает причину отказа'
+[[ "$(state_get STATUS "$HEALTH_FILE")" == failed ]] || fail 'enable затёр ошибку повторной очисткой'
 unset WIM_MOCK_FAIL_CURL
 assert_clean
 export WIM_MOCK_FAIL_OUTPUT_ADD=1
@@ -339,4 +363,4 @@ choose_interface <<< $'2\n1 1\n999999999999999999\n1 2\nРИСК tun-second\n' >
         [[ "$?" == 2 ]] || fail 'неверный код возврата в меню'
     fi
 )
-printf 'OK: безопасные проверки 1.4.0 пройдены.\n'
+printf 'OK: безопасные проверки 1.4.1 пройдены.\n'

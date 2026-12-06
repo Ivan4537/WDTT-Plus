@@ -142,8 +142,12 @@ elif name == 'iptables':
     save()
 elif name == 'iptables-save':
     if fault('FAIL_IPTABLES_SAVE'): sys.exit(1)
-    for entry in state['firewall']: print('-A ' + ' '.join(entry[1:]))
-    if fault('FOREIGN_MARK'): print('-A OUTPUT -j MARK --set-xmark 0x1/0xffffffff')
+    for table in ('mangle', 'filter', 'nat'):
+        print('*' + table)
+        for entry in state['firewall']:
+            if entry[0] == table: print('-A ' + ' '.join(entry[1:]))
+        if table == 'mangle' and fault('FOREIGN_MARK'): print('-A OUTPUT -j MARK --set-xmark 0x1/0xffffffff')
+        print('COMMIT')
 elif name == 'nft':
     if fault('FAIL_NFT'): sys.exit(1)
     if fault('FOREIGN_MARK'): print('meta mark set 0x1')
