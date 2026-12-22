@@ -38,6 +38,12 @@ jobs:
       - run: go test -timeout 180s ./...
       - run: go test -timeout 120s ./...
         working-directory: go_client
+      - name: Сборка служебного модуля сервера для контрактов
+        run: go build -mod=readonly -buildvcs=false -trimpath '-ldflags=-s -w' -o app/src/main/assets/server-operation ./server-update
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
       - run: ./gradlew :app:testDebugUnitTest --no-daemon
       - run: dotnet restore windows/tests/Tarvis.Protocol.Tests/Tarvis.Protocol.Tests.csproj --locked-mode
       - run: dotnet test windows/tests/Tarvis.Protocol.Tests/Tarvis.Protocol.Tests.csproj -c Release --no-restore
