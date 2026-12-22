@@ -12,7 +12,8 @@ import org.junit.Test
 class ServerOperationTest {
     @Test fun `abandoned prepared copy recovers without the application`() {
         val root = Files.createTempDirectory("wdtt-android-operation-").toFile()
-        val source = listOf(File("src/main/assets/server-operation"), File("app/src/main/assets/server-operation")).first { it.isFile }
+        val repository = listOf(File(".."), File(".")).first { File(it, "server-update").isDirectory }
+        val source = File(root, "server-operation")
         val tools = File(root, "tools").apply { mkdir() }
         File(tools, "python3").apply { writeText("#!/bin/sh\nexit 127\n"); setExecutable(true) }
         val active = File(root, "active").apply { writeText("yes") }
@@ -40,11 +41,11 @@ class ServerOperationTest {
             """.trimIndent() + "\n")
             setExecutable(true)
         }
-        fun run(vararg command: String): String {
+        fun run(vararg command: String, timeoutSeconds: Long = 20): String {
             val builder = ProcessBuilder(*command).redirectErrorStream(true)
             builder.environment()["PATH"] = tools.path + ":" + System.getenv("PATH")
             val process = builder.start()
-            assertTrue("process timed out", process.waitFor(20, TimeUnit.SECONDS))
+            assertTrue("process timed out", process.waitFor(timeoutSeconds, TimeUnit.SECONDS))
             val output = process.inputStream.bufferedReader().readText()
             assertEquals(output, 0, process.exitValue())
             return output
@@ -54,6 +55,8 @@ class ServerOperationTest {
         val prepare = File(root, "prepare.sh").apply { writeText(prepareServerUpdateRollbackScript(paths, attempt)); Files.setPosixFilePermissions(toPath(), PosixFilePermissions.fromString("rw-------")) }
         val operation = arrayOf(source.canonicalPath, "--test-root", root.path)
         try {
+            run("go", "build", "-buildvcs=false", "-trimpath", "-o", source.path,
+                File(repository, "server-update").canonicalPath, timeoutSeconds = 120)
             run(*operation, "arm", attempt, recovery.path)
             assertTrue(run(*operation, "step", attempt, prepare.path).contains("WDTT_UPDATE_BACKUP=ready"))
             assertFalse(active.exists())
