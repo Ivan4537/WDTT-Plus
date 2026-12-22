@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"github.com/pion/turn/v5"
 	"net"
 	"sync/atomic"
@@ -73,6 +74,26 @@ func TestHashTURNCheckRejectionIsNotAClosedHash(t *testing.T) {
 	}
 	if code := hashTURNCode(err); code != "TURN_AUTH" && code != "TURN_UNREACHABLE" {
 		t.Fatalf("unexpected classification: %s", code)
+	}
+}
+
+func TestTURNQuotaClassificationIgnoresEndpointDigits(t *testing.T) {
+	for _, message := range []string{
+		"TURN UDP Allocate 127.0.0.1:54861: read udp 127.0.0.1:48612: connection refused",
+		"TURN UDP Allocate 127.0.0.1:486: Allocate error response (error 441: Wrong Credentials)",
+		"Allocate error response (error 4860: unknown)",
+	} {
+		if isTURNQuotaError(errors.New(message)) {
+			t.Fatalf("endpoint or unrelated code classified as quota: %s", message)
+		}
+	}
+	for _, message := range []string{"Allocate error response (error 486: )", "Allocation Quota Reached"} {
+		if !isTURNQuotaError(errors.New(message)) {
+			t.Fatalf("quota refusal was not recognized: %s", message)
+		}
+	}
+	if isTURNQuotaError(nil) {
+		t.Fatal("nil error classified as quota")
 	}
 }
 

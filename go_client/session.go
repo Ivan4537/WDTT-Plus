@@ -439,8 +439,7 @@ func allocateTURNOnConn(
 		if isAuthError(err) {
 			handleAuthError(creds.CacheStreamID, creds.User, creds.Pass)
 		}
-		errStr := err.Error()
-		if strings.Contains(errStr, "Quota") || strings.Contains(errStr, "486") {
+		if isTURNQuotaError(err) {
 			tc.Close()
 			return nil, nil, fmt.Errorf("TURN квота: %w", err)
 		}
@@ -499,6 +498,14 @@ func isCredentialTURNError(err error) bool {
 		strings.Contains(text, "stale nonce") ||
 		strings.Contains(text, "allocation mismatch") ||
 		strings.Contains(text, "attribute not found")
+}
+
+func isTURNQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "error 486:") || strings.Contains(text, "quota")
 }
 
 func isTURNCapacityError(err error) bool {

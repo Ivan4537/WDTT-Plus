@@ -79,7 +79,7 @@ func probeHashTURN(ctx context.Context, input hashTURNProbeInput) (string, error
 		if isAuthError(err) {
 			return "", &hashTURNError{"TURN_AUTH"}
 		}
-		if strings.Contains(err.Error(), "486") || strings.Contains(strings.ToLower(err.Error()), "quota") {
+		if isTURNQuotaError(err) {
 			return "", &hashTURNError{"TURN_LIMIT"}
 		}
 	}
