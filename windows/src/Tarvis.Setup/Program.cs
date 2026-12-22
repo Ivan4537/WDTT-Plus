@@ -170,9 +170,11 @@ internal static class Package
                     ExplainMsiFailure(removal, log);
                     return removal;
                 }
-                // SecureRepair resolves the source using the name recorded at the
-                // original installation, which may have used a separate MSI.
-                string path = Path.Combine(directory, operation == "repair" ? InstalledPackageName() : "Tarvis.msi");
+                // SecureRepair resolves the original package name. Keep new EXE
+                // installations compatible with the matching standalone MSI.
+                string packageName = operation == "repair" ? InstalledPackageName() :
+                    SetupWorkflow.ValidatePackageName(Metadata("PackageFileName"));
+                string path = Path.Combine(directory, packageName);
                 using var locked = await ExtractAsync("Tarvis.Setup.Package.msi", path, Metadata("PackageSha256"));
                 int result = await StartInstallerAsync(operation == "repair" ? "/fvamus" : "/i", path, sid, log);
                 ExplainMsiFailure(result, log);

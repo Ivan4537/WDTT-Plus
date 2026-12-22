@@ -24,6 +24,7 @@
     </AssemblyAttribute>
     <AssemblyMetadata Include="WintunSha256" Value="$(WintunHash)" />
     <AssemblyMetadata Include="PackageProductCode" Value="$(InstallerProductCode)" />
+    <AssemblyMetadata Include="PackageFileName" Value="$([System.IO.Path]::GetFileName('$(InstallerPackage)'))" />
   </ItemGroup>
   <Target Name="ValidateInstallerInputs" BeforeTargets="PrepareForBuild">
     <Error Condition="!Exists('$(InstallerPackage)') Or !Exists('$(InstallerIcon)')" Text="Укажите проверенный MSI и значок InstallerPackage/InstallerIcon." />
