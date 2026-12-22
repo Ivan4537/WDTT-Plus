@@ -465,8 +465,8 @@ class DeployDataSafetyTest {
         assertEquals("old-owner", prepared.getString("main_password"))
         assertEquals("old-admin", prepared.getString("admin_id"))
         assertEquals("old-token", prepared.getString("bot_token"))
-        assertEquals("1.1.1.1", prepared.getString("dns"))
-        assertEquals("56000,56001,9000", prepared.getString("default_ports"))
+        assertEquals("9.9.9.9", prepared.getString("dns"))
+        assertEquals("56100,56101,9100", prepared.getString("default_ports"))
         assertEquals("keep-me", prepared.getString("future_compatible_field"))
         assertTrue(prepared.getJSONObject("passwords").has("ABCDEFGHJKLMNPQR"))
     }

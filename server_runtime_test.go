@@ -22,6 +22,75 @@ import (
 
 type updateRoundTripFunc func(*http.Request) (*http.Response, error)
 
+func TestClientConnectionSnapshotTracksWorkersNotAccessRights(t *testing.T) {
+	previous := accessRuntimes
+	accessRuntimes = newAccessRuntimeRegistry()
+	t.Cleanup(func() { accessRuntimes = previous })
+	identity := accessIdentity{id: "pass:" + wrapKeyID("presence-fixture"), password: "presence-fixture"}
+	if state, _ := accessRuntimes.clientConnectionSnapshot(identity.password, "", time.Now()); state != "offline" {
+		t.Fatal("an unused access was reported online")
+	}
+	_, _, releaseFirst, ok := acquireAccessWorkerSession(identity, nil)
+	if !ok {
+		t.Fatal("first worker rejected")
+	}
+	defer releaseFirst()
+	_, second, releaseSecond, ok := acquireAccessWorkerSession(identity, nil)
+	if !ok {
+		t.Fatal("second worker rejected")
+	}
+	defer releaseSecond()
+	releaseFirst()
+	if state, _ := accessRuntimes.clientConnectionSnapshot(identity.password, "", time.Now()); state != "online" {
+		t.Fatal("one remaining worker must keep the client online")
+	}
+	if state, _ := accessRuntimes.clientConnectionSnapshot("other", "", time.Now()); state != "offline" {
+		t.Fatal("another access inherited this connection")
+	}
+	second.retired.Store(true)
+	if state, _ := accessRuntimes.clientConnectionSnapshot(identity.password, "", time.Now()); state != "offline" {
+		t.Fatal("a retired generation must not be reported online")
+	}
+	releaseSecond()
+	if state, seen := accessRuntimes.clientConnectionSnapshot(identity.password, "", time.Now()); state != "offline" || seen <= 0 {
+		t.Fatal("disconnect did not retain the last contact time")
+	}
+}
+
+func TestClientConnectionSnapshotDoesNotAttributeAnotherDevice(t *testing.T) {
+	r := newAccessRuntimeRegistry()
+	worker := &accessWorkerLease{deviceID: "old-device"}
+	r.items["pass:"+wrapKeyID("fixture")] = &accessRuntime{identity: accessIdentity{id: "pass:" + wrapKeyID("fixture"), password: "fixture"},
+		workers: map[*accessWorkerLease]struct{}{worker: {}}}
+	if state, _ := r.clientConnectionSnapshot("fixture", "new-device", time.Now()); state != "offline" {
+		t.Fatal("a different bound device inherited the old connection")
+	}
+}
+
+func TestBotClientConnectionSummaryDoesNotConfuseRecentConfigOrAccessWithOnline(t *testing.T) {
+	previous := accessRuntimes
+	accessRuntimes = newAccessRuntimeRegistry()
+	t.Cleanup(func() { accessRuntimes = previous })
+	now := time.Now()
+	entry := &PasswordEntry{}
+	device := &ClientDevice{LastSeenAt: now.Unix()}
+	if got := botClientConnectionSummary("fixture", entry, device, now); !strings.Contains(got, "Офлайн") || !strings.Contains(got, "последняя связь") {
+		t.Fatal("a recent GETCONF alone was treated as online")
+	}
+	_, release, ok := acquireAccessWorker(accessIdentity{id: "pass:" + wrapKeyID("fixture"), password: "fixture"})
+	if !ok {
+		t.Fatal("worker rejected")
+	}
+	defer release()
+	if got := botClientConnectionSummary("fixture", entry, device, now); !strings.Contains(got, "Онлайн") {
+		t.Fatal("live worker missing in bot summary")
+	}
+	entry.IsDeactivated = true
+	if got := botClientConnectionSummary("fixture", entry, device, now); !strings.Contains(got, "Офлайн") {
+		t.Fatal("deactivated access was reported online")
+	}
+}
+
 func (fn updateRoundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return fn(request)
 }
@@ -115,21 +184,21 @@ func TestWrapIdentityBecomesAvailableAfterFirstRead(t *testing.T) {
 		inner: &singlePacketConn{packet: wire, remote: remote},
 		keys:  store,
 	}
-	if _, ok := wrappedIdentity(remote); ok {
+	if _, ok := wrappedIdentity(remote, conn.LocalAddr()); ok {
 		t.Fatal("identity unexpectedly existed before the first WRAP read")
 	}
 	plain := make([]byte, 256)
 	if _, _, err := conn.ReadFrom(plain); err != nil {
 		t.Fatal(err)
 	}
-	identity, ok := wrappedIdentity(remote)
+	identity, ok := wrappedIdentity(remote, conn.LocalAddr())
 	if !ok || identity.password != "client-secret" {
 		t.Fatalf("identity was not registered by the first WRAP read: %#v", identity)
 	}
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := wrappedIdentity(remote); ok {
+	if _, ok := wrappedIdentity(remote, conn.LocalAddr()); ok {
 		t.Fatal("identity remained registered after closing the connection")
 	}
 }

@@ -79,3 +79,19 @@ func TestBotClientCreateAndPasswordChangeAreLive(t *testing.T) {
 		t.Fatal("bot password replacement lost the client or its binding")
 	}
 }
+
+func TestClientTransferPreservesClientLabelPunctuation(t *testing.T) {
+	const name = "@Иван_1-# [дом] * + `тест` \\"
+	const password = "ABCDEFGHJKLMNPQR"
+	encoded, err := encodeClientTransfer(password, &PasswordEntry{Label: name, VkHash: "abcdefghijklmnop", DeviceID: "phone", DownBytes: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := decodeClientTransfer(encoded)
+	if err != nil || payload.Label != name || payload.Password != password || payload.VkHash != "abcdefghijklmnop" {
+		t.Fatalf("transfer changed label or access: %v", err)
+	}
+	if strings.Contains(encoded, "device_id") || strings.Contains(encoded, "down_bytes") {
+		t.Fatal("label support changed portable fields")
+	}
+}

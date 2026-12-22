@@ -161,11 +161,6 @@ private const val MAX_SERVER_BACKUP_FILE_CHARS = 16_000_000
 private const val MAX_SERVER_DATABASE_CHARS = 5_000_000
 private const val MAX_SERVER_WG_KEYS_CHARS = 4_096
 private const val MAX_SERVER_OUTBOUND_PROFILE_CHARS = 2_000_000
-internal const val WGCF_VERSION = "2.2.32"
-private const val WGCF_LINUX_AMD64_SHA256 = "2ff97f2201972ce582a424455d50a3719a380eef0cd1f3144f7779348e122a2c"
-private const val WGCF_LINUX_AMD64_URL =
-    "https://github.com/ViRb3/wgcf/releases/download/v$WGCF_VERSION/wgcf_${WGCF_VERSION}_linux_amd64"
-private const val WGCF_LATEST_RELEASE_API = "https://api.github.com/repos/ViRb3/wgcf/releases/latest"
 internal const val THREEPROXY_VERSION = "0.9.7"
 private const val THREEPROXY_SOURCE_SHA256 =
     "efe862ef8b7c0ddf7b1c45d6b5d72f0b7cd0a3c54447419c7f1bd2239a06fc30"
@@ -473,6 +468,7 @@ private data class PendingExistingConnectionApply(
     val connection: ExistingServerConnection,
     val profileIndex: Int,
     val target: OutboundSshTarget,
+    val accessKey: String,
     val localProfile: ServerAdminProfileInfo,
     val serverProfile: ServerAdminProfileInfo,
     val diffLines: List<String>
@@ -499,7 +495,8 @@ internal data class DeployRequest(
     val wgPort: Int,
     val localPort: Int,
     val dns1: String,
-    val dns2: String
+    val dns2: String,
+    val disableBot: Boolean = false
 )
 
 private data class ExistingInstallInfo(
@@ -1252,6 +1249,7 @@ fun DeployTab(
     val setupCompletion by settingsStore.deploySetupCompletion.collectAsStateWithLifecycle(initialValue = null)
     var showFirstServerSetup by remember(activeProfile) { mutableStateOf(false) }
     var setupInitial by remember(activeProfile) { mutableStateOf<ServerSetupDraft?>(null) }
+    var pendingBotAction by remember(activeProfile) { mutableIntStateOf(0) }
     var accessSaveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var openingSetup by remember { mutableStateOf(false) }
     var setupOpenError by remember(activeProfile) { mutableStateOf("") }
@@ -1414,7 +1412,7 @@ fun DeployTab(
     var backupRetentionInput by rememberSaveable { mutableStateOf("14") }
     var pendingBackupDelete by remember { mutableStateOf<ServerStoredBackupInfo?>(null) }
     var existingConnectBusy by remember { mutableStateOf(false) }
-    var existingConnectStatus by rememberSaveable(activeProfile) { mutableStateOf("") }
+    var existingConnectMessage by remember(activeProfile) { mutableStateOf<ServerConnectionActionMessage?>(null) }
     var pendingExistingConnectionApply by remember(activeProfile) { mutableStateOf<PendingExistingConnectionApply?>(null) }
     var serverDiagnosticsBusy by remember { mutableStateOf(false) }
     var serverDiagnosticsReport by remember { mutableStateOf<DeviceCompatibilityReport?>(null) }
@@ -1618,14 +1616,6 @@ fun DeployTab(
         backupBusy = false
     }
 
-    LaunchedEffect(selectedSshAuthMode) {
-        if (existingConnectStatus.contains("SSH-ключ", ignoreCase = true) ||
-            existingConnectStatus.contains("приватный", ignoreCase = true)
-        ) {
-            existingConnectStatus = ""
-        }
-    }
-
     val outboundTargetKey = remember(
         ip,
         login,
@@ -1635,17 +1625,14 @@ fun DeployTab(
         primarySshPort,
         selectedSshAuthMode
     ) {
-        listOf(
-            ip.trim(),
-            login.ifBlank { "root" },
-            primarySshPort.toString(),
-            selectedSshAuthMode,
-            password.hashCode().toString(),
-            savedSshPrivateKey.hashCode().toString(),
-            savedSshKeyPassphrase.hashCode().toString()
-        ).joinToString("\u0000")
+        serverAccessPresentationKey(ip, login, primarySshPort, selectedSshAuthMode,
+            password, savedSshPrivateKey, savedSshKeyPassphrase)
     }
     val currentOutboundTargetKey by rememberUpdatedState(outboundTargetKey)
+    val existingConnectStatus = existingConnectMessage?.forTarget(outboundTargetKey).orEmpty()
+    fun updateExistingConnectStatus(text: String, targetKey: String = outboundTargetKey) {
+        existingConnectMessage = ServerConnectionActionMessage(targetKey, text)
+    }
     LaunchedEffect(outboundTargetKey) {
         val cached = OutboundProcessCache.get(outboundTargetKey)
         outboundSnapshot = cached?.snapshot
@@ -1979,10 +1966,12 @@ fun DeployTab(
         )
         if (currentActiveProfile != profileIndex) return
 
-        existingConnectStatus = when (source) {
+        updateExistingConnectStatus(when (source) {
             OwnerProfileSource.Server -> "Готово: данные восстановлены с сервера в приложение. Сервер не изменялся. Адрес: ${connection.host}; порты: ${ports.first}, ${ports.second}, ${ports.third}."
             OwnerProfileSource.LocalOnly -> "Готово: подключение настроено по данным сервера, но сохранённого профиля владельца на нём нет — локальные поля «Туннеля» оставлены без изменений. Сервер не изменялся."
-        }
+        }, serverAccessPresentationKey(connection.host, target.user, target.port,
+            if (target.allowPasswordAuthentication) "password" else "key",
+            target.pass, target.privateKey, target.keyPassphrase))
     }
 
     fun launchDeploy(request: DeployRequest, mode: DeployMode) {
@@ -2018,6 +2007,7 @@ fun DeployTab(
                     mainPass = request.mainPass,
                     adminId = request.adminId,
                     botToken = request.botToken,
+                    disableBot = request.disableBot,
                     dtlsPort = request.dtlsPort,
                     wgPort = request.wgPort,
                     localPort = request.localPort,
@@ -2097,11 +2087,11 @@ fun DeployTab(
                     } else {
                         DeployManager.updateProgress(0.985f, "Профиль владельца и настройки выходного IP сохранены на сервере без изменений...")
                     }
-                    if (mode == DeployMode.FreshInstall && importPlan == null) {
+                    if ((mode == DeployMode.FreshInstall || request.disableBot) && importPlan == null) {
                         settingsStore.saveServerSetup(deployProfile, request.host, request.user, request.pass, request.sshPort,
                             request.privateKey, request.keyPassphrase, if (request.allowPasswordAuthentication) "password" else "key",
                             request.mainPass, request.adminId, request.botToken, request.dns1, request.dns2,
-                            request.dtlsPort, request.wgPort, request.localPort, completeFirstInstallation = true)
+                            request.dtlsPort, request.wgPort, request.localPort, completeFirstInstallation = mode == DeployMode.FreshInstall)
                     } else {
                         settingsStore.finishServerSetup(deployProfile)
                     }
@@ -2112,6 +2102,8 @@ fun DeployTab(
                         "Деплой успешно завершён. Серверная часть TARVIS " +
                             "${DeployManager.installedServerVersion.value}; состояние службы сохранено согласно выбранной операции."
                     )
+                    if (request.disableBot) TunnelManager.addDeploySuccessLog("Telegram-бот сервера отключён; запись настроек проверена.")
+                    pendingBotAction = 0
                     successProfile = deployProfile
                     firstInstallTunnelProfile = null
                     successCountdown = 5
@@ -2415,7 +2407,7 @@ fun DeployTab(
             try {
                 if (preflightRouteMode != null) {
                     DeployManager.updateProgress(0.04f, "Проверяю текущий выход перед переключением...")
-                    val before = readOutboundServerSnapshot(context, target)
+                    val before = readOutboundServerSnapshot(context, target, reportProgress = false)
                     if (!acceptOutboundSnapshot(requestTargetKey, before)) return@launch
                     before.routeConflictMessage?.let { conflict ->
                         outboundStatus = "Установка остановлена. $conflict"
@@ -2428,7 +2420,7 @@ fun DeployTab(
 
                 val actionResult = action(target).ifBlank { "$title: готово" }
                 val afterSnapshot = runCatching {
-                    readOutboundServerSnapshot(context, target)
+                    readOutboundServerSnapshot(context, target, reportProgress = false)
                 }.onSuccess {
                     acceptOutboundSnapshot(requestTargetKey, it)
                 }.onFailure {
@@ -2723,37 +2715,7 @@ fun DeployTab(
                 sshPrivateKey = savedSshPrivateKey
             )
         ) {
-            AppSectionCard(
-                containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Icon(
-                        Icons.Default.CloudUpload,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            "Нужно обновить серверную часть",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
-                        Text(
-                            "Для профиля «${vpnProfileDisplayName(activeProfile, profileNames)}» выберите «Установить» → «Обновить сервер» → «Обновить с сохранением». После успешного обновления это напоминание исчезнет.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
-                    }
-                }
-            }
+            ServerMigrationNoticeCard(vpnProfileDisplayName(activeProfile, profileNames))
         }
 
         val importCanProvideMainPassword = selectedImportMode == ServerImportMode.Replace &&
@@ -2821,30 +2783,13 @@ fun DeployTab(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(ip.ifBlank { "Сервер не указан" }, style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        if (primarySshAccessReady) "SSH · ${if (selectedSshAuthMode == "key") "ключ" else "пароль"} · порт $primarySshPort"
-                        else "Нужны настройки SSH",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                ServerSetupIcon(
-                    icon = Icons.Default.Key, label = "SSH", description = "Доступ к серверу",
-                    needsAttention = !primarySshAccessReady, enabled = !serverWorkflowBusy,
-                    onClick = { showServerAccessDialog = true },
-                )
-                ServerSetupIcon(
-                    icon = Icons.Default.Settings, label = "Параметры",
-                    description = if (serverAction == "install") "Параметры установки" else "Главный пароль администратора",
-                    needsAttention = !selectedSettingsReady, enabled = !serverWorkflowBusy,
-                    onClick = { showSecretsDialog = true },
-                )
-            }
+            ServerSshConnectionRow(
+                host = ip, port = primarySshPort, authMode = selectedSshAuthMode,
+                accessReady = primarySshAccessReady, settingsReady = selectedSettingsReady,
+                busy = serverWorkflowBusy, installMode = serverAction == "install",
+                onAccess = { showServerAccessDialog = true }, onSettings = { showSecretsDialog = true },
+            )
+            ServerConnectionAddressNotice(settingsStore, activeProfile, ip, serverAction == "connect")
             if ((!primarySshAccessReady || !selectedSettingsReady) && (setupCompleted || serverAction == "connect" || selectedImportBackup != null)) {
                 Text(
                     when {
@@ -2891,14 +2836,16 @@ fun DeployTab(
                             allowPasswordAuthentication = sshCredentials.allowPasswordAuthentication,
                             sshPort = primarySshPort,
                             mainPass = effectiveMainPass,
-                            adminId = savedAdminId,
-                            botToken = savedBotToken,
+                            adminId = if (pendingBotAction == 1) savedAdminId else "",
+                            botToken = if (pendingBotAction == 1) savedBotToken else "",
                             dtlsPort = effectiveDtlsPort,
                             wgPort = effectiveWgPort,
                             localPort = effectiveLocalPort,
                             dns1 = dns1,
-                            dns2 = dns2
+                            dns2 = dns2,
+                            disableBot = pendingBotAction == 2
                         )
+                        pendingBotAction = 0 // This selection belongs to this operation only.
                         if (selectedImportBackup != null) {
                             pendingDeployImportRequest = request
                         } else {
@@ -2962,15 +2909,16 @@ fun DeployTab(
                 Button(
                     onClick = {
                         if (!primarySshAccessReady) {
-                            existingConnectStatus = primarySshAccessIssue
-                                ?: "Проверьте доступ к серверу в настройках SSH."
+                            updateExistingConnectStatus(primarySshAccessIssue
+                                ?: "Проверьте доступ к серверу в настройках SSH.")
                             return@Button
                         }
                         if (savedMainPass.isBlank()) {
-                            existingConnectStatus = "Укажите главный пароль администратора в параметрах сервера, затем повторите подключение."
+                            updateExistingConnectStatus("Укажите главный пароль администратора в параметрах сервера, затем повторите подключение.")
                             return@Button
                         }
                         val connectProfile = activeProfile
+                        val connectTargetKey = outboundTargetKey
                         val target = OutboundSshTarget(ip.trim(), login.ifBlank { "root" }, sshCredentials.password,
                             sshCredentials.privateKey, sshCredentials.privateKeyPassphrase, sshCredentials.allowPasswordAuthentication,
                             primarySshPort, savedMainPass)
@@ -2982,7 +2930,7 @@ fun DeployTab(
                         val localDns1 = dns1
                         val localDns2 = dns2
                         existingConnectBusy = true
-                        existingConnectStatus = "Проверяю главный пароль и читаю настройки сервера..."
+                        updateExistingConnectStatus("Проверяю главный пароль и читаю настройки сервера...")
                         scope.launch {
                             try {
                                 val connection = readExistingServerConnection(
@@ -2992,7 +2940,7 @@ fun DeployTab(
                                     port = target.port,
                                     adminMainPassword = target.mainPassword
                                 )
-                                if (currentActiveProfile != connectProfile) return@launch
+                                if (currentActiveProfile != connectProfile || currentOutboundTargetKey != connectTargetKey) return@launch
                                 val serverProfile = connection.adminProfile
                                 val diffLines = existingConnectionDiffLines(
                                     connection = connection,
@@ -3009,19 +2957,20 @@ fun DeployTab(
                                         connection = connection,
                                         profileIndex = connectProfile,
                                         target = target,
+                                        accessKey = connectTargetKey,
                                         localProfile = localProfile,
                                         serverProfile = serverProfile,
                                         diffLines = diffLines
                                     )
-                                    existingConnectStatus = "Данные сервера отличаются от локальных полей. Проверьте изменения перед восстановлением."
+                                    updateExistingConnectStatus("Данные сервера отличаются от локальных полей. Проверьте изменения перед восстановлением.")
                                 } else {
                                     val profile = if (serverProfile.hasSavedFields) serverProfile else localProfile
                                     val source = if (serverProfile.hasSavedFields) OwnerProfileSource.Server else OwnerProfileSource.LocalOnly
                                     applyExistingConnection(connection, connectProfile, target, profile, source)
                                 }
                             } catch (e: Exception) {
-                                if (currentActiveProfile != connectProfile) return@launch
-                                existingConnectStatus = "Ошибка подключения к готовому серверу: ${friendlyDeployError(e, "подключение")}"
+                                if (currentActiveProfile != connectProfile || currentOutboundTargetKey != connectTargetKey) return@launch
+                                updateExistingConnectStatus("Ошибка подключения к готовому серверу: ${friendlyDeployError(e, "подключение")}")
                                 DeployManager.writeError("Existing server connect error: ${e.message}")
                             } finally {
                                 existingConnectBusy = false
@@ -3057,6 +3006,7 @@ fun DeployTab(
                 var sshPortInput by rememberSaveable(activeProfile) { mutableStateOf(savedSshPort.ifBlank { "22" }) }
                 val accessProfile = activeProfile
                 fun saveAccess() {
+                    existingConnectMessage = null
                     val host = ip.trim(); val user = login; val pass = password; val port = sshPortInput
                     val previousSave = accessSaveJob
                     accessSaveJob = scope.launch {
@@ -3064,7 +3014,7 @@ fun DeployTab(
                         settingsStore.saveServerAccess(accessProfile, host, user, pass, port)
                     }
                 }
-                Text("Настройки сохраняются сразу и используются для установки, подключения и управления сервером.",
+                Text("SSH-настройки сохраняются сразу и используются для управления сервером. Чтобы обновить VPN-профиль, после сохранения выберите «Подключить» и нажмите «Подключиться».",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedTextField(
                     value = ip,
@@ -3093,7 +3043,7 @@ fun DeployTab(
                             selected = selectedSshAuthMode == mode,
                             onClick = {
                                 sshAuthMode = mode
-                                existingConnectStatus = ""
+                                updateExistingConnectStatus("")
                                 val previousSave = accessSaveJob
                                 accessSaveJob = scope.launch { previousSave?.join(); settingsStore.saveDeploySshAuthMode(mode, accessProfile) }
                             },
@@ -3260,9 +3210,10 @@ fun DeployTab(
                     val request = draft.request()
                     settingsStore.saveServerSetup(setupProfile, request.host, request.user, draft.sshPassword, request.sshPort,
                         draft.privateKey, draft.keyPassphrase, draft.authMode, request.mainPass,
-                        request.adminId, request.botToken, request.dns1, request.dns2,
+                        request.adminId.ifBlank { savedAdminId }, request.botToken.ifBlank { savedBotToken }, request.dns1, request.dns2,
                         request.dtlsPort, request.wgPort, request.localPort)
                     check(currentActiveProfile == setupProfile) { "Выбран другой профиль. Настройки сохранены в исходном профиле; установка не запущена." }
+                    existingConnectMessage = null
                     ip = request.host; login = request.user; password = draft.sshPassword
                     dns1 = request.dns1; dns2 = request.dns2; sshAuthMode = draft.authMode
                     showFirstServerSetup = false
@@ -3280,7 +3231,7 @@ fun DeployTab(
                 onDismissRequest = {
                     if (!existingConnectBusy) {
                         pendingExistingConnectionApply = null
-                        existingConnectStatus = "Подключение без установки отменено: локальные данные не изменены. Сервер также не изменялся."
+                        updateExistingConnectStatus("Подключение без установки отменено: локальные данные не изменены. Сервер также не изменялся.")
                     }
                 },
                 title = {
@@ -3288,7 +3239,7 @@ fun DeployTab(
                         title = "Данные отличаются",
                         onDismiss = {
                             pendingExistingConnectionApply = null
-                            existingConnectStatus = "Подключение без установки отменено: локальные данные и сервер не изменены."
+                            updateExistingConnectStatus("Подключение без установки отменено: локальные данные и сервер не изменены.")
                         },
                         enabled = !existingConnectBusy,
                         color = MaterialTheme.colorScheme.primary
@@ -3319,10 +3270,11 @@ fun DeployTab(
                             val selected = pending
                             pendingExistingConnectionApply = null
                             existingConnectBusy = true
-                            existingConnectStatus = "Восстанавливаю данные с сервера в приложение..."
+                            updateExistingConnectStatus("Восстанавливаю данные с сервера в приложение...")
                             scope.launch {
                                 try {
                                     check(currentActiveProfile == selected.profileIndex) { "Выбран другой профиль. Повторите подключение." }
+                                    check(currentOutboundTargetKey == selected.accessKey) { "SSH-настройки изменились. Повторите подключение к серверу." }
                                     val source = if (selected.serverProfile.hasSavedFields) {
                                         OwnerProfileSource.Server
                                     } else {
@@ -3336,7 +3288,7 @@ fun DeployTab(
                                         source = source
                                     )
                                 } catch (e: Exception) {
-                                    existingConnectStatus = "Ошибка восстановления данных: ${friendlyDeployError(e, "подключение")}"
+                                    updateExistingConnectStatus("Ошибка восстановления данных: ${friendlyDeployError(e, "подключение")}")
                                     DeployManager.writeError("Existing server owner profile apply error: ${e.message}")
                                 } finally {
                                     existingConnectBusy = false
@@ -3701,7 +3653,7 @@ fun DeployTab(
                     },
                     onCheck = {
                         runOutboundAction("Проверяю бесплатный WARP") {
-                            val snapshot = readOutboundServerSnapshot(context, it)
+                            val snapshot = readOutboundServerSnapshot(context, it, reportProgress = false)
                             outboundSnapshot = snapshot
                             if (snapshot.mode == "warp_free" && snapshot.wireGuardActive) {
                                 checkFreeWarp(it, restartOnFailure = false)
@@ -3798,20 +3750,16 @@ fun DeployTab(
         }
 
         if (showSecretsDialog) {
-            DeploySecretsDialog(
+            DeployServerParametersDialog(
                 settingsStore = settingsStore,
                 profileIndex = activeProfile,
-                initialMainPass = savedMainPass,
-                initialAdminId = savedAdminId,
-                initialBotToken = savedBotToken,
-                initialDns1 = dns1,
-                initialDns2 = dns2,
-                initialManualPortsEnabled = savedManualPorts,
-                initialServerDtlsPort = savedServerDtlsPort.toString(),
-                initialServerWgPort = savedServerWgPort.toString(),
-                onSaved = { _, _ -> },
+                settings = serverSettings,
+                dns1 = dns1,
+                dns2 = dns2,
                 onDismiss = { showSecretsDialog = false },
                 connectionOnly = serverAction == "connect",
+                initialBotAction = pendingBotAction,
+                onBotActionSaved = { pendingBotAction = it },
             )
         }
 
@@ -5551,7 +5499,7 @@ private fun FreeWarpDialog(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
-            "Для регистрации используется неофициальный wgcf $WGCF_VERSION. TARVIS скачивает закреплённую Linux amd64-сборку и перед запуском проверяет её SHA-256. Ключи и профиль остаются на сервере с правами 600.",
+            "Для регистрации используется неофициальный wgcf. При установке и восстановлении TARVIS проверяет последний стабильный выпуск на GitHub и его SHA-256. Резервный выпуск — $WGCF_VERSION. При обычном перезапуске и автопроверке обновления не скачиваются. Ключи и профиль остаются на сервере с правами 600.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -5592,6 +5540,11 @@ private fun FreeWarpDialog(
             "Устанавливается только бесплатный WARP, без WARP+ и Zero Trust. Если первый запуск нестабилен, приложение само попробует несколько MTU и endpoint WARP; если Cloudflare ограничил WARP в регионе, включение будет отменено и сохранится прямой выход.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.tertiary
+        )
+        Text(
+            "IPv4 и IPv6 выбираются автоматически. Если сервер не разрешает IPv6, WARP продолжит включение с IPv4 в той же попытке. При следующем запуске доступность IPv6 проверяется заново.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
             "«Отключить» только возвращает прямой выход и оставляет регистрацию WARP на сервере. «Удалить» стирает регистрацию, ключи, профиль и автопроверку; следующая установка создаст WARP заново.",
@@ -6137,6 +6090,42 @@ private fun OutboundDiagnosticsDialog(
             secondaryBusyText = "Возврат...",
             secondaryEnabled = cleanupEnabled,
             onSecondary = onCleanup
+        )
+    }
+}
+
+@Composable
+private fun ServerSshConnectionRow(
+    host: String,
+    port: Int,
+    authMode: String,
+    accessReady: Boolean,
+    settingsReady: Boolean,
+    busy: Boolean,
+    installMode: Boolean,
+    onAccess: () -> Unit,
+    onSettings: () -> Unit,
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("SSH: ${host.ifBlank { "сервер не указан" }}", style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(
+                if (accessReady) "SSH · ${if (authMode == "key") "ключ" else "пароль"} · порт $port"
+                else "Нужны настройки SSH",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        ServerSetupIcon(
+            icon = Icons.Default.Key, label = "SSH", description = "Доступ к серверу",
+            needsAttention = !accessReady, enabled = !busy, onClick = onAccess,
+        )
+        ServerSetupIcon(
+            icon = Icons.Default.Settings, label = "Параметры",
+            description = if (installMode) "Параметры установки" else "Главный пароль администратора",
+            needsAttention = !settingsReady, enabled = !busy, onClick = onSettings,
         )
     }
 }
@@ -7051,14 +7040,31 @@ internal fun serverDiagnosticsScript(
     fi
     ${serverWireGuardToolsDiagnosticScript().replace("\n", "\n    ")}
 
+    ${wireGuardExitDiagnosticFunctions().replace("\n", "\n    ")}
+    ${freeWarpProfileFunctions().replace("\n", "\n    ")}
     WG_EXIT="${'$'}(wdtt_diag_service_state wdtt-wg-exit.service)"
     WARP_TIMER="${'$'}(wdtt_diag_service_state wdtt-warp-watchdog.timer)"
     PROXY_SERVICE="${'$'}(wdtt_diag_service_state wdtt-3proxy.service)"
     REDSOCKS_SERVICE="${'$'}(wdtt_diag_service_state wdtt-redsocks.service)"
     OUT_DETAILS="mode=${'$'}{OUT_MODE:-direct/не задан}. wg-exit=${'$'}WG_EXIT. warp-watchdog=${'$'}WARP_TIMER. 3proxy=${'$'}PROXY_SERVICE. redsocks=${'$'}REDSOCKS_SERVICE."
+    WG_IPV6_STATE="${'$'}(wdtt_wg_ipv6_state)"
+    WARP_FAMILY_SUMMARY="${'$'}(wdtt_warp_family_summary)"
+    wdtt_diag_emit "INFO" "IPv6 для WireGuard-выхода" "${'$'}WG_IPV6_STATE" "${'$'}WARP_FAMILY_SUMMARY WARP автоматически учитывает доступность IPv6. Значения all/default справочные; состояние существующего интерфейса показано отдельно." ""
     if wdtt_diag_cmd journalctl && [ "${'$'}WG_EXIT" != "active" ]; then
-      WG_EXIT_LOG="${'$'}(journalctl -u wdtt-wg-exit.service -n 12 --no-pager 2>/dev/null | sed -E 's/(private[[:space:]_-]*key[[:space:]]*[:=])[[:space:]]*[^[:space:]]+/\1 (скрыт)/Ig' | tr '\n' '; ' | head -c 1200)"
+      wdtt_wg_capture_start_failure
+      WG_EXIT_LOG="${'$'}(wdtt_wg_print_start_failure | tr '\n|' '; ' | head -c 1600)"
       [ -n "${'$'}WG_EXIT_LOG" ] && OUT_DETAILS="${'$'}OUT_DETAILS Последний журнал wg-exit: ${'$'}WG_EXIT_LOG"
+      case "${'$'}WDTT_WG_FAILURE_CODE" in
+        wireguard_exit_ipv6_disabled|wireguard_exit_ipv6_unavailable)
+          wdtt_diag_emit "WARNING" "Последний запуск WireGuard-выхода" "IPv6-адрес запрещён или не поддерживается сервером" "Журнал последнего запуска подтвердил отказ настройки IPv6. ${'$'}WG_IPV6_STATE" "Повторите установку бесплатного WARP для адаптации профиля. Для импортированного WireGuard-файла проверьте IPv6-адреса в конфигурации."
+          ;;
+        wireguard_exit_not_supported)
+          wdtt_diag_emit "WARNING" "Последний запуск WireGuard-выхода" "WireGuard не поддерживается ядром VPS" "${'$'}WG_EXIT_LOG" "Проверьте поддержку WireGuard ядром и ограничения виртуализации у провайдера VPS."
+          ;;
+        wireguard_exit_config_invalid)
+          wdtt_diag_emit "WARNING" "Последний запуск WireGuard-выхода" "ошибка конфигурации WireGuard" "${'$'}WG_EXIT_LOG" "Восстановите автоматический WARP либо проверьте импортированный WireGuard-файл. Значения ключей в журнале скрыты."
+          ;;
+      esac
     fi
     if [ -r /etc/wdtt-plus/warp/selected.env ]; then
       WARP_SELECTED="${'$'}(sed -n 's/^WARP_MTU=/MTU /p;s/^WARP_ENDPOINT=/endpoint /p' /etc/wdtt-plus/warp/selected.env 2>/dev/null | tr '\n' '; ')"
@@ -7597,10 +7603,33 @@ private fun recordRemoteCommandEvent(event: RemoteLogEvent) {
 }
 
 private class SSHClient(private val session: Session, private val pass: String) {
+    private var protectedAttempt: String? = null
+
+    fun armOperation(context: Context, staging: String, attempt: String) {
+        val runtime = File.createTempFile("wdtt-operation-", ".bin", context.cacheDir)
+        val recovery = File.createTempFile("wdtt-recovery-", ".sh", context.cacheDir)
+        try {
+            context.assets.open("server-operation").use { input -> runtime.outputStream().use { output -> input.copyTo(output) } }
+            recovery.writeText(serverOperationRecoveryScript(attempt))
+            upload(runtime, "$staging/server-operation", 0b111000000)
+            upload(recovery, "$staging/recovery.sh", 0b110000000)
+            val result = exec(rootCommand("${shellQuote("$staging/server-operation")} arm ${shellQuote(attempt)} ${shellQuote("$staging/recovery.sh")}"), 60_000L)
+            check(markerValue(result, "WDTT_OPERATION_ARMED") == attempt) { "Защита восстановления не запущена; сервер не остановлен." }
+            protectedAttempt = attempt
+        } finally { runtime.delete(); recovery.delete() }
+    }
+
+    fun finishOperation() {
+        val attempt = protectedAttempt ?: return
+        val result = exec(rootCommand("${shellQuote(SERVER_OPERATION_RUNTIME)} finish ${shellQuote(attempt)}"), 30_000L)
+        check(markerValue(result, "WDTT_OPERATION_COMPLETE") == attempt) { "Результат операции сохранён на сервере; требуется повторная проверка." }
+        protectedAttempt = null
+    }
 
     /** Critical mutations must not mistake partial output or a nonzero remote exit for success. */
     fun execChecked(command: String, timeout: Long = CMD_TIMEOUT): String {
-        val output = exec(command, timeout, preservePartialOnFailure = true)
+        val guarded = protectedAttempt?.let { rootCommand(serverOperationStepScript(it, command)) } ?: command
+        val output = exec(guarded, timeout, preservePartialOnFailure = true)
         if (Regex("^error:", RegexOption.MULTILINE).containsMatchIn(output)) {
             val detail = serverUpdateFailureDetail(output).let {
                 if (pass.isNotBlank()) it.replace(pass, "[скрыто]") else it
@@ -7658,11 +7687,11 @@ private class SSHClient(private val session: Session, private val pass: String) 
                 outStream.close()
             }
 
-            val reader = input.bufferedReader()
-            val errReader = err.bufferedReader()
+            val reader = SshCommandOutput(input)
+            val errReader = SshCommandOutput(err)
             val progressRegex = Regex("^WDTT_PROGRESS\\|(\\d+\\.?\\d*)\\|(.+)$")
 
-            while (!channel.isClosed || reader.ready() || errReader.ready()) {
+            while (!channel.isClosed || reader.ready || errReader.ready) {
                 if ((System.nanoTime() - startedAt) / 1_000_000L > timeout) {
                     DeployManager.writeError("SSH: сервер не завершил команду за ${timeout/1000} с.")
                     try { channel.disconnect() } catch (_: Exception) {}
@@ -7673,9 +7702,8 @@ private class SSHClient(private val session: Session, private val pass: String) 
                     return "error: timeout"
                 }
 
-                if (reader.ready()) {
-                    val line = reader.readLine()
-                    if (line != null) {
+                reader.drain { line ->
+                    run {
                         val match = progressRegex.find(line.trim())
                         if (match != null) {
                             val p = match.groupValues[1].toFloatOrNull() ?: 0f
@@ -7690,9 +7718,8 @@ private class SSHClient(private val session: Session, private val pass: String) 
                         }
                     }
                 }
-                if (errReader.ready()) {
-                    val line = errReader.readLine()
-                    if (line != null && !line.contains("password for")) {
+                errReader.drain { line ->
+                    if (!line.contains("password for")) {
                         val clean = line.replace(Regex("\u001B\\[[;\\d]*m"), "")
                         result.appendLine(clean)
                         // Defer unknown stderr severity until SSH reports the exit status.
@@ -7700,8 +7727,11 @@ private class SSHClient(private val session: Session, private val pass: String) 
                         stderrLines.addLast(clean)
                     }
                 }
-                if (!reader.ready() && !errReader.ready()) Thread.sleep(100)
+                if (!reader.ready && !errReader.ready) Thread.sleep(100)
             }
+
+            reader.finish()?.let(result::appendLine)
+            errReader.finish()?.let(result::appendLine)
 
             stderrLines.forEach { line ->
                 recordRemoteCommandEvent(classifyRemoteCommandLine(line, channel.exitStatus, stderr = true))
@@ -7970,6 +8000,7 @@ internal fun outboundShellPrelude(): String = """
     }
     wdtt_clear_wireguard_out() {
       systemctl disable --now wdtt-warp-watchdog.timer 2>/dev/null || true
+      systemctl stop wdtt-warp-watchdog.service 2>/dev/null || true
       systemctl disable --now wdtt-wg-exit.service 2>/dev/null || true
       if command -v iptables >/dev/null 2>&1; then
         while iptables -D FORWARD -i "${'$'}WDTT_IFACE" -o "${'$'}WDTT_WG_IFACE" -s "${'$'}WDTT_SUBNET" -m comment --comment WDTT_EXIT_FORWARD -j ACCEPT 2>/dev/null; do :; done
@@ -8778,9 +8809,10 @@ internal fun outboundSnapshotScript(): String = shellScript(
 
 private suspend fun readOutboundServerSnapshot(
     context: Context,
-    target: OutboundSshTarget
+    target: OutboundSshTarget,
+    reportProgress: Boolean = true,
 ): OutboundServerSnapshot {
-    DeployManager.updateProgress(0.25f, "Подключаюсь к серверу и ищу профиль выходного IP...")
+    if (reportProgress) DeployManager.updateProgress(0.25f, "Подключаюсь к серверу и ищу профиль выходного IP...")
     val output = runRootScript(
         context = context,
         target = target,
@@ -8789,7 +8821,7 @@ private suspend fun readOutboundServerSnapshot(
         safeReadOnly = true,
         relayOperation = listOf("outbound-snapshot"),
     )
-    DeployManager.updateProgress(1f, "Настройки выходного IP прочитаны.")
+    if (reportProgress) DeployManager.updateProgress(1f, "Настройки выходного IP прочитаны.")
     return parseOutboundServerSnapshot(output)
 }
 
@@ -10083,6 +10115,8 @@ internal fun sanitizeWireGuardConfigForWdttExit(config: String): String {
 
 internal fun wireGuardPolicyScript(mode: String, detail: String): String = shellScript(
     outboundShellPrelude(),
+    wireGuardExitDiagnosticFunctions(),
+    if (mode == "warp_free") freeWarpProgressFunctions() else "",
     """
     [ -d /sys/class/net/"${'$'}WDTT_IFACE" ] || { echo WDTT_ERROR=wdtt_iface_not_found; exit 2; }
     command -v wg-quick >/dev/null 2>&1 || { echo WDTT_ERROR=wireguard_tools_required; exit 2; }
@@ -10090,6 +10124,7 @@ internal fun wireGuardPolicyScript(mode: String, detail: String): String = shell
     sed -i -E '/^[[:space:]]*DNS[[:space:]]*=/Id' /etc/wireguard/wg-wdtt-exit.conf
     echo "WDTT_PROGRESS|0.72|Отключаю прежний внешний выход TARVIS..."
     wdtt_clear_external_out
+    ${if (mode == "warp_free") "WARP_SETUP_APPLIED=1" else ""}
     echo "WDTT_PROGRESS|0.78|Создаю постоянную службу WireGuard-выхода..."
     mkdir -p /usr/local/lib/wdtt /etc/wdtt-plus/wg-exit
     printf '%s\n' ${shellQuote(mode)} >"${'$'}WDTT_WG_OWNER_FILE"
@@ -10120,7 +10155,7 @@ internal fun wireGuardPolicyScript(mode: String, detail: String): String = shell
     }
     trap wdtt_wg_up_cleanup 0
     wg-quick down "${'$'}WDTT_WG_IFACE" >/dev/null 2>&1 || true
-    wg-quick up "${'$'}WDTT_WG_IFACE"
+    ${if (mode == "warp_free") freeWarpStartupFunctions().replace("\n", "\n    ") + "\n    wdtt_warp_start /etc/wireguard/wg-wdtt-exit.conf /etc/wdtt-plus/warp /etc/wdtt-plus/wg-exit/wg-wdtt-exit.conf" else "wg-quick up \"${'$'}WDTT_WG_IFACE\""}
     ip rule del from "${'$'}WDTT_SUBNET" table "${'$'}WDTT_TABLE" priority 100 2>/dev/null || true
     ip rule add from "${'$'}WDTT_SUBNET" table "${'$'}WDTT_TABLE" priority 100
     ip route replace default dev "${'$'}WDTT_WG_IFACE" table "${'$'}WDTT_TABLE"
@@ -10163,11 +10198,14 @@ internal fun wireGuardPolicyScript(mode: String, detail: String): String = shell
     WantedBy=multi-user.target
     WDTT_WG_SERVICE
     systemctl daemon-reload
-    echo "WDTT_PROGRESS|0.84|Поднимаю WireGuard-интерфейс и маршруты TARVIS..."
-    if ! systemctl enable --now wdtt-wg-exit.service >/tmp/wdtt-wg-exit-start.log 2>&1 ||
+    echo ${shellQuote(if (mode == "warp_free") "WDTT_PROGRESS|0.84|Запускаю WARP с автоматическим выбором IPv4/IPv6..." else "WDTT_PROGRESS|0.84|Поднимаю WireGuard-интерфейс и маршруты TARVIS...")}
+    WG_EXIT_START_AT="${'$'}(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    if ! ${if (mode == "warp_free") "wdtt_warp_service_action 0.84 /tmp/wdtt-wg-exit-start.log enable --now wdtt-wg-exit.service" else "systemctl enable --now wdtt-wg-exit.service >/tmp/wdtt-wg-exit-start.log 2>&1"} ||
        ! systemctl is-active --quiet wdtt-wg-exit.service; then
+      echo "WDTT_PROGRESS|0.84|Запуск не завершён. Разбираю причину и очищаю частичные настройки..."
       echo "WireGuard-служба не запустилась; очищаю частично созданный интерфейс и маршруты."
-      tail -n 12 /tmp/wdtt-wg-exit-start.log 2>/dev/null || true
+      wdtt_wg_capture_start_failure "${'$'}WG_EXIT_START_AT"
+      WG_START_LOG="${'$'}(tail -n 12 /tmp/wdtt-wg-exit-start.log 2>/dev/null | wdtt_wg_sanitize_log)"
       systemctl disable --now wdtt-wg-exit.service 2>/dev/null || true
       /usr/local/lib/wdtt/wg-exit-down >/dev/null 2>&1 || true
       ip link delete "${'$'}WDTT_WG_IFACE" 2>/dev/null || true
@@ -10175,7 +10213,9 @@ internal fun wireGuardPolicyScript(mode: String, detail: String): String = shell
       wdtt_write_mode "direct" "rollback after WireGuard service start error"
       rm -f "${'$'}WDTT_WG_OWNER_FILE"
       rm -f /tmp/wdtt-wg-exit-start.log
-      echo WDTT_ERROR=wireguard_exit_service_inactive
+      echo "WDTT_ERROR=${'$'}WDTT_WG_FAILURE_CODE"
+      wdtt_wg_print_start_failure
+      printf '%s\n' "${'$'}WG_START_LOG"
       exit 3
     fi
     rm -f /tmp/wdtt-wg-exit-start.log
@@ -10188,142 +10228,20 @@ internal fun wireGuardPolicyScript(mode: String, detail: String): String = shell
         exit 3
       fi
     fi
-    echo "WDTT_PROGRESS|0.95|Сохраняю новый режим выхода TARVIS..."
+    echo ${shellQuote(if (mode == "warp_free") "WDTT_PROGRESS|0.90|Маршруты WARP созданы. Сохраняю режим перед проверкой трафика..." else "WDTT_PROGRESS|0.95|Сохраняю новый режим выхода TARVIS...")}
     wdtt_write_mode ${shellQuote(mode)} ${shellQuote(detail)}
     sleep 1
-    echo "WDTT_PROGRESS|1.0|WireGuard-выход включён."
-    echo "Выход через WireGuard включён только для TARVIS-пользователей."
-    echo "Подсеть клиентов TARVIS: ${'$'}WDTT_SUBNET"
-    wg show "${'$'}WDTT_WG_IFACE" | sed -E 's/(private key: ).*/\1(скрыт)/' || true
+    if [ ${shellQuote(mode)} != warp_free ]; then
+      echo "WDTT_PROGRESS|1.0|WireGuard-выход включён."
+      echo "Выход через WireGuard включён только для TARVIS-пользователей."
+      echo "Подсеть клиентов TARVIS: ${'$'}WDTT_SUBNET"
+      wg show "${'$'}WDTT_WG_IFACE" | sed -E 's/(private key: ).*/\1(скрыт)/' || true
+    fi
     """
 )
 
-private fun wgcfToolManagementScript(): String = """
-    WGCF_BASELINE_VERSION=${shellQuote(WGCF_VERSION)}
-    WGCF_BASELINE_URL=${shellQuote(WGCF_LINUX_AMD64_URL)}
-    WGCF_BASELINE_SHA256=${shellQuote(WGCF_LINUX_AMD64_SHA256)}
-    WGCF_LATEST_API=${shellQuote(WGCF_LATEST_RELEASE_API)}
-    WGCF_BIN=/usr/local/bin/wgcf
-    WGCF_STATE_DIR=/etc/wdtt-plus/warp
-
-    wdtt_wgcf_compatible() {
-      candidate="${'$'}1"
-      [ -x "${'$'}candidate" ] || return 1
-      "${'$'}candidate" register --help 2>&1 | grep -q -- '--accept-tos' || return 1
-      "${'$'}candidate" generate --help 2>&1 | grep -q -- '--profile' || return 1
-      "${'$'}candidate" status --help >/dev/null 2>&1 || return 1
-    }
-
-    wdtt_wgcf_registration_error() {
-      log="${'$'}1"
-      if grep -Eqi '(^|[^0-9])429([^0-9]|${'$'})|too many requests|rate.?limit' "${'$'}log"; then
-        echo warp_registration_rate_limited
-      elif grep -Eqi 'x509|certificate (has expired|is not yet valid|signed by unknown authority)|certificate verify' "${'$'}log"; then
-        echo warp_registration_certificate_failed
-      elif grep -Eqi 'tls handshake timeout|ssl connection timeout|handshake failure|remote error: tls' "${'$'}log"; then
-        echo warp_registration_tls_failed
-      elif grep -Eqi 'no such host|temporary failure in name resolution|server misbehaving|name or service not known' "${'$'}log"; then
-        echo warp_registration_dns_failed
-      elif grep -Eqi 'i/o timeout|context deadline exceeded|connection timed out|connection reset|connection refused|network is unreachable|no route to host' "${'$'}log"; then
-        echo warp_registration_network_failed
-      elif grep -Eqi '(^|[^0-9])(401|403)([^0-9]|${'$'})|forbidden|access denied|error 1020' "${'$'}log"; then
-        echo warp_registration_rejected
-      elif grep -Eqi '(^|[^0-9])5[0-9][0-9]([^0-9]|${'$'})|internal server error|bad gateway|service unavailable|gateway timeout' "${'$'}log"; then
-        echo warp_registration_service_failed
-      else
-        echo warp_registration_failed
-      fi
-    }
-
-    wdtt_fetch_wgcf_release() {
-      version="${'$'}1"
-      tag="v${'$'}version"
-      file="wgcf_${'$'}{version}_linux_amd64"
-      base="https://github.com/ViRb3/wgcf/releases/download/${'$'}tag"
-      curl -fsSL --retry 2 --connect-timeout 12 --max-time 180 "${'$'}base/checksums.txt" -o "${'$'}WGCF_TMP/checksums.txt" || return 1
-      curl -fsSL --retry 2 --connect-timeout 12 --max-time 300 "${'$'}base/${'$'}file" -o "${'$'}WGCF_TMP/wgcf.candidate" || return 1
-      expected="${'$'}(awk -v name="${'$'}file" '${'$'}2 == name {print ${'$'}1; exit}' "${'$'}WGCF_TMP/checksums.txt")"
-      [ -n "${'$'}expected" ] || return 1
-      actual="${'$'}(sha256sum "${'$'}WGCF_TMP/wgcf.candidate" | awk '{print ${'$'}1}')"
-      [ "${'$'}actual" = "${'$'}expected" ] || return 1
-      chmod 700 "${'$'}WGCF_TMP/wgcf.candidate"
-      wdtt_wgcf_compatible "${'$'}WGCF_TMP/wgcf.candidate" || return 1
-      WGCF_SELECTED_VERSION="${'$'}version"
-      WGCF_SELECTED_SHA256="${'$'}actual"
-      return 0
-    }
-
-    wdtt_fetch_wgcf_baseline() {
-      curl -fsSL --retry 2 --connect-timeout 12 --max-time 300 "${'$'}WGCF_BASELINE_URL" -o "${'$'}WGCF_TMP/wgcf.candidate" || return 1
-      actual="${'$'}(sha256sum "${'$'}WGCF_TMP/wgcf.candidate" | awk '{print ${'$'}1}')"
-      [ "${'$'}actual" = "${'$'}WGCF_BASELINE_SHA256" ] || return 1
-      chmod 700 "${'$'}WGCF_TMP/wgcf.candidate"
-      wdtt_wgcf_compatible "${'$'}WGCF_TMP/wgcf.candidate" || return 1
-      WGCF_SELECTED_VERSION="${'$'}WGCF_BASELINE_VERSION"
-      WGCF_SELECTED_SHA256="${'$'}actual"
-      return 0
-    }
-
-    wdtt_install_or_update_wgcf() {
-      arch="${'$'}(uname -m)"
-      case "${'$'}arch" in
-        x86_64|amd64) ;;
-        *) echo WDTT_ERROR=warp_unsupported_arch; return 2;;
-      esac
-      command -v curl >/dev/null 2>&1 || { echo WDTT_ERROR=warp_download_tools_missing; return 2; }
-      command -v sha256sum >/dev/null 2>&1 || { echo WDTT_ERROR=warp_checksum_tool_missing; return 2; }
-      mkdir -p "${'$'}WGCF_STATE_DIR"
-      chmod 700 "${'$'}WGCF_STATE_DIR"
-      WGCF_TMP="${'$'}(mktemp -d)"
-      WGCF_SELECTED_VERSION=""
-      WGCF_SELECTED_SHA256=""
-      latest_json="${'$'}WGCF_TMP/latest.json"
-      latest_version=""
-      if curl -fL --retry 1 --connect-timeout 10 --max-time 30 -H 'Accept: application/vnd.github+json' "${'$'}WGCF_LATEST_API" -o "${'$'}latest_json" 2>/dev/null; then
-        latest_tag="${'$'}(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9.]*\)".*/\1/p' "${'$'}latest_json" | head -n 1)"
-        latest_version="${'$'}{latest_tag#v}"
-        printf '%s' "${'$'}latest_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+${'$'}' || latest_version=""
-      fi
-      if [ -n "${'$'}latest_version" ]; then
-        wdtt_fetch_wgcf_release "${'$'}latest_version" || true
-      fi
-      if [ -z "${'$'}WGCF_SELECTED_VERSION" ]; then
-        if wdtt_wgcf_compatible "${'$'}WGCF_BIN"; then
-          WGCF_SELECTED_VERSION="${'$'}(cat "${'$'}WGCF_STATE_DIR/wgcf-version" 2>/dev/null || echo установленная)"
-          WGCF_SELECTED_SHA256="${'$'}(sha256sum "${'$'}WGCF_BIN" | awk '{print ${'$'}1}')"
-          printf '%s\n' "${'$'}WGCF_SELECTED_VERSION" >"${'$'}WGCF_STATE_DIR/wgcf-version"
-          printf '%s\n' "${'$'}WGCF_SELECTED_SHA256" >"${'$'}WGCF_STATE_DIR/wgcf-sha256"
-          chmod 600 "${'$'}WGCF_STATE_DIR/wgcf-version" "${'$'}WGCF_STATE_DIR/wgcf-sha256"
-          rm -rf "${'$'}WGCF_TMP"
-          echo "Свежий выпуск wgcf сейчас не проверен; сохранена установленная совместимая версия ${'$'}WGCF_SELECTED_VERSION."
-          return 0
-        fi
-        wdtt_fetch_wgcf_baseline || { rm -rf "${'$'}WGCF_TMP"; echo WDTT_ERROR=warp_wgcf_download_failed; return 2; }
-      fi
-      current_sha=""
-      [ -x "${'$'}WGCF_BIN" ] && current_sha="${'$'}(sha256sum "${'$'}WGCF_BIN" | awk '{print ${'$'}1}')"
-      if [ "${'$'}current_sha" != "${'$'}WGCF_SELECTED_SHA256" ]; then
-        [ -x "${'$'}WGCF_BIN" ] && cp -f "${'$'}WGCF_BIN" "${'$'}WGCF_BIN.previous" || true
-        install -m 700 "${'$'}WGCF_TMP/wgcf.candidate" "${'$'}WGCF_BIN"
-        if [ -f "${'$'}WGCF_STATE_DIR/wgcf-account.toml" ] &&
-           ! "${'$'}WGCF_BIN" --config "${'$'}WGCF_STATE_DIR/wgcf-account.toml" status >/dev/null 2>&1; then
-          if [ -x "${'$'}WGCF_BIN.previous" ]; then
-            install -m 700 "${'$'}WGCF_BIN.previous" "${'$'}WGCF_BIN"
-            rm -rf "${'$'}WGCF_TMP"
-            echo WDTT_ERROR=warp_wgcf_update_rolled_back
-            return 2
-          fi
-        fi
-      fi
-      printf '%s\n' "${'$'}WGCF_SELECTED_VERSION" >"${'$'}WGCF_STATE_DIR/wgcf-version"
-      printf '%s\n' "${'$'}WGCF_SELECTED_SHA256" >"${'$'}WGCF_STATE_DIR/wgcf-sha256"
-      chmod 600 "${'$'}WGCF_STATE_DIR/wgcf-version" "${'$'}WGCF_STATE_DIR/wgcf-sha256"
-      rm -rf "${'$'}WGCF_TMP"
-      echo "Версия wgcf: ${'$'}WGCF_SELECTED_VERSION; SHA-256 проверен."
-    }
-""".trimIndent()
-
 private fun freeWarpWatchdogInstallScript(): String = """
+    echo "WDTT_PROGRESS|0.92|Настраиваю автоматическую проверку и восстановление WARP..."
     mkdir -p /usr/local/lib/wdtt /etc/wdtt-plus/warp
     cat >/usr/local/lib/wdtt/warp-watchdog <<'WDTT_WARP_WATCHDOG'
     #!/bin/sh
@@ -10381,11 +10299,16 @@ private fun freeWarpWatchdogInstallScript(): String = """
     WantedBy=timers.target
     WDTT_WARP_WATCHDOG_TIMER
     systemctl daemon-reload
-    systemctl enable --now wdtt-warp-watchdog.timer >/dev/null
 """.trimIndent()
 
-private fun freeWarpAutoTuneScript(): String = """
+internal fun freeWarpAutoTuneScript(): String = """
+    ${freeWarpProfileFunctions()}
+    ${wireGuardExitDiagnosticFunctions()}
+    ${freeWarpProgressFunctions()}
     WARP_LAST_REASON=""
+    WARP_LAST_ERROR=""
+    WARP_LAST_SERVICE_DIAGNOSTICS=""
+    WARP_SESSION_FAMILY=auto
     WARP_LAST_STATE=""
     WARP_LAST_HANDSHAKE=""
     WARP_LAST_EXIT_IP=""
@@ -10468,48 +10391,19 @@ private fun freeWarpAutoTuneScript(): String = """
     wdtt_warp_write_profile() {
       local mtu="${'$'}1"
       local endpoint="${'$'}2"
-      local tmp="${'$'}SAFE_PROFILE.tmp"
+      local family="${'$'}{3:-${'$'}WARP_SESSION_FAMILY}"
+      local tmp
       printf '%s' "${'$'}mtu" | grep -Eq '^(12[89][0-9]|1[3-4][0-9][0-9]|1500)${'$'}' || { WARP_LAST_REASON="invalid_mtu"; return 2; }
       wdtt_warp_endpoint_valid "${'$'}endpoint" || { WARP_LAST_REASON="invalid_endpoint"; return 2; }
-      awk -v mtu="${'$'}mtu" -v endpoint="${'$'}endpoint" '
-        BEGIN { in_interface=0; in_peer=0; endpoint_written=0 }
-        /^[[:space:]]*\[Interface\][[:space:]]*${'$'}/ {
-          print "[Interface]"
-          print "Table = off"
-          print "MTU = " mtu
-          in_interface=1
-          in_peer=0
-          next
-        }
-        /^[[:space:]]*\[Peer\][[:space:]]*${'$'}/ {
-          print "[Peer]"
-          in_interface=0
-          in_peer=1
-          next
-        }
-        /^[[:space:]]*\[/ {
-          in_interface=0
-          in_peer=0
-          print
-          next
-        }
-        in_interface && /^[[:space:]]*(Table|MTU|DNS|PreUp|PostUp|PreDown|PostDown)[[:space:]]*=/ { next }
-        in_peer && /^[[:space:]]*Endpoint[[:space:]]*=/ {
-          if (!endpoint_written) {
-            print "Endpoint = " endpoint
-            endpoint_written=1
-          }
-          next
-        }
-        /^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=/ { next }
-        { print }
-      ' "${'$'}RAW_PROFILE" >"${'$'}tmp"
+      tmp="${'$'}(mktemp "${'$'}SAFE_PROFILE.XXXXXX")" || return 2
+      wdtt_warp_render_profile "${'$'}RAW_PROFILE" "${'$'}tmp" "${'$'}mtu" "${'$'}endpoint" "${'$'}family" || return 2
       grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*${'$'}' "${'$'}tmp" || { rm -f "${'$'}tmp"; WARP_LAST_REASON="profile_without_interface"; return 2; }
       grep -Eq '^[[:space:]]*\[Peer\][[:space:]]*${'$'}' "${'$'}tmp" || { rm -f "${'$'}tmp"; WARP_LAST_REASON="profile_without_peer"; return 2; }
       grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=' "${'$'}tmp" || { rm -f "${'$'}tmp"; WARP_LAST_REASON="profile_without_private_key"; return 2; }
       grep -Eq '^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*[^[:space:]]+:[0-9]+' "${'$'}tmp" || { rm -f "${'$'}tmp"; WARP_LAST_REASON="profile_without_endpoint"; return 2; }
       grep -Eq '^[[:space:]]*AllowedIPs[[:space:]]*=.*0\.0\.0\.0/0' "${'$'}tmp" || { rm -f "${'$'}tmp"; WARP_LAST_REASON="profile_without_default_route"; return 2; }
       ! grep -Eqi '^[[:space:]]*(DNS|PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' "${'$'}tmp" || { rm -f "${'$'}tmp"; WARP_LAST_REASON="profile_has_unsafe_lines"; return 2; }
+      wdtt_warp_profile_progress 0.97 /etc/wireguard/wg-wdtt-exit.conf
       chmod 600 "${'$'}tmp"
       install -m 600 "${'$'}tmp" /etc/wireguard/wg-wdtt-exit.conf
       install -m 600 "${'$'}tmp" /etc/wdtt-plus/wg-exit/wg-wdtt-exit.conf
@@ -10557,13 +10451,49 @@ private fun freeWarpAutoTuneScript(): String = """
       local mtu="${'$'}1"
       local endpoint="${'$'}2"
       local source="${'$'}3"
-      local attempt
+      local attempt started_at service_status
+      WARP_LAST_ERROR=""
+      WARP_LAST_SERVICE_DIAGNOSTICS=""
       echo "WDTT_PROGRESS|0.97|Пробую WARP: MTU ${'$'}mtu, endpoint ${'$'}endpoint..."
-      wdtt_warp_write_profile "${'$'}mtu" "${'$'}endpoint" || return 1
-      if ! systemctl restart wdtt-wg-exit.service >/dev/null 2>&1; then
-        WARP_LAST_REASON="wireguard_exit_service_inactive"
+      if ! wdtt_warp_write_profile "${'$'}mtu" "${'$'}endpoint"; then
+        [ "${'$'}WARP_LAST_REASON" != profile_without_ipv4_address_or_default_route ] || WARP_LAST_ERROR=warp_profile_ipv4_required
         return 1
       fi
+      started_at="${'$'}(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+      service_status=0
+      wdtt_warp_service_action 0.97 /dev/null restart wdtt-wg-exit.service || service_status=${'$'}?
+      if [ "${'$'}service_status" != 0 ]; then
+        wdtt_wg_capture_start_failure "${'$'}started_at"
+        case "${'$'}WDTT_WG_FAILURE_CODE" in
+          wireguard_exit_ipv6_disabled|wireguard_exit_ipv6_unavailable)
+            if [ "${'$'}WARP_PROFILE_FAMILY" = dual ]; then
+              echo "WDTT_PROGRESS|0.97|Сервер отклонил IPv6. Автоматически продолжаю включение WARP с IPv4..."
+              WARP_SESSION_FAMILY=ipv4
+              wdtt_warp_write_profile "${'$'}mtu" "${'$'}endpoint" ipv4 || return 1
+              started_at="${'$'}(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+              service_status=0
+              wdtt_warp_service_action 0.97 /dev/null restart wdtt-wg-exit.service || service_status=${'$'}?
+              [ "${'$'}service_status" = 0 ] || wdtt_wg_capture_start_failure "${'$'}started_at"
+            fi
+            ;;
+        esac
+      fi
+      if [ "${'$'}service_status" != 0 ]; then
+        WARP_LAST_ERROR="${'$'}WDTT_WG_FAILURE_CODE"
+        WARP_LAST_SERVICE_DIAGNOSTICS="${'$'}(wdtt_wg_print_start_failure)"
+        WARP_LAST_REASON="${'$'}WDTT_WG_FAILURE_CODE"
+        return 1
+      fi
+      if grep -Eq '^Address[[:space:]]*=.*:' /etc/wireguard/wg-wdtt-exit.conf; then
+        WARP_PROFILE_FAMILY=dual
+        WARP_PROFILE_REASON=ipv6_start_accepted
+      elif [ "${'$'}WARP_PROFILE_FAMILY" = dual ]; then
+        # A newer installed helper may have adapted the profile during this restart.
+        WARP_PROFILE_FAMILY=ipv4
+        WARP_PROFILE_REASON=ipv6_start_failed
+      fi
+      wdtt_warp_save_family_state "${'$'}WARP_DIR" || return 1
+      echo "WDTT_PROGRESS|0.97|Проверяю HTTPS через WARP и подтверждение Cloudflare..."
       sleep 3
       if ! wg show "${'$'}WDTT_WG_IFACE" >/dev/null 2>&1; then
         WARP_LAST_REASON="wireguard_not_active"
@@ -10577,9 +10507,17 @@ private fun freeWarpAutoTuneScript(): String = """
           wdtt_warp_save_selected
           return 0
         fi
+        [ "${'$'}attempt" = 2 ] || echo "WDTT_PROGRESS|0.97|WARP пока не подтвердил выход. Повторяю проверку автоматически..."
         [ "${'$'}attempt" = 2 ] || sleep 4
       done
       return 1
+    }
+
+    wdtt_warp_fatal_error() {
+      case "${'$'}WARP_LAST_ERROR" in
+        warp_profile_ipv4_required|wireguard_exit_ipv6_disabled|wireguard_exit_ipv6_unavailable|wireguard_exit_not_supported|wireguard_exit_config_invalid) return 0;;
+        *) return 1;;
+      esac
     }
 
     wdtt_warp_autotune() {
@@ -10595,12 +10533,14 @@ private fun freeWarpAutoTuneScript(): String = """
         for mtu in ${'$'}WARP_MTU_CANDIDATES; do
           attempted=${'$'}((attempted + 1))
           wdtt_warp_try_candidate "${'$'}mtu" "${'$'}primary" "${'$'}source" && return 0
+          wdtt_warp_fatal_error && return 1
         done
       fi
       for endpoint in ${'$'}WARP_ENDPOINT_CANDIDATES; do
         [ "${'$'}endpoint" = "${'$'}primary" ] && continue
         attempted=${'$'}((attempted + 1))
         wdtt_warp_try_candidate "1280" "${'$'}endpoint" "${'$'}source" && return 0
+        wdtt_warp_fatal_error && return 1
       done
       WARP_LAST_REASON="${'$'}{WARP_LAST_REASON:-all_candidates_failed}; attempts=${'$'}attempted"
       return 1
@@ -10631,11 +10571,30 @@ internal fun buildFreeWarpInstallScript(mtu: Int = 1280): String {
         "WARP_MTU=$mtu",
         outboundShellPrelude(),
         wgcfToolManagementScript(),
+        freeWarpAutoTuneScript(),
         """
         echo "WDTT_PROGRESS|0.08|Проверяю сервер и устанавливаю WireGuard-инструменты..."
         [ -d /sys/class/net/"${'$'}WDTT_IFACE" ] || { echo WDTT_ERROR=wdtt_iface_not_found; exit 2; }
         wdtt_install_wireguard_tools || true
         command -v wg-quick >/dev/null 2>&1 || { echo WDTT_ERROR=wireguard_tools_required; exit 2; }
+        WARP_DIR=/etc/wdtt-plus/warp
+        mkdir -p "${'$'}WARP_DIR"
+        chmod 700 "${'$'}WARP_DIR"
+        WARP_INSTALL_TMP="${'$'}(mktemp -d "${'$'}WARP_DIR/install.XXXXXX")"
+        WARP_SETUP_APPLIED=0
+        wdtt_warp_install_cleanup() {
+          local status="${'$'}?"
+          trap - EXIT
+          if [ "${'$'}status" != 0 ] && [ "${'$'}WARP_SETUP_APPLIED" = 1 ]; then
+            echo "WDTT_PROGRESS|0.97|Включение WARP не завершено. Возвращаю прямой выход..."
+            systemctl disable --now wdtt-warp-watchdog.timer 2>/dev/null || true
+            wdtt_clear_wireguard_out || true
+            wdtt_write_mode direct "rollback after WARP setup error" || true
+          fi
+          rm -rf "${'$'}WARP_INSTALL_TMP"
+          exit "${'$'}status"
+        }
+        trap wdtt_warp_install_cleanup EXIT
         echo "WDTT_PROGRESS|0.24|Проверяю выпуск и SHA-256 инструмента wgcf..."
         wdtt_install_or_update_wgcf
         WARP_DIR=/etc/wdtt-plus/warp
@@ -10647,70 +10606,69 @@ internal fun buildFreeWarpInstallScript(mtu: Int = 1280): String {
         umask 077
         echo "WDTT_PROGRESS|0.38|Проверяю сохранённую регистрацию WARP..."
         NEED_REGISTER=0
-        if [ -f "${'$'}ACCOUNT" ]; then
-          if ! /usr/local/bin/wgcf --config "${'$'}ACCOUNT" status >/dev/null 2>&1; then
-            mv "${'$'}ACCOUNT" "${'$'}ACCOUNT.invalid-$(date +%s)"
-            NEED_REGISTER=1
-          fi
-        else
-          NEED_REGISTER=1
-        fi
+        if [ -e "${'$'}ACCOUNT" ] || [ -L "${'$'}ACCOUNT" ]; then
+          [ -f "${'$'}ACCOUNT" ] && [ ! -L "${'$'}ACCOUNT" ] || { echo WDTT_ERROR=warp_account_invalid; exit 3; }
+          echo "Использую сохранённую регистрацию WARP; новая не создаётся."
+        else NEED_REGISTER=1; fi
         if [ "${'$'}NEED_REGISTER" = 1 ]; then
           echo "WDTT_PROGRESS|0.46|Регистрирую бесплатный профиль Cloudflare WARP..."
-          if ! /usr/local/bin/wgcf --config "${'$'}ACCOUNT" register --accept-tos --name "TARVIS" --model "TARVIS Server" >/tmp/wdtt-wgcf-register.log 2>&1; then
-            if [ ! -f "${'$'}ACCOUNT" ] || ! /usr/local/bin/wgcf --config "${'$'}ACCOUNT" status >/dev/null 2>&1; then
-              REGISTER_ERROR="${'$'}(wdtt_wgcf_registration_error /tmp/wdtt-wgcf-register.log)"
-              rm -f /tmp/wdtt-wgcf-register.log
+          if ! /usr/local/bin/wgcf --config "${'$'}ACCOUNT" register --accept-tos --name "TARVIS" --model "TARVIS Server" >"${'$'}WARP_INSTALL_TMP/register.log" 2>&1; then
+            if [ ! -f "${'$'}ACCOUNT" ] || [ -L "${'$'}ACCOUNT" ]; then
+              REGISTER_ERROR="${'$'}(wdtt_wgcf_registration_error "${'$'}WARP_INSTALL_TMP/register.log")"
               echo "WDTT_ERROR=${'$'}REGISTER_ERROR"
               exit 3
             fi
-            echo "Cloudflare вернул ошибку регистрации, но созданный профиль прошёл повторную проверку; продолжаю."
+            echo "Регистрация сохранена, но wgcf не завершил все проверки. Проверяю генерацию профиля без повторной регистрации."
           fi
         fi
+        chmod 600 "${'$'}ACCOUNT"
         echo "WDTT_PROGRESS|0.56|Создаю WireGuard-профиль WARP..."
-        /usr/local/bin/wgcf --config "${'$'}ACCOUNT" generate --profile "${'$'}RAW_PROFILE" >/tmp/wdtt-wgcf-generate.log 2>&1 || {
-          rm -f /tmp/wdtt-wgcf-generate.log
+        GENERATED_PROFILE="${'$'}WARP_INSTALL_TMP/generated.conf"
+        wdtt_wgcf_generate /usr/local/bin/wgcf "${'$'}ACCOUNT" "${'$'}GENERATED_PROFILE" >"${'$'}WARP_INSTALL_TMP/generate.log" 2>&1 || {
           echo WDTT_ERROR=warp_profile_generation_failed
+          echo "Сохранённая регистрация и прежний профиль WARP оставлены без замены."
+          tail -n 8 "${'$'}WARP_INSTALL_TMP/generate.log" | wdtt_wg_sanitize_log
           exit 3
         }
-        rm -f /tmp/wdtt-wgcf-register.log /tmp/wdtt-wgcf-generate.log
-        grep -Eq '^[[:space:]]*\[Interface\][[:space:]]*${'$'}' "${'$'}RAW_PROFILE" || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
-        grep -Eq '^[[:space:]]*PrivateKey[[:space:]]*=' "${'$'}RAW_PROFILE" || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
-        grep -Eq '^[[:space:]]*Address[[:space:]]*=' "${'$'}RAW_PROFILE" || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
-        grep -Eq '^[[:space:]]*\[Peer\][[:space:]]*${'$'}' "${'$'}RAW_PROFILE" || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
-        grep -Eq '^[[:space:]]*Endpoint[[:space:]]*=' "${'$'}RAW_PROFILE" || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
-        grep -Eq '^[[:space:]]*AllowedIPs[[:space:]]*=.*0\.0\.0\.0/0' "${'$'}RAW_PROFILE" || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
-        [ "${'$'}(wc -c <"${'$'}RAW_PROFILE")" -le 65536 ] || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
-        [ "${'$'}(grep -Eic '^[[:space:]]*\[Interface\][[:space:]]*${'$'}' "${'$'}RAW_PROFILE")" = 1 ] || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
-        [ "${'$'}(grep -Eic '^[[:space:]]*\[Peer\][[:space:]]*${'$'}' "${'$'}RAW_PROFILE")" = 1 ] || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
-        ! grep -Eqi '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' "${'$'}RAW_PROFILE" || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
+        wdtt_wgcf_validate_profile "${'$'}GENERATED_PROFILE" || { echo WDTT_ERROR=warp_profile_invalid; exit 3; }
         printf '%s' "${'$'}WARP_MTU" | grep -Eq '^(12[89][0-9]|1[3-4][0-9][0-9]|1500)${'$'}' || { echo WDTT_ERROR=warp_mtu_invalid; exit 3; }
-        awk -v mtu="${'$'}WARP_MTU" '
-          BEGIN { in_interface=0 }
-          /^[[:space:]]*\[Interface\][[:space:]]*${'$'}/ { print "[Interface]"; print "Table = off"; print "MTU = " mtu; in_interface=1; next }
-          /^[[:space:]]*\[/ { in_interface=0; print; next }
-          /^[[:space:]]*(Table|MTU|DNS|PreUp|PostUp|PreDown|PostDown)[[:space:]]*=/ { next }
-          { print }
-        ' "${'$'}RAW_PROFILE" >"${'$'}SAFE_PROFILE"
-        chmod 600 "${'$'}ACCOUNT" "${'$'}RAW_PROFILE" "${'$'}SAFE_PROFILE"
-        install -m 600 "${'$'}SAFE_PROFILE" /etc/wireguard/wg-wdtt-exit.conf
-        install -m 600 "${'$'}SAFE_PROFILE" /etc/wdtt-plus/wg-exit/wg-wdtt-exit.conf
+        echo "WDTT_PROGRESS|0.62|Определяю доступность IPv6 и адаптирую профиль WARP..."
+        INITIAL_PROFILE="${'$'}WARP_INSTALL_TMP/adapted.conf"
+        wdtt_warp_render_profile "${'$'}GENERATED_PROFILE" "${'$'}INITIAL_PROFILE" "${'$'}WARP_MTU" || {
+          echo WDTT_ERROR=warp_profile_ipv4_required
+          exit 3
+        }
+        wdtt_warp_profile_progress 0.68 /etc/wireguard/wg-wdtt-exit.conf
+        install -m 600 "${'$'}GENERATED_PROFILE" "${'$'}WARP_INSTALL_TMP/raw.conf"
+        mv -f "${'$'}WARP_INSTALL_TMP/raw.conf" "${'$'}RAW_PROFILE"
+        install -m 600 "${'$'}INITIAL_PROFILE" "${'$'}SAFE_PROFILE"
+        install -m 600 "${'$'}INITIAL_PROFILE" /etc/wireguard/wg-wdtt-exit.conf
+        install -m 600 "${'$'}INITIAL_PROFILE" /etc/wdtt-plus/wg-exit/wg-wdtt-exit.conf
+        rm -f "${'$'}INITIAL_PROFILE"
         """,
-        freeWarpAutoTuneScript(),
         wireGuardPolicyScript("warp_free", "бесплатный Cloudflare WARP"),
         freeWarpWatchdogInstallScript(),
         """
         echo "WDTT_PROGRESS|0.96|Подбираю MTU/endpoint и проверяю выход через WARP..."
         if ! wdtt_warp_autotune; then
+          echo "WDTT_PROGRESS|0.97|WARP не прошёл проверку. Возвращаю прямой выход и собираю диагностику..."
           systemctl disable --now wdtt-warp-watchdog.timer 2>/dev/null || true
-          wdtt_clear_external_out
+          wdtt_clear_wireguard_out
           wdtt_write_mode "direct" "rollback after WARP check error"
+          echo "WDTT_ERROR=${'$'}{WARP_LAST_ERROR:-warp_trace_check_failed}"
           echo "Диагностика WARP: ${'$'}{WARP_LAST_REASON:-проверка Cloudflare не прошла}."
-          echo WDTT_ERROR=warp_trace_check_failed
+          [ -z "${'$'}WARP_LAST_SERVICE_DIAGNOSTICS" ] || printf '%s\n' "${'$'}WARP_LAST_SERVICE_DIAGNOSTICS"
           exit 3
         fi
-        echo "WDTT_PROGRESS|1.0|Бесплатный WARP установлен и проверен."
+        systemctl enable --now wdtt-warp-watchdog.timer >/dev/null || {
+          echo WDTT_ERROR=warp_watchdog_enable_failed
+          exit 3
+        }
+        WARP_SETUP_APPLIED=0
+        echo "WDTT_PROGRESS|1.0|WARP включён. Выход через Cloudflare подтверждён."
         echo "Бесплатный WARP включён только для TARVIS-пользователей."
+        wdtt_warp_family_summary "${'$'}WARP_DIR"
+        echo "Системные настройки IPv6 не менялись."
         echo "Подобрано: MTU ${'$'}WARP_SELECTED_MTU, endpoint ${'$'}WARP_SELECTED_ENDPOINT."
         [ -n "${'$'}WARP_LAST_EXIT_IP" ] && echo "Проверочный выходной IP Cloudflare: ${'$'}WARP_LAST_EXIT_IP"
         [ -n "${'$'}WARP_LAST_HANDSHAKE" ] && [ "${'$'}WARP_LAST_HANDSHAKE" != 0 ] && echo "WireGuard-рукопожатие WARP получено."
@@ -10724,6 +10682,110 @@ private suspend fun installOrRepairFreeWarp(
     target: OutboundSshTarget,
     mtu: Int
 ): String = runRootScript(context, target, buildFreeWarpInstallScript(mtu), timeout = CMD_TIMEOUT)
+
+internal fun buildFreeWarpCheckScript(restartOnFailure: Boolean): String {
+    val restart = if (restartOnFailure) "1" else "0"
+    return shellScript(
+        outboundShellPrelude(),
+        """
+        WARP_DIR=/etc/wdtt-plus/warp
+        ACCOUNT="${'$'}WARP_DIR/wgcf-account.toml"
+        RAW_PROFILE="${'$'}WARP_DIR/wgcf-profile.raw.conf"
+        SAFE_PROFILE="${'$'}WARP_DIR/wgcf-profile.conf"
+        CURRENT_MTU="${'$'}(sed -n 's/^[[:space:]]*MTU[[:space:]]*=[[:space:]]*//Ip' /etc/wireguard/wg-wdtt-exit.conf 2>/dev/null | head -n 1)"
+        printf '%s' "${'$'}CURRENT_MTU" | grep -Eq '^(12[89][0-9]|1[3-4][0-9][0-9]|1500)${'$'}' || CURRENT_MTU=1280
+        WARP_MTU="${'$'}CURRENT_MTU"
+        """,
+        freeWarpAutoTuneScript(),
+        """
+        MODE="${'$'}(sed -n 's/.*"outboundMode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /etc/wdtt/outbound.json 2>/dev/null | head -n 1)"
+        [ "${'$'}MODE" = "warp_free" ] || { echo WDTT_ERROR=warp_mode_not_active; exit 3; }
+        [ -f "${'$'}ACCOUNT" ] || { echo WDTT_ERROR=warp_account_missing; exit 3; }
+        [ -f /etc/wireguard/wg-wdtt-exit.conf ] || { echo WDTT_ERROR=warp_profile_missing; exit 3; }
+        command -v wg >/dev/null 2>&1 || { echo WDTT_ERROR=wireguard_tools_required; exit 2; }
+        if [ "$restart" = 1 ]; then
+          [ -f "${'$'}RAW_PROFILE" ] || { echo WDTT_ERROR=warp_profile_missing; exit 3; }
+          BACKUP_PROFILE="${'$'}(mktemp)"
+          wdtt_warp_render_profile /etc/wireguard/wg-wdtt-exit.conf "${'$'}BACKUP_PROFILE" "${'$'}CURRENT_MTU" || {
+            echo WDTT_ERROR=warp_profile_ipv4_required
+            exit 3
+          }
+          WARP_TIMER_WAS_ACTIVE=0
+          systemctl is-active --quiet wdtt-warp-watchdog.timer && WARP_TIMER_WAS_ACTIVE=1
+          WARP_RESUME_TIMER=0
+          wdtt_warp_restart_cleanup() {
+            local status="${'$'}?"
+            trap - EXIT
+            rm -f "${'$'}BACKUP_PROFILE"
+            if [ "${'$'}WARP_TIMER_WAS_ACTIVE" = 1 ] && [ "${'$'}WARP_RESUME_TIMER" = 1 ]; then
+              systemctl start wdtt-warp-watchdog.timer >/dev/null 2>&1 || true
+            fi
+            exit "${'$'}status"
+          }
+          trap wdtt_warp_restart_cleanup EXIT
+          systemctl stop wdtt-warp-watchdog.timer wdtt-warp-watchdog.service 2>/dev/null || true
+          echo "WDTT_PROGRESS|0.30|Проверяю доступность IPv6 и перезапускаю WARP с подбором параметров..."
+          if ! wdtt_warp_autotune; then
+            echo "WDTT_PROGRESS|0.97|WARP не прошёл проверку. Восстанавливаю предыдущий профиль и собираю диагностику..."
+            WARP_FAILURE_CODE="${'$'}{WARP_LAST_ERROR:-warp_trace_check_failed}"
+            WARP_FAILURE_REASON="${'$'}{WARP_LAST_REASON:-проверка Cloudflare не прошла}"
+            WARP_FAILURE_DETAILS="${'$'}WARP_LAST_SERVICE_DIAGNOSTICS"
+            install -m 600 "${'$'}BACKUP_PROFILE" /etc/wireguard/wg-wdtt-exit.conf 2>/dev/null || true
+            install -m 600 "${'$'}BACKUP_PROFILE" /etc/wdtt-plus/wg-exit/wg-wdtt-exit.conf 2>/dev/null || true
+            install -m 600 "${'$'}BACKUP_PROFILE" "${'$'}SAFE_PROFILE" 2>/dev/null || true
+            rm -f "${'$'}BACKUP_PROFILE"
+            if systemctl restart wdtt-wg-exit.service >/dev/null 2>&1 &&
+               wdtt_warp_check_current "${'$'}(wdtt_test_source)"; then
+              WARP_RESUME_TIMER=1
+              WARP_ROLLBACK_RESULT="Предыдущий профиль WARP восстановлен и прошёл проверку HTTPS."
+            else
+              wdtt_clear_wireguard_out
+              wdtt_write_mode direct "rollback after failed WARP restart"
+              WARP_ROLLBACK_RESULT="Предыдущий профиль WARP не прошёл проверку; восстановлен прямой выход TARVIS."
+            fi
+            echo "WDTT_ERROR=${'$'}WARP_FAILURE_CODE"
+            printf '%s\n' "${'$'}WARP_ROLLBACK_RESULT"
+            echo "Диагностика WARP: ${'$'}WARP_FAILURE_REASON."
+            [ -z "${'$'}WARP_FAILURE_DETAILS" ] || printf '%s\n' "${'$'}WARP_FAILURE_DETAILS"
+            exit 3
+          fi
+          WARP_RESUME_TIMER=1
+          if [ "${'$'}WARP_TIMER_WAS_ACTIVE" = 1 ]; then
+            systemctl start wdtt-warp-watchdog.timer >/dev/null 2>&1 ||
+              echo "Предупреждение: WARP проверен, но возобновить автопроверку не удалось."
+          fi
+          WARP_RESUME_TIMER=0
+          rm -f "${'$'}BACKUP_PROFILE"
+        else
+          wg show "${'$'}WDTT_WG_IFACE" >/dev/null 2>&1 || { echo WDTT_ERROR=wireguard_not_active; exit 3; }
+          TEST_SOURCE="${'$'}(wdtt_test_source)"
+          [ -n "${'$'}TEST_SOURCE" ] || { echo WDTT_ERROR=wdtt_test_source_missing; exit 3; }
+          echo "WDTT_PROGRESS|0.60|Проверяю HTTPS через текущий WARP без изменения настроек..."
+          if ! wdtt_warp_check_current "${'$'}TEST_SOURCE"; then
+            echo "Диагностика WARP: ${'$'}{WARP_LAST_REASON:-проверка Cloudflare не прошла}."
+            echo WDTT_ERROR=warp_trace_check_failed
+            exit 3
+          fi
+          WARP_LAST_EXIT_IP="${'$'}(wdtt_routed_public_ip "${'$'}TEST_SOURCE" "wg-wdtt-exit" || true)"
+        fi
+        WARP_KIND="${'$'}WARP_LAST_STATE"
+        VERSION="${'$'}(cat "${'$'}WARP_DIR/wgcf-version" 2>/dev/null || echo неизвестна)"
+        TIMER="${'$'}(systemctl is-active wdtt-warp-watchdog.timer 2>/dev/null || true)"
+        printf 'STATUS=healthy\nCHECKED_AT=%s\n' "${'$'}(date -Is)" >/etc/wdtt-plus/warp/health.env
+        chmod 600 /etc/wdtt-plus/warp/health.env
+        echo "WDTT_PROGRESS|1.0|Проверка завершена. Выход через Cloudflare WARP подтверждён."
+        echo "Проверка успешна: Cloudflare сообщает warp=${'$'}WARP_KIND."
+        wdtt_warp_family_summary "${'$'}WARP_DIR"
+        [ -n "${'$'}WARP_LAST_EXIT_IP" ] && echo "Выходной IP: ${'$'}WARP_LAST_EXIT_IP"
+        if [ -n "${'$'}WARP_SELECTED_MTU" ]; then
+          echo "Подобрано: MTU ${'$'}WARP_SELECTED_MTU, endpoint ${'$'}WARP_SELECTED_ENDPOINT."
+        fi
+        echo "wgcf: ${'$'}VERSION"
+        echo "Автопроверка: ${'$'}{TIMER:-не запущена}"
+        [ -n "${'$'}WARP_LAST_HANDSHAKE" ] && [ "${'$'}WARP_LAST_HANDSHAKE" != 0 ] && echo "Последнее WireGuard-рукопожатие: $(date -d @${'$'}WARP_LAST_HANDSHAKE -Is 2>/dev/null || echo ${'$'}WARP_LAST_HANDSHAKE)" || true
+        """
+    )
+}
 
 private suspend fun checkFreeWarp(
     target: OutboundSshTarget,
@@ -10743,68 +10805,8 @@ private suspend fun checkFreeWarp(
             },
         )
         val ssh = SSHClient(session, target.pass)
-        val restart = if (restartOnFailure) "1" else "0"
-        val script = shellScript(
-            outboundShellPrelude(),
-            """
-            WARP_DIR=/etc/wdtt-plus/warp
-            ACCOUNT="${'$'}WARP_DIR/wgcf-account.toml"
-            RAW_PROFILE="${'$'}WARP_DIR/wgcf-profile.raw.conf"
-            SAFE_PROFILE="${'$'}WARP_DIR/wgcf-profile.conf"
-            CURRENT_MTU="${'$'}(sed -n 's/^[[:space:]]*MTU[[:space:]]*=[[:space:]]*//Ip' /etc/wireguard/wg-wdtt-exit.conf 2>/dev/null | head -n 1)"
-            printf '%s' "${'$'}CURRENT_MTU" | grep -Eq '^(12[89][0-9]|1[3-4][0-9][0-9]|1500)${'$'}' || CURRENT_MTU=1280
-            WARP_MTU="${'$'}CURRENT_MTU"
-            """,
-            freeWarpAutoTuneScript(),
-            """
-            MODE="${'$'}(sed -n 's/.*"outboundMode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /etc/wdtt/outbound.json 2>/dev/null | head -n 1)"
-            [ "${'$'}MODE" = "warp_free" ] || { echo WDTT_ERROR=warp_mode_not_active; exit 3; }
-            [ -f "${'$'}ACCOUNT" ] || { echo WDTT_ERROR=warp_account_missing; exit 3; }
-            [ -f /etc/wireguard/wg-wdtt-exit.conf ] || { echo WDTT_ERROR=warp_profile_missing; exit 3; }
-            command -v wg >/dev/null 2>&1 || { echo WDTT_ERROR=wireguard_tools_required; exit 2; }
-            if [ "$restart" = 1 ]; then
-              [ -f "${'$'}RAW_PROFILE" ] || { echo WDTT_ERROR=warp_profile_missing; exit 3; }
-              BACKUP_PROFILE="${'$'}(mktemp)"
-              cp -f /etc/wireguard/wg-wdtt-exit.conf "${'$'}BACKUP_PROFILE"
-              echo "WDTT_PROGRESS|0.30|Перезапускаю WARP и подбираю MTU/endpoint..."
-              if ! wdtt_warp_autotune; then
-                install -m 600 "${'$'}BACKUP_PROFILE" /etc/wireguard/wg-wdtt-exit.conf 2>/dev/null || true
-                install -m 600 "${'$'}BACKUP_PROFILE" /etc/wdtt-plus/wg-exit/wg-wdtt-exit.conf 2>/dev/null || true
-                rm -f "${'$'}BACKUP_PROFILE"
-                systemctl restart wdtt-wg-exit.service >/dev/null 2>&1 || true
-                echo "Диагностика WARP: ${'$'}{WARP_LAST_REASON:-проверка Cloudflare не прошла}."
-                echo WDTT_ERROR=warp_trace_check_failed
-                exit 3
-              fi
-              rm -f "${'$'}BACKUP_PROFILE"
-            else
-              wg show "${'$'}WDTT_WG_IFACE" >/dev/null 2>&1 || { echo WDTT_ERROR=wireguard_not_active; exit 3; }
-              TEST_SOURCE="${'$'}(wdtt_test_source)"
-              [ -n "${'$'}TEST_SOURCE" ] || { echo WDTT_ERROR=wdtt_test_source_missing; exit 3; }
-              echo "WDTT_PROGRESS|0.60|Проверяю текущий WARP без изменения настроек..."
-              if ! wdtt_warp_check_current "${'$'}TEST_SOURCE"; then
-                echo "Диагностика WARP: ${'$'}{WARP_LAST_REASON:-проверка Cloudflare не прошла}."
-                echo WDTT_ERROR=warp_trace_check_failed
-                exit 3
-              fi
-              WARP_LAST_EXIT_IP="${'$'}(wdtt_routed_public_ip "${'$'}TEST_SOURCE" "wg-wdtt-exit" || true)"
-            fi
-            WARP_KIND="${'$'}WARP_LAST_STATE"
-            VERSION="${'$'}(cat "${'$'}WARP_DIR/wgcf-version" 2>/dev/null || echo неизвестна)"
-            TIMER="${'$'}(systemctl is-active wdtt-warp-watchdog.timer 2>/dev/null || true)"
-            printf 'STATUS=healthy\nCHECKED_AT=%s\n' "${'$'}(date -Is)" >/etc/wdtt-plus/warp/health.env
-            chmod 600 /etc/wdtt-plus/warp/health.env
-            echo "Проверка успешна: Cloudflare сообщает warp=${'$'}WARP_KIND."
-            [ -n "${'$'}WARP_LAST_EXIT_IP" ] && echo "Выходной IP: ${'$'}WARP_LAST_EXIT_IP"
-            if [ -n "${'$'}WARP_SELECTED_MTU" ]; then
-              echo "Подобрано: MTU ${'$'}WARP_SELECTED_MTU, endpoint ${'$'}WARP_SELECTED_ENDPOINT."
-            fi
-            echo "wgcf: ${'$'}VERSION"
-            echo "Автопроверка: ${'$'}{TIMER:-не запущена}"
-            [ -n "${'$'}WARP_LAST_HANDSHAKE" ] && [ "${'$'}WARP_LAST_HANDSHAKE" != 0 ] && echo "Последнее WireGuard-рукопожатие: $(date -d @${'$'}WARP_LAST_HANDSHAKE -Is 2>/dev/null || echo ${'$'}WARP_LAST_HANDSHAKE)"
-            """
-        )
-        val output = ssh.exec(rootCommand(script), timeout = 45000L).trim()
+        val script = buildFreeWarpCheckScript(restartOnFailure)
+        val output = ssh.execChecked(rootCommand(script), timeout = if (restartOnFailure) CMD_TIMEOUT else 45000L).trim()
         markerValue(output, "WDTT_ERROR")?.let { throw IllegalStateException(rootScriptErrorExcerpt(output)) }
         output
     } finally {
@@ -10857,7 +10859,7 @@ private suspend fun resetFreeWarpRegistration(target: OutboundSshTarget): String
             mkdir -p "${'$'}WARP_DIR"
             rm -f "${'$'}WARP_DIR"/wgcf-account.toml "${'$'}WARP_DIR"/wgcf-account.toml.invalid-* \
               "${'$'}WARP_DIR"/wgcf-profile.raw.conf "${'$'}WARP_DIR"/wgcf-profile.conf \
-              "${'$'}WARP_DIR"/selected.env "${'$'}WARP_DIR"/health.env
+              "${'$'}WARP_DIR"/selected.env "${'$'}WARP_DIR"/health.env "${'$'}WARP_DIR"/ip-family.env "${'$'}WARP_DIR"/start-progress
             chmod 700 "${'$'}WARP_DIR" 2>/dev/null || true
             systemctl reset-failed wdtt-warp-watchdog.service wdtt-wg-exit.service 2>/dev/null || true
             if [ -e "${'$'}WARP_DIR/wgcf-account.toml" ] ||
@@ -12101,6 +12103,14 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
             "интерфейс TARVIS запущен без IPv4-адреса, поэтому безопасно проверить реальный путь клиентского трафика не получилось."
         "wireguard_tools_required" in lower ->
             "на сервере не найдены инструменты WireGuard, без них этот режим не включить."
+        "warp_profile_ipv4_required" in lower ->
+            "в профиле WARP нет IPv4-адреса или маршрута 0.0.0.0/0. Такой профиль нельзя использовать для IPv4-подсети TARVIS. Прежняя регистрация сохранена."
+        "wireguard_exit_ipv6_disabled" in lower || "wireguard_exit_ipv6_unavailable" in lower || "ipv6 is disabled on this device" in lower ->
+            "сервер запретил назначение IPv6-адреса WireGuard-интерфейсу или не поддерживает его. Автоматический WARP пробует IPv4 в той же операции. Если включение всё равно завершилось ошибкой, откройте подробности последнего запуска. Для импортированного WireGuard-файла проверьте IPv6-адреса в конфигурации. Системные настройки IPv6 приложение не меняет."
+        "wireguard_exit_not_supported" in lower ->
+            withTail("ядро VPS не поддерживает создание WireGuard-интерфейса. Проверьте поддержку WireGuard и ограничения виртуализации у провайдера VPS.")
+        "wireguard_exit_config_invalid" in lower ->
+            withTail("WireGuard отклонил конфигурацию. Восстановите автоматический WARP либо проверьте импортированный WireGuard-файл. Значения ключей скрыты.")
         "wireguard_exit_service_inactive" in lower ->
             withTail("служба WireGuard-выхода не запустилась. Приложение удалило частично созданный интерфейс и маршруты и сохранило прямой выход. Откройте диагностику, чтобы увидеть причину запуска systemd.")
         "tun_interface_not_found" in lower ->
@@ -12157,6 +12167,12 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
             "на сервере нет sha256sum, поэтому приложение отказалось запускать wgcf без проверки контрольной суммы."
         "warp_wgcf_download_failed" in lower ->
             "не удалось получить совместимый wgcf с корректной SHA-256. Проверены свежий выпуск и закреплённая резервная версия; ни один файл не был запущен."
+        "warp_wgcf_update_check_failed" in lower ->
+            withTail("новый wgcf не смог подтвердить генерацию профиля из сохранённой регистрации. Установленная версия, регистрация и профиль сохранены. Причина проверки указана в подробностях; автоматически сбрасывать регистрацию не требуется.")
+        "warp_wgcf_install_failed" in lower ->
+            "не удалось атомарно установить проверенный wgcf. Прежний исполняемый файл сохранён; проверьте свободное место и права записи на сервере."
+        "warp_account_invalid" in lower ->
+            "файл регистрации WARP имеет небезопасный тип. Автоматическая замена и новая регистрация не выполнялись; проверьте файл wgcf-account.toml на сервере."
         "warp_wgcf_update_rolled_back" in lower ->
             "новый wgcf прошёл проверку файла, но не смог прочитать действующую WARP-регистрацию. Приложение вернуло предыдущий бинарник."
         "warp_registration_rate_limited" in lower ->
@@ -12175,6 +12191,8 @@ internal fun friendlyDeployError(error: Throwable, operation: String): String {
             "WARP API вернул серверную ошибку. Это может быть временный сбой Cloudflare или изменение API; повторите попытку позже."
         "warp_registration_failed" in lower ->
             "wgcf не завершил регистрацию бесплатного WARP, но безопасно определить причину ответа не удалось. Запустите диагностику сервера и проверьте доступ VPS к api.cloudflareclient.com."
+        "warp_watchdog_enable_failed" in lower ->
+            "WARP прошёл проверку трафика, но служба автопроверки не включилась. Включение отменено, восстановлен прямой выход; регистрация и профиль сохранены."
         "warp_profile_generation_failed" in lower ->
             withTail("регистрация WARP найдена, но wgcf не смог создать WireGuard-профиль. Существующие ключи сохранены; повторите восстановление.")
         "warp_profile_invalid" in lower ->
@@ -12525,29 +12543,10 @@ internal fun prepareDeployDatabaseJson(
     adminId: String,
     botToken: String,
     dns: String,
-    ports: String
+    ports: String,
+    disableBot: Boolean = false
 ): String {
-    // An update is not a settings import. Another client may have changed
-    // these values since this device last opened its deploy form.
-    if (currentJson != null) {
-        val current = JSONObject(currentJson)
-        validatePasswordsDbForPreserving(current, mainPassword)
-        return currentJson
-    }
-    val normalizedDns = normalizedDeployDns(dns)
-    val database = JSONObject()
-        .put("main_password", mainPassword)
-        .put("admin_id", adminId)
-        .put("bot_token", botToken)
-        .put("passwords", JSONObject())
-        .put("devices", JSONObject())
-    database.put("dns", normalizedDns)
-    database.put("default_ports", ports)
-    if (!database.has("max_passwords") || database.optInt("max_passwords", 0) <= 0) {
-        database.put("max_passwords", 50)
-    }
-    validatePasswordsDbStructure(database)
-    return database.toString(2)
+    return mergeDeployInstallSettings(currentJson, mainPassword, adminId, botToken, dns, ports, disableBot)
 }
 
 private fun validateWgKeysDat(value: String) {
@@ -13433,12 +13432,13 @@ private suspend fun compareDeployWithServer(
                     if (mainPasswordNeedsRecovery) {
                         overwriteLines += "Главный пароль владельца (пустое поле сервера будет восстановлено)"
                     } else if (db.optString("main_password") != request.mainPass) {
-                        overwriteLines += "Главный пароль владельца"
+                        throw IllegalArgumentException("Для обновления укажите текущий главный пароль TARVIS. Обновление не заменяет пароль существующего сервера.")
                     }
-                    if (request.adminId.isNotBlank() && db.optString("admin_id") != request.adminId) {
+                    if (request.disableBot) overwriteLines += "Telegram-бот будет отключён: ID администратора и токен будут удалены из настроек сервера"
+                    if (!request.disableBot && request.adminId.isNotBlank() && db.optString("admin_id") != request.adminId) {
                         overwriteLines += "Telegram ID администратора: сервер — ${db.optString("admin_id").ifBlank { "не задан" }}, будет — ${request.adminId}"
                     }
-                    if (request.botToken.isNotBlank() && db.optString("bot_token") != request.botToken) {
+                    if (!request.disableBot && request.botToken.isNotBlank() && db.optString("bot_token") != request.botToken) {
                         overwriteLines += "Токен Telegram-бота: будет ${if (db.optString("bot_token").isBlank()) "добавлен" else "заменён"}"
                     }
                     val serverDns = normalizeDnsValues(db.optString("dns"))
@@ -13456,14 +13456,15 @@ private suspend fun compareDeployWithServer(
                     val requestedPorts = Triple(request.dtlsPort, request.wgPort, request.localPort).asPortsSpec()
                     if (defaultPorts != requestedPorts) {
                         overwriteLines += "Порты подключения: сервер — $defaultPorts, будет — $requestedPorts"
+                        notes += "После смены портов ранее выданные профили потребуется обновить."
                     }
                     val serverProfile = parseOwnerProfileFromDb(db.optJSONObject("admin_profile"), defaultPorts)
                     val ownerInstallDiff = ownerProfileInstallDiffLines(serverProfile, localOwnerProfile)
                         .filterNot { it.startsWith("Порты ссылки:") || it.startsWith("Локальный порт:") }
                     if (serverProfile.hasSavedFields && ownerInstallDiff.isNotEmpty()) {
-                        overwriteLines += ownerProfileOverwriteLines(ownerInstallDiff)
+                        notes += "Профиль владельца отличается от приложения и будет сохранён на сервере. Его можно изменить отдельно в управлении сервером."
                     } else if (!serverProfile.hasSavedFields && hasMeaningfulAdminProfileFields(localOwnerProfile)) {
-                        notes += "На сервере ещё нет профиля владельца; установка сохранит только заданные нестандартные поля «Туннеля»."
+                        notes += "Обновление с сохранением не заменяет профиль владельца полями «Туннеля»."
                     } else if (serverProfile.hasSavedFields && !hasMeaningfulAdminProfileFields(localOwnerProfile)) {
                         notes += "Поля «Туннеля» в приложении пустые или стандартные — сохранённый профиль владельца на сервере не изменится."
                     }
@@ -13494,19 +13495,19 @@ private suspend fun compareDeployWithServer(
         )
         val snapshot = parseOutboundServerSnapshot(output)
         if (snapshot.hasProfile && outboundProfilesDiffer(snapshot, localOutboundProfile)) {
-            overwriteLines += "Сохранённые поля «Выходной IP и прокси»"
+            notes += "Настройки выходного IP отличаются; обновление сохранит серверные значения. Для их изменения используйте отдельное действие применения."
         } else if (!snapshot.hasProfile) {
-            notes += "На сервере нет профиля полей выходного IP; установка создаст его из текущих полей приложения."
+            notes += "Обновление с сохранением не меняет настройки выходного IP."
         }
     }.onFailure {
         errors += friendlyDeployError(it, "сверка выходного IP")
     }
 
     return DeployServerComparison(
-        // A preserve update no longer sends local settings, owner or outbound
-        // forms. Keep the reads/validation above, but do not promise overwrites.
-        overwriteLines = emptyList(),
-        notes = listOf("Обновление с сохранением использует данные сервера. База, профиль владельца, настройки выходного IP и параметры существующей службы сохраняются; локальные поля другого устройства поверх них не записываются."),
+        overwriteLines = overwriteLines,
+        notes = notes + if (request.disableBot)
+            "После подтверждения бот будет отключён; остальные выбранные настройки установки применятся. Клиенты, привязки, история и WireGuard-ключи сохраняются."
+        else "После подтверждения применятся DNS, порты и заполненные настройки Telegram-бота из приложения. Пустые поля бота сохраняют его текущие настройки. Клиенты, привязки, история и WireGuard-ключи сохраняются.",
         checkError = errors.takeIf { it.isNotEmpty() }?.joinToString(" ")
     )
 }
@@ -13949,6 +13950,8 @@ private suspend fun performServerImportNow(
         readRemotePasswordsJson(ssh)?.also {
             validatePasswordsDbStructure(JSONObject(it))
         }
+        val operationStaging = ssh.createPrivateStagingDirectory()
+        ssh.armOperation(context, operationStaging, updateAttemptId)
         preparationStarted = true
         prepareServerUpdateRollback(ssh, updateAttemptId)
         val beforeJson = readRemotePasswordsJson(ssh)?.also { validatePasswordsDbStructure(JSONObject(it)) }
@@ -13971,6 +13974,7 @@ private suspend fun performServerImportNow(
         importVerified = true
         runCatching { cleanupServerUpdateRollback(ssh, updateAttemptId) }
             .onFailure { DeployManager.writeError("Импорт проверен; очистка страховочной копии не завершена: ${it.message}") }
+        ssh.finishOperation()
         onProgress(1.0f, "Импорт завершён")
         DeployManager.stopDeploy("success")
         TunnelManager.addDeploySuccessLog("Импорт состояния TARVIS завершён.")
@@ -14095,22 +14099,31 @@ private fun sha256File(file: File): String {
     return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
-private fun recoverServerUpdateAfterFailure(session: Session?, attemptId: String, request: DeployRequest) {
+private fun recoverServerUpdateAfterFailure(session: Session?, attemptId: String, request: DeployRequest): Boolean {
     // One recovery connection, never a retry of install/copy. Ownership is checked again
     // so a stale attempt cannot roll back another device's update.
-    val recoverySession = session?.takeIf { it.isConnected } ?: createCriticalSshSession(
+    // A timed-out SSH channel can leave JSch's isConnected optimistically true.
+    // Recovery always gets an independent connection, with the same host checks.
+    val recoverySession = createCriticalSshSession(
         request.host, request.user,
         SshCredentials(request.pass, request.privateKey, request.keyPassphrase, request.allowPasswordAuthentication),
         request.sshPort,
     )
     try {
         val ssh = SSHClient(recoverySession, request.pass)
+        val jobState = "/var/lib/wdtt-server-installer/update-runtime/$attemptId/state.json"
+        val managed = ssh.exec(rootCommand("if [ -e ${shellQuote(jobState)} ] || [ -L ${shellQuote(jobState)} ]; then echo WDTT_OPERATION_MANAGED=1; fi"), timeout = 15_000L)
+        if (markerValue(managed, "WDTT_OPERATION_MANAGED") == "1") {
+            ssh.exec(rootCommand("${shellQuote(SERVER_OPERATION_RUNTIME)} recover ${shellQuote(attemptId)}"), timeout = SERVER_UPDATE_PREPARE_TIMEOUT_MS)
+            val status = ssh.exec(rootCommand("${shellQuote(SERVER_OPERATION_RUNTIME)} status ${shellQuote(attemptId)}"), timeout = 15_000L)
+            return markerValue(status, "WDTT_OPERATION_STATUS") in setOf("complete", "recovered")
+        }
         val own = ssh.execChecked(rootCommand(serverUpdateShellContext() + "\n" + """
             if wdtt_regular "${'$'}BACKUP/attempt" && [ "${'$'}(cat "${'$'}BACKUP/attempt")" = ${shellQuote(attemptId)} ]; then
               echo WDTT_UPDATE_ATTEMPT_OWNED=1
             fi
         """.trimIndent()), timeout = 15_000L)
-        if (markerValue(own, "WDTT_UPDATE_ATTEMPT_OWNED") != "1") return
+        if (markerValue(own, "WDTT_UPDATE_ATTEMPT_OWNED") != "1") return false
         when (inspectServerUpdateRollback(ssh)) {
             is ServerUpdateRollbackState.PreparedValid -> rollbackServerUpdate(ssh, attemptId)
             ServerUpdateRollbackState.PreparationIncomplete ->
@@ -14118,6 +14131,7 @@ private fun recoverServerUpdateAfterFailure(session: Session?, attemptId: String
             ServerUpdateRollbackState.Committed, ServerUpdateRollbackState.None -> Unit
             else -> error("Страховочная копия не прошла проверку; автоматический откат запрещён")
         }
+        return true
     } finally { if (recoverySession !== session) recoverySession.disconnect() }
 }
 
@@ -14695,6 +14709,7 @@ private suspend fun performDeploy(
 	dtlsPort: Int, wgPort: Int, localPort: Int, dns1: String, dns2: String,
 	mode: DeployMode,
 	importPlan: ServerImportPlan?,
+    disableBot: Boolean = false,
 	onProgress: (Float, String) -> Unit
 ): Boolean = withContext(Dispatchers.IO) {
     var session: Session? = null
@@ -14703,11 +14718,15 @@ private suspend fun performDeploy(
     var preparationStarted = false
     val updateAttemptId = java.util.UUID.randomUUID().toString()
     var installationVerified = false
+    var operationStarted = false
+    var operationSettled = false
     var preservedDbJson: String? = null
     var preImportDbJson: String? = null
     var stagedDatabaseFile: File? = null
+    var expectedDatabaseJson: String? = null
     var remoteStagingDirectory: String? = null
     try {
+        require(!disableBot || importPlan == null) { "Отключите бота обновлением с сохранением без одновременного импорта резервной копии." }
         onProgress(0.02f, "Подключение...")
 	        session = createCriticalSshSession(
 	            host,
@@ -14778,6 +14797,18 @@ private suspend fun performDeploy(
             return@withContext false
         }
         val expectedServerSha256 = sha256File(serverFile)
+        // Upload the large immutable files while the old VPN still runs.
+        onProgress(0.05f, "Загружаю и проверяю файлы без остановки VPN...")
+        val staging = ssh.createPrivateStagingDirectory()
+        remoteStagingDirectory = staging
+        ssh.upload(scriptFile, "$staging/deploy.sh", permissions = 0b110000000)
+        ssh.upload(serverFile, "$staging/server", permissions = 0b111000000)
+        val remoteHash = ssh.execChecked(rootCommand("sha256sum ${shellQuote("$staging/server")} | cut -d ' ' -f1"), timeout = 30_000L).trim()
+        check(remoteHash == expectedServerSha256) { "Загруженный файл сервера не прошёл проверку; VPN не остановлен." }
+        ssh.armOperation(context, staging, updateAttemptId)
+        operationStarted = true
+        scriptFile.delete()
+        serverFile.delete()
         var currentDbJsonForDeploy: String? = null
         if (mode == DeployMode.FreshInstall) {
             preparationStarted = true
@@ -14829,15 +14860,17 @@ private suspend fun performDeploy(
             }
         }
 
-        if (importPlan == null && mode != DeployMode.PreserveData) {
+        if (importPlan == null) {
             val preparedDatabase = prepareDeployDatabaseJson(
                 currentJson = if (mode == DeployMode.PreserveData) currentDbJsonForDeploy else null,
                 mainPassword = mainPass,
                 adminId = adminId,
                 botToken = botToken,
                 dns = desiredDns,
-                ports = "$dtlsPort,$wgPort,$localPort"
+                ports = "$dtlsPort,$wgPort,$localPort",
+                disableBot = disableBot
             )
+            expectedDatabaseJson = preparedDatabase
             stagedDatabaseFile = File.createTempFile("wdtt-passwords-", ".json", context.cacheDir).apply {
                 setReadable(false, false)
                 setWritable(false, false)
@@ -14848,14 +14881,8 @@ private suspend fun performDeploy(
             }
         }
 
-        onProgress(0.06f, "Загрузка на сервер...")
-        val staging = ssh.createPrivateStagingDirectory()
-        remoteStagingDirectory = staging
-        ssh.upload(scriptFile, "$staging/deploy.sh", permissions = 0b110000000)
-        ssh.upload(serverFile, "$staging/server", permissions = 0b111000000)
+        onProgress(0.06f, "Передаю согласованные настройки...")
         stagedDatabaseFile?.let { ssh.upload(it, "$staging/passwords.json", permissions = 0b110000000) }
-        scriptFile.delete()
-        serverFile.delete()
 
 		onProgress(0.08f, "Установка...")
 		if (mode == DeployMode.ResetAll) {
@@ -14906,14 +14933,7 @@ private suspend fun performDeploy(
                 updateAttemptId = updateAttemptId,
             )
         }
-        val savedPorts = if (mode == DeployMode.PreserveData && importPlan == null) {
-            JSONObject(currentDbJsonForDeploy ?: error("Сохранённая база не прочитана"))
-                .optString("default_ports", "56000,56001,9000").split(',').also { values ->
-                    require(values.size == 3 && values.all { value -> value.toIntOrNull()?.let { it in 1..65535 } == true }) {
-                        "Порты сохранённой базы не распознаны; обновление остановлено"
-                    }
-                }
-        } else listOf(dtlsPort.toString(), wgPort.toString(), localPort.toString())
+        val savedPorts = listOf(dtlsPort.toString(), wgPort.toString(), localPort.toString())
         val installCommand =
                 // The rollback journal records the service state before stopping it.
                 "env WDTT_START_SERVICE=\"\$(if [ ! -f \"\$BACKUP/had_service\" ] || [ -f \"\$BACKUP/was_active\" ]; then echo 1; else echo 0; fi)\" " +
@@ -14924,6 +14944,7 @@ private suspend fun performDeploy(
                         DeployMode.ResetAll -> "reset"
                     }} " +
                     "WDTT_PRESERVE_DATA=${if (mode == DeployMode.PreserveData) 1 else 0} " +
+                    "WDTT_APPLY_INSTALL_SETTINGS=1 " +
                     (if (mode == DeployMode.PreserveData && ownership != DeploymentOwnership.PreservedAndroidData) "WDTT_SERVICE_BASELINE=\"\$BACKUP/wdtt.service\" " else "") +
                     "WDTT_STAGED_SERVER=${shellQuote("$staging/server")} " +
                     "${if (stagedDatabaseFile != null) "WDTT_STAGED_DB=${shellQuote("$staging/passwords.json")} " else ""}" +
@@ -14971,6 +14992,7 @@ private suspend fun performDeploy(
 			val updatedDbJson = readRemotePasswordsJson(ssh)
 				?: throw IllegalStateException("после обновления не найдена база passwords.json")
 			validatePasswordsDbStructure(JSONObject(updatedDbJson))
+			expectedDatabaseJson?.let { validateAppliedDeployInstallSettings(it, updatedDbJson) }
 			preservedDbJson?.let { validatePreservedServerState(it, updatedDbJson) }
 			importPlan?.let { plan ->
 				validateImportedServerState(
@@ -14992,6 +15014,8 @@ private suspend fun performDeploy(
                     }
 			}
 			DeployManager.installedServerVersion.value = installedServerVersion
+            ssh.finishOperation()
+            operationSettled = true
             return@withContext true
         } else if (output.contains("error:")) {
             DeployManager.writeError("Deploy script output contains error")
@@ -15002,7 +15026,7 @@ private suspend fun performDeploy(
         }
 
 	} catch (e: Exception) {
-        if (preparationStarted && !installationVerified) {
+        if ((preparationStarted || operationStarted) && !installationVerified) {
             runCatching {
                 recoverServerUpdateAfterFailure(session, updateAttemptId, DeployRequest(
                     host = host, user = user, pass = pass, privateKey = privateKey, keyPassphrase = keyPassphrase,
@@ -15011,6 +15035,7 @@ private suspend fun performDeploy(
                     dtlsPort = dtlsPort, wgPort = wgPort, localPort = localPort, dns1 = dns1, dns2 = dns2,
                 ))
             }
+				.onSuccess { operationSettled = it }
 				.onFailure { rollbackError -> DeployManager.writeError("Update rollback failed: ${rollbackError.message}") }
 			rollbackPrepared = false
 		}
@@ -15020,8 +15045,8 @@ private suspend fun performDeploy(
     } finally {
         stagedDatabaseFile?.delete()
         runCatching {
-            remoteStagingDirectory?.let { staging -> sshClient?.exec(
-                rootCommand("rm -f -- ${shellQuote("$staging/deploy.sh")} ${shellQuote("$staging/server")} ${shellQuote("$staging/passwords.json")}; rmdir -- ${shellQuote(staging)}"),
+            remoteStagingDirectory?.takeIf { !operationStarted || operationSettled }?.let { staging -> sshClient?.exec(
+                rootCommand("rm -f -- ${shellQuote("$staging/deploy.sh")} ${shellQuote("$staging/server")} ${shellQuote("$staging/passwords.json")} ${shellQuote("$staging/server-operation")} ${shellQuote("$staging/recovery.sh")}; rmdir -- ${shellQuote(staging)}"),
                 timeout = 10_000L
             ) }
         }
@@ -15928,6 +15953,28 @@ private suspend fun readSshPrivateKeyFromUri(context: Context, uri: Uri): String
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun DeployServerParametersDialog(
+    settingsStore: SettingsStore,
+    profileIndex: Int,
+    settings: com.wdtt.plus.ServerSetupSettings?,
+    dns1: String,
+    dns2: String,
+    onDismiss: () -> Unit,
+    connectionOnly: Boolean,
+    initialBotAction: Int,
+    onBotActionSaved: (Int) -> Unit,
+) {
+    DeploySecretsDialog(
+        settingsStore, profileIndex, settings?.mainPassword.orEmpty(),
+        settings?.adminId.orEmpty(), settings?.botToken.orEmpty(), dns1, dns2,
+        settings?.manualPorts ?: false, (settings?.dtlsPort ?: 56000).toString(),
+        (settings?.wgPort ?: 56001).toString(), onSaved = { _, _ -> },
+        onDismiss = onDismiss, connectionOnly = connectionOnly,
+        initialBotAction = initialBotAction, onBotActionSaved = onBotActionSaved,
+    )
+}
+
+@Composable
 fun DeploySecretsDialog(
     settingsStore: SettingsStore,
     profileIndex: Int,
@@ -15942,12 +15989,15 @@ fun DeploySecretsDialog(
     onSaved: (String, String) -> Unit,
     onDismiss: () -> Unit,
     connectionOnly: Boolean = false,
+    initialBotAction: Int = 0,
+    onBotActionSaved: (Int) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     var savingParameters by remember { mutableStateOf(false) }
     var passInput by rememberSaveable { mutableStateOf(initialMainPass) }
     var adminIdInput by rememberSaveable { mutableStateOf(initialAdminId) }
     var botTokenInput by rememberSaveable { mutableStateOf(initialBotToken) }
+    var botAction by remember { mutableIntStateOf(initialBotAction.coerceIn(0, 2)) }
     var showTelegramBotHelp by rememberSaveable { mutableStateOf(false) }
     var passInputFocused by remember { mutableStateOf(false) }
     var botTokenFocused by remember { mutableStateOf(false) }
@@ -16012,6 +16062,7 @@ fun DeploySecretsDialog(
                 } else {
                     null
                 }
+                val botInputIssue = if (connectionOnly || botAction != 1) null else deployBotSettingsIssue(adminIdInput, botTokenInput)
 
                 OutlinedTextField(
                     value = passInput,
@@ -16071,12 +16122,14 @@ fun DeploySecretsDialog(
                         }
                     }
                     Text(
-                        "Можно оставить пустым, если бот не нужен. При подключении без установки приложение проверяет SSH-доступ и главный пароль, а Telegram-поля читает с сервера и подставляет автоматически.",
+                        "Действие применится при следующем подтверждённом обновлении с сохранением. «Не менять» и пустые поля сохраняют бота. «Отключить» удалит его ID и токен из настроек сервера; клиенты и ключи останутся прежними.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
+                    SetupChoice("Действие с ботом", listOf("Не менять", "Настроить", "Отключить"), botAction) { botAction = it }
 
+                    if (botAction == 1) {
                     OutlinedTextField(
                         value = adminIdInput,
                         onValueChange = { adminIdInput = it },
@@ -16104,6 +16157,10 @@ fun DeploySecretsDialog(
                             .onFocusChanged { botTokenFocused = it.isFocused },
                         shape = RoundedCornerShape(16.dp)
                     )
+                    botInputIssue?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                    }
 
                     Spacer(Modifier.height(16.dp))
                     HorizontalDivider()
@@ -16232,17 +16289,22 @@ fun DeploySecretsDialog(
                         val finalDns2 = if (manualDnsInput) dns2Input.trim().ifBlank { "1.0.0.1" } else "1.0.0.1"
                         savingParameters = true
                         scope.launch {
-                            settingsStore.saveServerParameters(profileIndex, passInput, adminIdInput, botTokenInput,
+                            settingsStore.saveServerParameters(profileIndex, passInput,
+                                if (botAction == 1) adminIdInput else initialAdminId,
+                                if (botAction == 1) botTokenInput else initialBotToken,
                                 dns1 = finalDns1.takeUnless { connectionOnly }, dns2 = finalDns2.takeUnless { connectionOnly },
                                 dtlsPort = finalDtls.toInt().takeUnless { connectionOnly },
                                 wgPort = finalWg.toInt().takeUnless { connectionOnly })
-                            if (!connectionOnly) onSaved(finalDtls, finalWg)
+                            if (!connectionOnly) {
+                                onBotActionSaved(botAction)
+                                onSaved(finalDtls, finalWg)
+                            }
                             onDismiss()
                         }
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(16.dp),
-                    enabled = isPasswordValid && dnsInputIssue == null && portsInputValid && !savingParameters,
+                    enabled = isPasswordValid && dnsInputIssue == null && botInputIssue == null && portsInputValid && !savingParameters,
                     colors = ButtonDefaults.buttonColors(contentColor = MaterialTheme.colorScheme.onPrimary)
                 ) { Text("Сохранить", fontWeight = FontWeight.SemiBold) }
                     Spacer(Modifier.height(4.dp))
@@ -16319,7 +16381,7 @@ private fun TelegramBotHelpDialog(onDismiss: () -> Unit) {
         )
 
         Text(
-            "3. В «Деплой» выберите «Установить» и откройте «Параметры». Вставьте ID в поле администратора, токен — в поле бота и нажмите «Сохранить». Чтобы передать эти данные серверу, выполните установку во вкладке «Деплой» — при обновлении сервера можно выбрать установку с сохранением данных.",
+            "3. В мастере настройки сервера или в «Параметрах установки» найдите «Telegram-бот» и выберите «Настроить». Вставьте ID администратора и токен. Подтвердите установку или обновление с сохранением, чтобы передать настройки серверу. Для отключения выберите отдельное действие «Отключить» и подтвердите обновление; пустые поля сохраняют текущего бота.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -17350,7 +17412,7 @@ private fun ExistingInstallDialog(
 						border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
 					) {
 						Text(
-							text = checkError.take(180),
+							text = checkError,
 							modifier = Modifier.fillMaxWidth().padding(12.dp),
 							style = MaterialTheme.typography.bodySmall,
 							color = MaterialTheme.colorScheme.onErrorContainer
@@ -17422,7 +17484,7 @@ private fun ExistingInstallDialog(
 					border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f))
 				) {
 					Text(
-						"Направление установки: приложение → сервер. После подтверждения текущие поля приложения будут записаны на сервер; подключение без установки действует в обратном направлении и здесь не выполняется.",
+						"После подтверждения сервер получит DNS, порты и заполненные настройки бота из приложения. Пустые поля бота сохраняют текущие значения. Профиль владельца и выходной IP изменяются отдельными действиями.",
 						modifier = Modifier.fillMaxWidth().padding(12.dp),
 						style = MaterialTheme.typography.bodySmall,
 						color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -17436,7 +17498,7 @@ private fun ExistingInstallDialog(
 							border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
 						) {
 							Text(
-								"Не удалось сравнить сохранённые поля сервера с приложением. Повторите проверку перед обновлением: ${comparison.checkError.take(180)}",
+								"Не удалось сравнить сохранённые поля сервера с приложением. Повторите проверку перед обновлением: ${comparison.checkError}",
 								modifier = Modifier.fillMaxWidth().padding(12.dp),
 								style = MaterialTheme.typography.bodySmall,
 								color = MaterialTheme.colorScheme.onErrorContainer
@@ -17475,7 +17537,7 @@ private fun ExistingInstallDialog(
 					} else if (ownership == DeploymentOwnership.LegacyAndroidDeploy) {
 						"С сохранением данных: обновится бинарник, серверные настройки будут взяты из приложения, а клиентские пароли, привязки устройств, история и ключи сохранятся. Перед изменением создаётся страховочная копия.\n\nЭто одноразовый путь миграции старого Android-деплоя. Сброс, удаление и импорт будут доступны только после успешного обновления и появления метки."
 					} else if (ownership == DeploymentOwnership.AndroidDeploy) {
-						"С сохранением данных: обновится бинарник, серверные настройки будут взяты из приложения, а клиентские пароли, привязки устройств, история и ключи сохранятся. Перед изменением создаётся страховочная копия.\n\nС нуля: данные TARVIS на сервере будут удалены, все выданные ссылки и привязки пропадут; затем сервер получит текущие поля приложения."
+						"С сохранением данных: обновится серверная часть, применятся DNS, порты и заполненные настройки бота из приложения. Клиентские пароли, привязки устройств, история и ключи сохранятся. Перед изменением создаётся страховочная копия.\n\nС нуля: данные TARVIS на сервере будут удалены, все выданные ссылки и привязки пропадут; затем сервер получит текущие поля приложения."
 					} else if (ownership == DeploymentOwnership.IncompleteAndroidDeploy) {
 						"Незавершённая установка не содержит полного рабочего комплекта. «Начать с нуля» включит найденные остатки в транзакционный откат, а затем заново установит сервер. Любые другие неизвестные следы по-прежнему блокируются."
 					} else if (ownership == DeploymentOwnership.PreservedAndroidData) {
@@ -17703,4 +17765,39 @@ private fun UninstallConfirmDialog(
         }
     }
 }
+}
+
+@Composable
+private fun ServerMigrationNoticeCard(profileName: String) {
+    AppSectionCard(
+        containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Icon(
+                Icons.Default.CloudUpload,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.size(22.dp)
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "Нужно обновить серверную часть",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                )
+                Text(
+                    "Для профиля «${profileName}» выберите «Установить» → «Обновить сервер» → «Обновить с сохранением». После успешного обновления это напоминание исчезнет.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                )
+            }
+        }
+    }
 }

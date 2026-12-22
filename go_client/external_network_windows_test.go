@@ -97,3 +97,41 @@ func TestWindowsExternalIPv6FailsClosedWithoutInterface(t *testing.T) {
 		t.Fatal("IPv6 bypass accepted without underlay")
 	}
 }
+
+func TestWindowsAccessDnsFamiliesStayBoundToTheUplink(t *testing.T) {
+	savedMode, savedV4, savedV6, savedDNS := hashCheckSystemNetwork, *underlayV4, *underlayV6, *underlayDNS
+	savedResolver, savedDefault := deviceSystemResolver, net.DefaultResolver
+	defer func() {
+		hashCheckSystemNetwork, *underlayV4, *underlayV6, *underlayDNS = savedMode, savedV4, savedV6, savedDNS
+		deviceSystemResolver, net.DefaultResolver = savedResolver, savedDefault
+	}()
+	*underlayV4 = 12
+	for _, value := range []struct {
+		dns   string
+		v6    uint
+		valid bool
+	}{
+		{"192.0.2.53", 0, true},
+		{"2001:db8::53", 12, true},
+		{"fe80::53%12", 12, true},
+		{"2001:db8::53", 0, false},
+		{"127.0.0.1", 12, false},
+		{"::1", 12, false},
+		{"::", 12, false},
+		{"ff02::1", 12, false},
+		{"", 12, false},
+		{"0.1.1.1", 12, false},
+		{"fec0:0:0:ffff::1", 12, false},
+		{"fec0:0:0:ffff::2%12", 12, false},
+		{"fec0:0:0:ffff::3", 12, false},
+	} {
+		*underlayV6, *underlayDNS = value.v6, value.dns
+		err := preparePlatformNetwork(false)
+		if (err == nil) != value.valid {
+			t.Errorf("dns=%q v6=%d err=%v", value.dns, value.v6, err)
+		}
+		if err == nil && (!deviceSystemResolver.PreferGo || deviceSystemResolver.Dial == nil) {
+			t.Fatal("DNS escaped the bound Go resolver")
+		}
+	}
+}

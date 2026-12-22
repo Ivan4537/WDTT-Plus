@@ -79,7 +79,12 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 	stage := "configuration"
 	defer func() {
 		if result != nil && ctx.Err() == nil {
-			fmt.Fprintf(os.Stdout, "VPN_ERROR_V1|%s\n", stage)
+			var routing *routingFailure
+			if errors.As(result, &routing) {
+				fmt.Fprintln(os.Stdout, routing.line())
+			} else {
+				fmt.Fprintf(os.Stdout, "VPN_ERROR_V1|%s\n", stage)
+			}
 		}
 	}()
 	config, err := parseWgQuickConfig(raw)
@@ -101,16 +106,11 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 			return err
 		}
 	}
+	stage = "routing_dns"
+	fmt.Fprintln(os.Stdout, "ROUTING_BEGIN_V1")
 	prefixes, err := systemRoutePrefixes(ctx, platformRouting, config.dns, func(ctx context.Context, domain string) ([]netip.Addr, error) {
-		addresses, err := deviceSystemResolver.LookupIP(ctx, "ip4", domain)
-		var result []netip.Addr
-		for _, address := range addresses {
-			if ip, ok := netip.AddrFromSlice(net.IP(address)); ok {
-				result = append(result, ip.Unmap())
-			}
-		}
-		return result, err
-	})
+		return lookupRoutingIPv4(ctx, domain, net.JoinHostPort(*underlayDNS, "53"), externalDialer(net.Dialer{}).DialContext)
+	}, func(event routingDiagnostic) { fmt.Fprintln(os.Stdout, event.line()) })
 	if err != nil {
 		return err
 	}
@@ -123,6 +123,22 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 		// In ordinary VPN both policies are evaluated in the application relay.
 		prefixes = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
 	}
+	var hostPlan *hostRoutePlan
+	if !sharing && !mobile {
+		stage = "route"
+		local, localErr := nativeHostLocalRoutes()
+		if localErr != nil {
+			return errors.New("local network discovery failed")
+		}
+		localBypass := platformRouting == nil || platformRouting.Mode != "include" || len(platformRouting.Rules) == 0
+		plan, planErr := planHostRoutes(addressPrefixes, config.dns, applications, localBypass, local)
+		if planErr != nil {
+			return planErr
+		}
+		hostPlan = &plan
+		prefixes = plan.Routes
+	}
+	customHostGuard := hostPlan != nil && (applications || len(hostPlan.Local) != 0)
 	split := len(prefixes) != 1 || prefixes[0] != netip.MustParsePrefix("0.0.0.0/0")
 	if err = ctx.Err(); err != nil {
 		return err
@@ -153,14 +169,15 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 	// The official exception matches executable AND inherited service SID.
 	// No process-wide exceptions for DNS server IPs: even an explicitly bound
 	// DNS socket must use the VPN. Only this service child may use underlay DNS.
-	if err = firewall.EnableFirewall(uint64(luid), split || sharing || hostMobile, nil); err != nil {
+	if err = firewall.EnableFirewall(uint64(luid), split || sharing || hostMobile || customHostGuard, nil); err != nil {
 		return errors.New("VPN firewall requires a configured service SID")
 	}
 	defer firewall.DisableFirewall()
 	// Mobile tethering owns forwarding on the private NIC. Applying the
 	// ordinary host split guard here also blocks DNS and IPv6 on unrelated
 	// host adapters, including another VPN used by desktop applications.
-	if (split || sharing) && !mobile {
+	var hostGuard *hostRouteGuard
+	if (split || sharing || customHostGuard) && !mobile {
 		private := uint64(0)
 		if sharing {
 			id, guidErr := windows.GUIDFromString("{" + platformRouting.SharingInterface + "}")
@@ -173,11 +190,17 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 			}
 			private = uint64(binding)
 		}
-		guard, err := enableRouteGuard(uint64(luid), prefixes, private, false)
+		protected := prefixes
+		var local []hostLocalRoute
+		if hostPlan != nil {
+			protected, local = hostPlan.Protected, hostPlan.Local
+		}
+		guard, err := enableRouteGuardWithLocal(uint64(luid), protected, private, false, local)
 		if err != nil {
 			return errors.New("split routing firewall failed")
 		}
 		defer guard.Close()
+		hostGuard = guard
 	}
 	stage = "wireguard"
 	var wgAdapter tun.Device = adapter
@@ -190,7 +213,11 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 			// use the host address exclusions to relay that traffic directly.
 			addressPrefixes = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
 		}
-		wgAdapter, err = newApplicationTunnel(ctx, adapter, config.mtu, platformRouting.Applications, addressPrefixes, owners.path, externalDialer(net.Dialer{}).DialContext)
+		dial := externalDialer(net.Dialer{}).DialContext
+		if hostGuard != nil {
+			dial = hostGuard.dialContext
+		}
+		wgAdapter, err = newApplicationTunnel(ctx, adapter, config.mtu, platformRouting.Applications, addressPrefixes, owners.path, dial)
 		if err != nil {
 			return errors.New("application routing startup failed")
 		}
@@ -300,6 +327,15 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 		return err
 	}
 	fmt.Fprintf(os.Stdout, "VPN_READY_V1|%d|ipv4|dns=1|firewall=1|ipv6=blocked\n", iface.InterfaceIndex)
-	<-ctx.Done()
-	return nil
+	var guardFailed <-chan struct{}
+	if hostGuard != nil {
+		guardFailed = hostGuard.failed
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-guardFailed:
+		stage = "firewall"
+		return errors.New("application relay guard cleanup failed")
+	}
 }

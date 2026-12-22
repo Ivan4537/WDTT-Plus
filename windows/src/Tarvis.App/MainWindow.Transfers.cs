@@ -164,7 +164,7 @@ internal sealed partial class MainWindow
         candidate.Profiles[slot].Mode = "vpn";
         int count = candidate.Profiles[slot].Connection.Hashes.Split(',', StringSplitOptions.RemoveEmptyEntries).Length;
         string preview = $"Будет заменён профиль «{profiles.Profiles[slot].DisplayName}».\n\nНазвание: {candidate.Profiles[slot].DisplayName}\nСервер: {connection.Host}\nDTLS: {connection.DtlsPort} · WG: {connection.WgPort}\nVK-хешей: {count}\nЛимит потоков: {(connection.MaxWorkers == 0 ? "не задан" : connection.MaxWorkers.ToString())}\n\nПароль и хеши скрыты. Настройки прокси и транспорта будут сброшены к начальным.";
-        if (count == 0) preview += "\nПеред подключением добавьте VK-хеши.";
+        if (count == 0) preview += "\nВ режиме «Без аккаунта» ВК-хеши не нужны. Для других режимов добавьте свои ВК-хеши.";
         if (dirty) preview += "\nНесохранённые изменения будут потеряны.";
         if (profiles.Profiles[slot].Server != null) preview += "\nСохранённый локальный SSH-доступ этого профиля будет удалён.";
         if (!await ConfirmAsync("Импорт подключения", preview, "Заменить профиль")) return;

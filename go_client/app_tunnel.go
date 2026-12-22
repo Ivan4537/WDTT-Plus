@@ -44,6 +44,7 @@ type applicationTunnel struct {
 	slots        chan struct{}
 	once         sync.Once
 	decisions    map[applicationFlow]applicationFlowDecision
+	timestamps   applicationTCPGuard
 }
 
 type applicationFlowDecision struct {
@@ -154,6 +155,12 @@ func (t *applicationTunnel) Read(bufs [][]byte, sizes []int, offset int) (int, e
 				if flow.Protocol == 17 {
 					t.forwardUDP(flow, packet)
 				} else {
+					if accepted, ack := t.timestamps.accept(flow, packet, time.Now()); !accepted {
+						if len(ack) != 0 {
+							_, _ = t.Write([][]byte{ack}, 0)
+						}
+						continue
+					}
 					p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(append([]byte(nil), packet...))})
 					t.link.InjectInbound(header.IPv4ProtocolNumber, p)
 					p.DecRef()
@@ -178,6 +185,9 @@ func (t *applicationTunnel) Read(bufs [][]byte, sizes []int, offset int) (int, e
 func (t *applicationTunnel) Write(bufs [][]byte, offset int) (int, error) {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
+	for _, packet := range bufs {
+		t.timestamps.observe(packet[offset:], time.Now())
+	}
 	return t.Device.Write(bufs, offset)
 }
 func (t *applicationTunnel) remember(conn net.Conn) bool {

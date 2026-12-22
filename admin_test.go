@@ -11,6 +11,82 @@ import (
 	"time"
 )
 
+func TestAdminPresenceIsOptionalAndOnlyReportedByLiveProcess(t *testing.T) {
+	previous := accessRuntimes
+	accessRuntimes = newAccessRuntimeRegistry()
+	t.Cleanup(func() { accessRuntimes = previous })
+	loaded := &Database{DefaultPorts: "56000,56001,9000", MaxPasswords: 10,
+		Passwords: map[string]*PasswordEntry{"presence-fixture": {}}, Devices: map[string]*ClientDevice{}}
+	dir := t.TempDir()
+	for _, live := range []bool{false, true} {
+		reply, err := executeAdminCommand(dir, loaded, []string{"list"}, nil, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := reply.Passwords[0]
+		if live && (info.ConnectionState != "offline" || info.ConnectionCheckedAt <= 0) {
+			t.Fatal("live disconnected access lacks an authoritative snapshot")
+		}
+		if !live && (info.ConnectionState != "" || info.ConnectionCheckedAt != 0) {
+			t.Fatal("offline database inspection invented runtime state")
+		}
+	}
+	_, release, ok := acquireAccessWorker(accessIdentity{id: "pass:" + wrapKeyID("presence-fixture"), password: "presence-fixture"})
+	if !ok {
+		t.Fatal("worker rejected")
+	}
+	defer release()
+	reply, err := executeAdminCommand(dir, loaded, []string{"list"}, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.Passwords[0].ConnectionState != "online" || reply.Passwords[0].ConnectionLastSeen <= 0 {
+		t.Fatal("live worker was not reflected in the admin response")
+	}
+}
+
+func TestAdminPresencePollReturnsOnlyConnectionData(t *testing.T) {
+	loaded := &Database{DefaultPorts: "56000,56001,9000", MaxPasswords: 10,
+		Passwords: map[string]*PasswordEntry{"presence-fixture": {VkHash: "hash-fixture", DeviceID: "device"}},
+		Devices:   map[string]*ClientDevice{"device": {LastSeenAt: 123}}}
+	dir := t.TempDir()
+	response, err := executeAdminCommand(dir, loaded, []string{"presence"}, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Server != nil || len(response.Passwords) != 0 || response.Password != nil || response.Presence == nil || len(*response.Presence) != 1 {
+		t.Fatal("presence polling returned or rebuilt the ordinary client list")
+	}
+	item := (*response.Presence)[0]
+	if item.LastSeen < 123 || item.CheckedAt == 0 {
+		t.Fatal("poll did not preserve contact data")
+	}
+	encoded, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "vk_hash") || strings.Contains(string(encoded), "traffic") || strings.Contains(string(encoded), "bind_history") {
+		t.Fatal("presence response contains unrelated profile data")
+	}
+	for _, args := range [][]string{{"presence"}, {"presence", "extra"}} {
+		if _, err := executeAdminCommand(dir, loaded, args, nil, false); err == nil {
+			t.Fatal("offline presence accepted")
+		}
+	}
+	if !isRelayedDeployAdminCommandAllowed([]string{"presence"}) || isRelayedDeployAdminCommandAllowed([]string{"presence", "extra"}) {
+		t.Fatal("safe relay did not enforce the exact read-only presence command")
+	}
+	loaded.Passwords = map[string]*PasswordEntry{}
+	empty, err := executeAdminCommand(dir, loaded, []string{"presence"}, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err = json.Marshal(empty)
+	if err != nil || !strings.Contains(string(encoded), `"presence":[]`) {
+		t.Fatal("empty presence snapshot is ambiguous")
+	}
+}
+
 func TestAdminServerInfoReportsRunningBinarySHA256(t *testing.T) {
 	sum := runningBinarySHA256()
 	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(sum) {
@@ -80,8 +156,11 @@ func TestAdminServerInfoSeparatesClientAndOwnerDevices(t *testing.T) {
 	}
 
 	info := buildAdminServerInfo(t.TempDir(), loaded)
-	if info.DeviceCount != 2 {
-		t.Fatalf("client device count = %d, want current plus successful history = 2", info.DeviceCount)
+	if info.DeviceCount != 1 {
+		t.Fatalf("client device count = %d, want only the current binding = 1", info.DeviceCount)
+	}
+	if backupDevices := len(clientDeviceIDSet(loaded)); backupDevices != 2 {
+		t.Fatalf("backup device count = %d, want current plus successful history = 2", backupDevices)
 	}
 	if info.OwnerDeviceCount != 2 {
 		t.Fatalf("owner device count = %d, want 2 unique owner devices", info.OwnerDeviceCount)
@@ -216,11 +295,12 @@ func TestAdminSocketAppliesClientChangesWithoutRestart(t *testing.T) {
 		return response
 	}
 
-	created := request("create", "--days", "30", "--label", "Тест")
+	const originalLabel = "@Тест_1-[x] *a* `b` \\_"
+	created := request("create", "--days", "30", "--label", originalLabel)
 	if created.Password == nil || created.Password.Password == "" {
 		t.Fatal("create did not return a password")
 	}
-	if created.Password.Label != "Тест" {
+	if created.Password.Label != originalLabel {
 		t.Fatalf("create did not preserve client label: %q", created.Password.Label)
 	}
 	password := created.Password.Password
@@ -229,13 +309,13 @@ func TestAdminSocketAppliesClientChangesWithoutRestart(t *testing.T) {
 	}
 	updated := request(
 		"update-client", "--password", password,
-		"--label", "Телефон", "--vk-hash", "hash-value", "--ports", "56010,56011,9010",
+		"--label", "Телефон_2-# [дом]", "--vk-hash", "hash-value", "--ports", "56010,56011,9010",
 	)
-	if updated.Password == nil || updated.Password.Label != "Телефон" || updated.Password.Ports != "56010,56011,9010" {
+	if updated.Password == nil || updated.Password.Label != "Телефон_2-# [дом]" || updated.Password.Ports != "56010,56011,9010" {
 		t.Fatal("client fields were not updated")
 	}
-	renamed := request("set-label", "--password", password, "--label", "Папа")
-	if renamed.Password == nil || renamed.Password.Label != "Папа" {
+	renamed := request("set-label", "--password", password, "--label", "-")
+	if renamed.Password == nil || renamed.Password.Label != "-" {
 		t.Fatalf("set-label did not preserve client label: %#v", renamed.Password)
 	}
 	request(

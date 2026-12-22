@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -20,6 +23,7 @@ const (
 	botThreeProxySourceURL    = "https://github.com/3proxy/3proxy/archive/refs/tags/0.9.7.tar.gz"
 	botThreeProxySourceSHA256 = "efe862ef8b7c0ddf7b1c45d6b5d72f0b7cd0a3c54447419c7f1bd2239a06fc30"
 	botPasswordPageSize       = 8
+	botNoHashHint             = "В режиме «Без аккаунта» аккаунт ВК и ВК-хеши не нужны. Для других режимов хеши можно добавить позже."
 )
 
 func defaultPortsSpec() string {
@@ -130,18 +134,26 @@ func normalizeVKHashesInput(input string) (string, error) {
 }
 
 func normalizePasswordLabel(input string) string {
-	label := strings.Join(strings.Fields(strings.TrimSpace(input)), " ")
-	label = strings.Map(func(r rune) rune {
-		switch r {
-		case '`', '*', '_', '[', ']', '(', ')', '~', '>', '#', '+', '=', '|', '{', '}', '!':
+	// This is stored client data shared by the bot, admin API and transfers.
+	// Preserve punctuation; Telegram markup is escaped only when presenting it.
+	label := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && !unicode.IsSpace(r) {
 			return -1
-		default:
-			return r
 		}
-	}, label)
-	runes := []rune(label)
-	if len(runes) > 40 {
-		label = string(runes[:40])
+		return r
+	}, strings.ToValidUTF8(input, ""))
+	label = strings.Join(strings.Fields(label), " ")
+	// Android and Windows bound client labels to 40 UTF-16 code units.
+	// Stop at a complete rune so truncation never splits an emoji's surrogate pair.
+	units := 0
+	for index, r := range label {
+		units++
+		if r > 0xffff {
+			units++
+		}
+		if units > 40 {
+			return strings.TrimSpace(label[:index])
+		}
 	}
 	return label
 }
@@ -283,6 +295,12 @@ func changeBotClientPassword(wgDev wgDevice, oldPassword, requested string) (str
 
 func mdCode(value string) string {
 	return strings.ReplaceAll(value, "`", "'")
+}
+
+// For literal text outside entities in Telegram's legacy Markdown mode.
+// Backslashes are already literal unless followed by one of these four marks.
+func mdText(value string) string {
+	return strings.NewReplacer("_", "\\_", "*", "\\*", "`", "\\`", "[", "\\[").Replace(value)
 }
 
 func inlineKeyboard(rows ...[]map[string]interface{}) map[string]interface{} {
@@ -1502,7 +1520,7 @@ func sendMainMenu(token string, adminID int64, messageID int) int {
 	}
 	dbMutex.Unlock()
 	text := fmt.Sprintf(
-		"🤖 *WDTT Plus Менеджер*\n\nКлиенты: `%d/%d`\nУстройства: `%d`\nОтключены: `%d`\nИстекли: `%d`\n\nВыберите раздел.",
+		"🤖 *TARVIS Менеджер*\n\nКлиенты: `%d/%d`\nУстройства: `%d`\nОтключены: `%d`\nИстекли: `%d`\n\nВыберите раздел.",
 		passwords, maxGeneratedPasswords, devices, deactivated, expired,
 	)
 	return sendOrEditTelegram(token, adminID, messageID, text, inlineKeyboard(
@@ -1607,7 +1625,7 @@ func sendStatusMenu(token string, adminID int64, messageID int) int {
 	dbMutex.Unlock()
 
 	text := fmt.Sprintf(
-		"📊 *Статус WDTT*\n\nКлиенты: `%d/%d`\nПривязаны к устройствам: `%d`\nУстройства в базе: `%d`\nОтключены: `%d`\nИстекли: `%d`\n\nТрафик сегодня: `%s`\n7 дней: `%s`\nВсего: `%s`",
+		"📊 *Статус TARVIS*\n\nКлиенты: `%d/%d`\nПривязаны к устройствам: `%d`\nУстройства в базе: `%d`\nОтключены: `%d`\nИстекли: `%d`\n\nТрафик сегодня: `%s`\n7 дней: `%s`\nВсего: `%s`",
 		passwords, maxGeneratedPasswords, bound, devices, deactivated, expired,
 		mdCode(formatTrafficTotals(totalToday)),
 		mdCode(formatTrafficTotals(totalWeek)),
@@ -1667,7 +1685,7 @@ func sendMaintenanceMenu(token string, adminID int64, messageID int) int {
 	total := databaseTrafficTotals(0)
 	dbMutex.Unlock()
 	text := fmt.Sprintf(
-		"🧹 *Обслуживание*\n\nИстекшие ключи: `%d`\nЗабытые устройства: `%d`\nУчтенный трафик: `%s`\n\nЗдесь только сервисные операции. Перезапуск нужен после обновления бинарника или systemd-флагов.",
+		"🧹 *Обслуживание*\n\nИстекшие ключи: `%d`\nЗабытые устройства: `%d`\nУчтенный трафик: `%s`\n\nПерезапуск нужен после обновления бинарника или systemd-флагов. Резервные копии, их расписание и восстановление доступны в приложениях Android и Windows.",
 		expired, orphanDevices, mdCode(formatTrafficTotals(total)),
 	)
 	return sendOrEditTelegram(token, adminID, messageID, text, inlineKeyboard(
@@ -1750,7 +1768,7 @@ func sendExpiredPasswordsMenu(token string, adminID int64, messageID int) int {
 			if label == "" {
 				label = "без имени"
 			}
-			expired = append(expired, fmt.Sprintf("`%s` — `%s`", mdCode(label), mdCode(pass)))
+			expired = append(expired, fmt.Sprintf("%s — `%s`", mdText(label), mdCode(pass)))
 		}
 	}
 	dbMutex.Unlock()
@@ -1835,7 +1853,7 @@ func sendOwnerProfileMenu(token string, adminID int64, messageID int) int {
 	dbMutex.Unlock()
 
 	text := fmt.Sprintf(
-		"👤 *Профиль владельца*\n\nЭтот профиль принадлежит главному паролю и хранится отдельно от клиентов. Он не виден в списке доступов, не занимает лимит клиентов и используется для восстановления полей владельца в Android-приложении.\n\nVK-хеши: `%s`\nРезервный VK-хеш: `%s`\nНазвание профиля: `%s`\nПорты ссылки: `%s`\nПотоки на хеш: `%d`\nПротокол: `%s`\nSNI: `%s`\nNo DNS: `%s`\nОбновлён: `%s`",
+		"👤 *Профиль владельца*\n\nЭтот профиль принадлежит главному паролю и хранится отдельно от клиентов. Он не виден в списке доступов, не занимает лимит клиентов и используется для восстановления полей владельца в приложении. В режиме «Без аккаунта» ВК-хеши не нужны; сохранённые значения можно оставить для других режимов.\n\nVK-хеши: `%s`\nРезервный VK-хеш: `%s`\nНазвание профиля: `%s`\nПорты ссылки: `%s`\nПотоки на хеш: `%d`\nПротокол: `%s`\nSNI: `%s`\nNo DNS: `%s`\nОбновлён: `%s`",
 		mdCode(ownerSecretPresenceLabel(profile.VkHashes)),
 		mdCode(ownerSecretPresenceLabel(profile.SecondaryVkHash)),
 		mdCode(emptyLabel(profile.ProfileName, "стандартное")),
@@ -1895,26 +1913,43 @@ func formatOwnerUpdatedAt(ts int64) string {
 	return time.Unix(ts, 0).Format("02.01.2006 15:04")
 }
 
+func botConnectionLink(host, password, ports, hashes, name string) (string, error) {
+	normalizedPorts, err := parsePortsSpec(ports)
+	if err != nil {
+		return "", err
+	}
+	pts := strings.Split(normalizedPorts, ",")
+	values := url.Values{
+		"v": {"1"}, "host": {host}, "dtls": {pts[0]}, "wg": {pts[1]},
+		"local": {pts[2]}, "password": {password}, "hashes": {hashes},
+	}
+	if strings.TrimSpace(name) != "" {
+		values.Set("name", name)
+	}
+	return "wdtt://connect?" + values.Encode(), nil
+}
+
+func botClientLink(host, password string, entry *PasswordEntry) (string, error) {
+	ports := entry.Ports
+	if _, err := parsePortsSpec(ports); err != nil {
+		ports = defaultPortsSpec()
+	}
+	return botConnectionLink(host, password, ports, entry.VkHash, entry.Label)
+}
+
 func ownerProfileLink() (string, error) {
 	dbMutex.Lock()
 	profile := normalizeAdminProfileForView(db.AdminProfile, db.DefaultPorts)
 	mainPassword := db.MainPassword
 	publicHost := db.PublicIP
 	dbMutex.Unlock()
-	if strings.TrimSpace(profile.VkHashes) == "" {
-		return "", errors.New("в профиле владельца не задан VK-хеш")
-	}
 	if strings.TrimSpace(mainPassword) == "" {
 		return "", errors.New("главный пароль не задан")
 	}
 	if strings.TrimSpace(publicHost) == "" {
 		publicHost = getPublicIP()
 	}
-	pts := strings.Split(profile.Ports, ",")
-	if len(pts) != 3 {
-		return "", errors.New("порты владельца повреждены")
-	}
-	return fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", publicHost, pts[0], pts[1], pts[2], mainPassword, profile.VkHashes), nil
+	return botConnectionLink(publicHost, mainPassword, profile.Ports, profile.VkHashes, profile.ProfileName)
 }
 
 func sendPublicIPSettingsMenu(token string, adminID int64, messageID int) int {
@@ -2094,6 +2129,23 @@ func compactDeviceSummary(entry *PasswordEntry, dev *ClientDevice) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
+func botClientConnectionSummary(password string, entry *PasswordEntry, dev *ClientDevice, now time.Time) string {
+	state, seen := accessRuntimes.clientConnectionSnapshot(password, entry.DeviceID, now)
+	if dev != nil && dev.LastSeenAt > seen {
+		seen = dev.LastSeenAt
+	}
+	if entry.IsDeactivated || isPasswordExpiredAt(entry, now.Unix()) {
+		state = "offline"
+	}
+	if state == "online" {
+		return "🟢 Онлайн"
+	}
+	if seen > 0 {
+		return "⚪ Офлайн · последняя связь: " + formatUnixTime(seen)
+	}
+	return "⚪ Офлайн · подключений ещё не было"
+}
+
 func sendDeviceDetailsMenu(token string, adminID int64, messageID int, pass string) int {
 	dbMutex.Lock()
 	entry, exists := db.Passwords[pass]
@@ -2227,15 +2279,27 @@ func showNewPasswordDaysMenu(token string, adminID int64, messageID int) int {
 }
 
 func showPortsMenu(token string, adminID int64, messageID int, mainPassword bool) int {
-	label := "⚙️ Использовать стандартные порты (56000, 56001, 9000)?"
+	ports := strings.ReplaceAll(defaultPortsSpec(), ",", ", ")
+	label := fmt.Sprintf("⚙️ Использовать порты по умолчанию (%s)?", ports)
 	if mainPassword {
-		label = "⚙️ Использовать стандартные порты для главного пароля (56000, 56001, 9000)?"
+		label = fmt.Sprintf("⚙️ Использовать порты по умолчанию для главного пароля (%s)?", ports)
 	}
 	return sendOrEditTelegram(token, adminID, messageID, label, inlineKeyboard(
 		[]map[string]interface{}{
 			inlineButton("Да", "ports_def"),
 			inlineButton("Указать свои", "ports_custom"),
 		},
+		[]map[string]interface{}{inlineButton("◀️ Назад", "mainmenu")},
+	))
+}
+
+func showNewClientHashPrompt(token string, adminID int64, messageID int, errorText string) int {
+	text := "🔑 ВК-хеши (необязательно)\n\nДля режима «Без аккаунта» нажмите «Пропустить». Вход в ВК и хеши для него не нужны.\n\nДля других режимов отправьте ВК-хеш или ссылку приглашения. Можно несколько значений через пробел, запятую или новую строку."
+	if errorText != "" {
+		text = "❌ " + mdCode(errorText) + "\n\n" + text
+	}
+	return sendOrEditTelegram(token, adminID, messageID, text, inlineKeyboard(
+		[]map[string]interface{}{inlineButton("Пропустить", "hash_skip")},
 		[]map[string]interface{}{inlineButton("◀️ Назад", "mainmenu")},
 	))
 }
@@ -2267,15 +2331,14 @@ func sendBotClientCreated(token string, adminID int64, messageID int, password s
 	}
 	labelText := ""
 	if entry.Label != "" {
-		labelText = fmt.Sprintf("🏷 %s\n", mdCode(entry.Label))
+		labelText = fmt.Sprintf("🏷 %s\n", mdText(entry.Label))
 	}
 	linkText := ""
-	if entry.VkHash != "" {
-		pts := strings.Split(entry.Ports, ",")
-		if len(pts) == 3 {
-			link := fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", getPublicIP(), pts[0], pts[1], pts[2], password, entry.VkHash)
-			linkText = fmt.Sprintf("\n\n🔗 *Быстрая ссылка:* `%s`", mdCode(link))
-		}
+	if link, err := botClientLink(getPublicIP(), password, entry); err == nil {
+		linkText = fmt.Sprintf("\n\n🔗 *Быстрая ссылка:* `%s`", mdCode(link))
+	}
+	if strings.TrimSpace(entry.VkHash) == "" {
+		linkText += "\n\n" + botNoHashHint
 	}
 	return sendOrEditTelegram(token, adminID, messageID,
 		fmt.Sprintf("%s\n\n🔑 Пароль: `%s`\n%s%s\n%s%s", title, mdCode(password), labelText, ttlText, statusText, linkText),
@@ -2302,8 +2365,8 @@ func showBotClientImportPreview(token string, adminID int64, messageID int, payl
 	}
 	return sendOrEditTelegram(token, adminID, messageID,
 		fmt.Sprintf(
-			"📥 *Проверка импорта клиента*\n\nНазвание: `%s`\nПароль: `%s`\nСрок: `%s`\nСостояние: `%s`\nVK-хеши: `%s`\nПорты нового сервера: `%s`\n\nУстройство, WireGuard-ключи, трафик, история, адрес и старые порты не переносятся. Квота, её расход и скорость сохраняются. Клиент будет добавлен наживую без перезапуска; старый сервер не изменится.",
-			mdCode(label), mdCode(maskPassword(payload.Password)), mdCode(expires), mdCode(status),
+			"📥 *Проверка импорта клиента*\n\nНазвание: %s\nПароль: `%s`\nСрок: `%s`\nСостояние: `%s`\nVK-хеши: `%s`\nПорты нового сервера: `%s`\n\nУстройство, WireGuard-ключи, трафик, история, адрес и старые порты не переносятся. Квота, её расход и скорость сохраняются. Клиент будет добавлен наживую без перезапуска; старый сервер не изменится.",
+			mdText(label), mdCode(maskPassword(payload.Password)), mdCode(expires), mdCode(status),
 			map[bool]string{true: "заданы", false: "не заданы"}[payload.VkHash != ""], mdCode(defaultPortsSpec()),
 		),
 		inlineKeyboard(
@@ -2352,8 +2415,8 @@ func showPasswordEditMenu(token string, adminID int64, messageID int, pass strin
 	}
 
 	text := fmt.Sprintf(
-		"✏️ *Редактирование ключа*\n\nПароль: `%s`\nНазвание: `%s`\nСрок: `%s`\nПорты: `%s`\nVK: `%s`",
-		mdCode(pass), mdCode(label), mdCode(ttl), mdCode(ports), mdCode(hash),
+		"✏️ *Редактирование ключа*\n\nПароль: `%s`\nНазвание: %s\nСрок: `%s`\nПорты: `%s`\nVK: `%s`",
+		mdCode(pass), mdText(label), mdCode(ttl), mdCode(ports), mdCode(hash),
 	)
 	return sendOrEditTelegram(token, adminID, messageID, text, inlineKeyboard(
 		[]map[string]interface{}{inlineButton("🔐 Пароль", "edit_password_"+pass)},
@@ -2476,6 +2539,10 @@ func botPasswordPaginationRow(page, total int) []map[string]interface{} {
 }
 
 func botLoop(token string, adminIDstr string, wgDev wgDevice) {
+	botLoopContext(context.Background(), token, adminIDstr, wgDev)
+}
+
+func botLoopContext(ctx context.Context, token string, adminIDstr string, wgDev wgDevice) {
 	if token == "" || adminIDstr == "" {
 		return
 	}
@@ -2506,7 +2573,6 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 	var waitingForSetting string
 	var editMode string
 	var editPassword string
-	var targetPassword string
 
 	var tempLimits ClientLimits
 	var limitEditor botLimitEditor
@@ -2519,10 +2585,17 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 	var pendingPasswordChangeNew string
 	var promptMessageID int
 
-	for {
+	for ctx.Err() == nil {
 		url := fmt.Sprintf("https://api.telegram.org/bot%s/getUpdates?timeout=60&offset=%d&allowed_updates=%%5B%%22message%%22%%2C%%22callback_query%%22%%5D", token, offset)
-		resp, err := client.Get(url)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
+			return
+		}
+		resp, err := client.Do(request)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			time.Sleep(2 * time.Second)
 			continue
 		}
@@ -2585,25 +2658,22 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 						))
 						continue
 					}
-					title := pass
+					txt := fmt.Sprintf("🔑 *Пароль:* `%s`\n", mdCode(pass))
 					if entry.Label != "" {
-						title = fmt.Sprintf("%s — %s", entry.Label, pass)
+						txt += fmt.Sprintf("🏷 %s\n", mdText(entry.Label))
 					}
-					txt := fmt.Sprintf("🔑 *Пароль:* `%s`\n", mdCode(title))
-					if entry.VkHash != "" {
-						pts := strings.Split(entry.Ports, ",")
-						if len(pts) < 3 {
-							pts = []string{"56000", "56001", "9000"}
-						}
-						srvIP := getPublicIP()
-						link := fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", srvIP, pts[0], pts[1], pts[2], pass, entry.VkHash)
+					if link, err := botClientLink(getPublicIP(), pass, entry); err == nil {
 						txt += fmt.Sprintf("🔗 *Быстрая ссылка:* `%s`\n", mdCode(link))
+					}
+					if strings.TrimSpace(entry.VkHash) == "" {
+						txt += botNoHashHint + "\n"
 					}
 					if entry.IsDeactivated {
 						txt += "🔴 Статус: *ДЕАКТИВИРОВАН*\n"
 					} else {
 						txt += "🟢 Статус: *АКТИВЕН*\n"
 					}
+					txt += botClientConnectionSummary(pass, entry, db.Devices[entry.DeviceID], time.Now()) + "\n"
 
 					txt += "\n" + clientLimitsSummary(entry.Limits) + "\n"
 					if entry.Limits.exhausted() {
@@ -2695,7 +2765,6 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					waitingForNewClientPassword = false
 					waitingForClientImport = false
 					waitingForSetting = ""
-					targetPassword = ""
 					tempDays = 0
 					tempLimits = ClientLimits{}
 					tempLabel = ""
@@ -2749,7 +2818,6 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					waitingForSetting = ""
 					editMode = ""
 					editPassword = ""
-					targetPassword = ""
 					tempDays = 0
 					tempLimits = ClientLimits{}
 					tempLabel = ""
@@ -2782,6 +2850,13 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					tempDays = days
 					waitingForDays = false
 					promptMessageID = showLabelMenu(token, adminID, menuMessageID)
+				} else if data == "hash_skip" {
+					if !waitingForHash || menuMessageID != promptMessageID {
+						continue
+					}
+					waitingForHash = false
+					tempHash = ""
+					promptMessageID = showNewClientPasswordMode(token, adminID, menuMessageID, tempLimits)
 				} else if data == "new_password_auto" {
 					waitingForNewClientPassword = false
 					password, entry, err := createBotClient(wgDev, "", tempDays, -1, tempLabel, tempHash, tempPorts, false, tempLimits)
@@ -2837,12 +2912,14 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 						))
 						continue
 					}
-					promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID,
-						fmt.Sprintf("📤 *Код переноса клиента*\n\n`%s`\n\nСодержит рабочий пароль, название, VK-хеши, срок и состояние. Устройство, ключи, адрес, порты, трафик и история не переносятся. Отправляйте код только себе или доверенному администратору.", mdCode(transfer)),
+					// HTML keeps the complete JSON in one copyable code block even
+					// when a client name contains backticks or markup characters.
+					promptMessageID = sendOrEditTelegramWithParseMode(token, adminID, menuMessageID,
+						fmt.Sprintf("📤 <b>Код переноса клиента</b>\n\n<pre>%s</pre>\n\nСодержит рабочий пароль, название, VK-хеши, срок и состояние. Устройство, ключи, адрес, порты, трафик и история не переносятся. Отправляйте код только себе или доверенному администратору.", html.EscapeString(transfer)),
 						inlineKeyboard(
 							[]map[string]interface{}{inlineButton("◀️ К клиенту", "viewpass_"+pass)},
 							[]map[string]interface{}{inlineButton("🔐 К списку", "backlist")},
-						),
+						), "HTML",
 					)
 				} else if strings.HasPrefix(data, "edit_password_") {
 					pass := strings.TrimPrefix(data, "edit_password_")
@@ -2921,7 +2998,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					pass := strings.TrimPrefix(data, "edit_label_")
 					editMode = "label"
 					editPassword = pass
-					promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, fmt.Sprintf("🏷 Введите новое название для `%s`.\n\nОтправьте `-`, чтобы очистить название.", mdCode(pass)), inlineKeyboard(
+					promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, fmt.Sprintf("🏷 Введите новое название для `%s`.\n\nЧтобы убрать название, нажмите «Очистить».", mdCode(pass)), inlineKeyboard(
 						[]map[string]interface{}{inlineButton("Очистить", "clear_label_"+pass)},
 						[]map[string]interface{}{inlineButton("◀️ Назад", "editpass_"+pass)},
 					))
@@ -2934,6 +3011,8 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 						saveDB()
 					}
 					dbMutex.Unlock()
+					editMode = ""
+					editPassword = ""
 					promptMessageID = showPasswordEditMenu(token, adminID, menuMessageID, pass)
 				} else if strings.HasPrefix(data, "edit_exp_custom_") {
 					pass := strings.TrimPrefix(data, "edit_exp_custom_")
@@ -2974,7 +3053,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					pass := strings.TrimPrefix(data, "edit_hash_")
 					editMode = "hash"
 					editPassword = pass
-					promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, fmt.Sprintf("🔑 Отправьте новый VK-хеш или ссылку для `%s`.", mdCode(pass)), inlineKeyboard(
+					promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, fmt.Sprintf("🔑 Отправьте новые ВК-хеши или ссылки приглашения для `%s`.\n\nВ режиме «Без аккаунта» хеши не нужны. Сохранённые значения можно оставить для других режимов.", mdCode(pass)), inlineKeyboard(
 						[]map[string]interface{}{inlineButton("◀️ Назад", "editpass_"+pass)},
 					))
 				} else if strings.HasPrefix(data, "edit_ports_") {
@@ -3015,16 +3094,28 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					promptMessageID = sendDNSSettingsMenu(token, adminID, menuMessageID)
 				} else if data == "settings_owner_profile" {
 					promptMessageID = sendOwnerProfileMenu(token, adminID, menuMessageID)
-				} else if data == "owner_link" {
+				} else if data == "owner_link" || data == "mainlink" {
+					waitingForDays = false
+					waitingForPorts = false
+					waitingForHash = false
+					waitingForLabel = false
+					waitingForNewClientPassword = false
+					waitingForSetting = ""
 					link, err := ownerProfileLink()
 					if err != nil {
-						promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, fmt.Sprintf("❌ %s.\n\nСначала обновите VK-хеши владельца в этом меню.", err.Error()), inlineKeyboard(
-							[]map[string]interface{}{inlineButton("🔑 Обновить VK-хеши", "owner_hash_edit")},
+						promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, "❌ "+mdCode(err.Error()), inlineKeyboard(
 							[]map[string]interface{}{inlineButton("◀️ Назад", "settings_owner_profile")},
 						))
 						continue
 					}
-					promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, fmt.Sprintf("🔗 *Ссылка владельца:*\n`%s`\n\nЭта ссылка использует главный пароль и профиль владельца. Не пересылайте её как клиентский доступ.", mdCode(link)), inlineKeyboard(
+					dbMutex.Lock()
+					noHashes := strings.TrimSpace(db.AdminProfile.VkHashes) == ""
+					dbMutex.Unlock()
+					text := fmt.Sprintf("🔗 *Ссылка владельца:*\n`%s`\n\nЭта ссылка использует главный пароль и профиль владельца. Не пересылайте её как клиентский доступ.", mdCode(link))
+					if noHashes {
+						text += "\n\n" + botNoHashHint
+					}
+					promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, text, inlineKeyboard(
 						[]map[string]interface{}{inlineButton("◀️ Назад", "settings_owner_profile")},
 					))
 				} else if data == "owner_hash_edit" {
@@ -3389,15 +3480,6 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 						[]map[string]interface{}{inlineButton("🔐 К списку", "backlist")},
 					))
 
-				} else if data == "mainlink" {
-					waitingForDays = false
-					waitingForPorts = false
-					waitingForHash = false
-					waitingForLabel = false
-					waitingForSetting = ""
-					targetPassword = "main"
-					promptMessageID = showPortsMenu(token, adminID, menuMessageID, true)
-
 				} else if strings.HasPrefix(data, "devinfo_") {
 					pass := strings.TrimPrefix(data, "devinfo_")
 					promptMessageID = sendDeviceDetailsMenu(token, adminID, menuMessageID, pass)
@@ -3504,9 +3586,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 					waitingForSetting = ""
 					tempPorts = defaultPortsSpec()
 					waitingForHash = true
-					promptMessageID = sendOrEditTelegram(token, adminID, menuMessageID, "🔑 Отправьте VK-хеш или ссылку приглашения.\n\nМожно несколько значений через пробел, запятую или новую строку.", inlineKeyboard(
-						[]map[string]interface{}{inlineButton("◀️ Назад", "mainmenu")},
-					))
+					promptMessageID = showNewClientHashPrompt(token, adminID, menuMessageID, "")
 				} else if data == "ports_custom" {
 					waitingForDays = false
 					waitingForPorts = true
@@ -3555,7 +3635,6 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 				waitingForSetting = ""
 				editMode = ""
 				editPassword = ""
-				targetPassword = ""
 				tempDays = 0
 				tempLimits = ClientLimits{}
 				tempLabel = ""
@@ -3835,11 +3914,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 
 				switch mode {
 				case "label":
-					if strings.TrimSpace(cmd) == "-" {
-						entry.Label = ""
-					} else {
-						entry.Label = normalizePasswordLabel(cmd)
-					}
+					entry.Label = normalizePasswordLabel(cmd)
 					saveDB()
 					dbMutex.Unlock()
 					promptMessageID = showPasswordEditMenu(token, adminID, promptMessageID, pass)
@@ -3943,9 +4018,7 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 				waitingForLabel = false
 				tempPorts = ports
 				waitingForHash = true
-				promptMessageID = sendOrEditTelegram(token, adminID, promptMessageID, "🔑 Отправьте VK-хеш или ссылку приглашения.\n\nМожно несколько значений через пробел, запятую или новую строку.", inlineKeyboard(
-					[]map[string]interface{}{inlineButton("◀️ Назад", "mainmenu")},
-				))
+				promptMessageID = showNewClientHashPrompt(token, adminID, promptMessageID, "")
 				continue
 			}
 
@@ -3953,31 +4026,10 @@ func botLoop(token string, adminIDstr string, wgDev wgDevice) {
 				deleteTelegramMessage(token, adminID, msg.MessageID)
 				hash, err := normalizeVKHashesInput(cmd)
 				if err != nil {
-					promptMessageID = sendOrEditTelegram(token, adminID, promptMessageID, fmt.Sprintf("❌ %s\n\nОтправьте VK-хеш или ссылку приглашения ещё раз.", err.Error()), inlineKeyboard(
-						[]map[string]interface{}{inlineButton("◀️ Назад", "mainmenu")},
-					))
+					promptMessageID = showNewClientHashPrompt(token, adminID, promptMessageID, err.Error())
 					continue
 				}
 				waitingForHash = false
-
-				if targetPassword == "main" {
-					targetPassword = ""
-					srvIP := getPublicIP()
-					pts := strings.Split(tempPorts, ",")
-					dbMutex.Lock()
-					db.AdminProfile.VkHashes = hash
-					db.AdminProfile.Ports = tempPorts
-					db.AdminProfile.ListenPort = adminProfileDefaultListenPort(tempPorts)
-					db.AdminProfile.UpdatedAt = time.Now().Unix()
-					mainPassword := db.MainPassword
-					saveDB()
-					dbMutex.Unlock()
-					link := fmt.Sprintf("wdtt://%s:%s:%s:%s:%s:%s", srvIP, pts[0], pts[1], pts[2], mainPassword, hash)
-					promptMessageID = sendOrEditTelegram(token, adminID, promptMessageID, fmt.Sprintf("🔗 *Ссылка для главного пароля:*\n`%s`", mdCode(link)), inlineKeyboard(
-						[]map[string]interface{}{inlineButton("◀️ Назад", "settings_owner_profile")},
-					))
-					continue
-				}
 
 				tempHash = hash
 				promptMessageID = showNewClientPasswordMode(token, adminID, promptMessageID, tempLimits)
@@ -4033,11 +4085,12 @@ func sendPasswordListPage(token string, adminID int64, wgDev wgDevice, messageID
 					expiry = "❌"
 				}
 			}
-			label := p
+			label := ""
 			if entry.Label != "" {
-				label = fmt.Sprintf("%s — %s", entry.Label, p)
+				label = mdText(entry.Label) + " — "
 			}
-			txt += fmt.Sprintf("%s `%s` (%s)\n", status, mdCode(label), expiry)
+			txt += fmt.Sprintf("%s %s`%s` (%s)\n", status, label, mdCode(p), expiry)
+			txt += botClientConnectionSummary(p, entry, db.Devices[entry.DeviceID], time.Now()) + "\n"
 		}
 	}
 
@@ -4109,11 +4162,15 @@ func sendTelegram(token string, chatID int64, text string, replyMarkup interface
 }
 
 func sendTelegramWithMessageID(token string, chatID int64, text string, replyMarkup interface{}) int {
+	return sendTelegramWithMessageIDAndParseMode(token, chatID, text, replyMarkup, "Markdown")
+}
+
+func sendTelegramWithMessageIDAndParseMode(token string, chatID int64, text string, replyMarkup interface{}, parseMode string) int {
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", token)
 	payload := map[string]interface{}{
 		"chat_id":    chatID,
 		"text":       text,
-		"parse_mode": "Markdown",
+		"parse_mode": parseMode,
 	}
 	if replyMarkup != nil {
 		payload["reply_markup"] = replyMarkup
@@ -4138,8 +4195,12 @@ func sendTelegramWithMessageID(token string, chatID int64, text string, replyMar
 }
 
 func sendOrEditTelegram(token string, chatID int64, messageID int, text string, replyMarkup interface{}) int {
+	return sendOrEditTelegramWithParseMode(token, chatID, messageID, text, replyMarkup, "Markdown")
+}
+
+func sendOrEditTelegramWithParseMode(token string, chatID int64, messageID int, text string, replyMarkup interface{}, parseMode string) int {
 	if messageID <= 0 {
-		return sendTelegramWithMessageID(token, chatID, text, replyMarkup)
+		return sendTelegramWithMessageIDAndParseMode(token, chatID, text, replyMarkup, parseMode)
 	}
 
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/editMessageText", token)
@@ -4147,7 +4208,7 @@ func sendOrEditTelegram(token string, chatID int64, messageID int, text string, 
 		"chat_id":    chatID,
 		"message_id": messageID,
 		"text":       text,
-		"parse_mode": "Markdown",
+		"parse_mode": parseMode,
 	}
 	if replyMarkup != nil {
 		payload["reply_markup"] = replyMarkup
@@ -4157,7 +4218,7 @@ func sendOrEditTelegram(token string, chatID int64, messageID int, text string, 
 	body, _ := json.Marshal(payload)
 	resp, err := http.Post(url, "application/json", bytes.NewBuffer(body))
 	if err != nil || resp == nil {
-		return sendTelegramWithMessageID(token, chatID, text, replyMarkup)
+		return sendTelegramWithMessageIDAndParseMode(token, chatID, text, replyMarkup, parseMode)
 	}
 	defer resp.Body.Close()
 
@@ -4166,12 +4227,12 @@ func sendOrEditTelegram(token string, chatID int64, messageID int, text string, 
 		Description string `json:"description"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return sendTelegramWithMessageID(token, chatID, text, replyMarkup)
+		return sendTelegramWithMessageIDAndParseMode(token, chatID, text, replyMarkup, parseMode)
 	}
 	if result.Ok || strings.Contains(result.Description, "message is not modified") {
 		return messageID
 	}
-	return sendTelegramWithMessageID(token, chatID, text, replyMarkup)
+	return sendTelegramWithMessageIDAndParseMode(token, chatID, text, replyMarkup, parseMode)
 }
 
 func deleteTelegramMessage(token string, chatID int64, messageID int) {

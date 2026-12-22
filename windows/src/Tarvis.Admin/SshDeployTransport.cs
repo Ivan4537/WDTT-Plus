@@ -29,16 +29,44 @@ public sealed class SshDeployTransport : IDeployTransport
             finally { CryptographicOperations.ZeroMemory(bytes); }
         }, token);
     }
-    private sealed class Session(SshClient peer, bool sudo) : IDeployProgressSession
+    private sealed class Session(SshClient peer, bool sudo) : IDeployProgressSession, IProtectedDeploySession
     {
+        private string? protectedAttempt;
+        public async Task ArmOperationAsync(string staging, string attempt, CancellationToken token)
+        {
+            string result = await RunAsync($"{DeployScripts.Quote(staging + "/server-operation")} arm {DeployScripts.Quote(attempt)} {DeployScripts.Quote(staging + "/recovery.sh")}\n", true, token);
+            if (result.Trim() != "WDTT_OPERATION_ARMED=" + attempt) throw new AdminException("uncertain");
+            protectedAttempt = attempt;
+        }
+        public async Task FinishOperationAsync(string attempt, CancellationToken token, bool reconciled = false)
+        {
+            if (reconciled)
+            {
+                // Caller has independently verified the exact committed install
+                // and its archive. A terminal recovery can have finalized it.
+                string state = await RunAsync($"{DeployScripts.Quote(DeployOperation.Runtime)} status {DeployScripts.Quote(attempt)}\n", false, token);
+                if (state.Trim() is "WDTT_OPERATION_STATUS=recovered" or "WDTT_OPERATION_STATUS=complete")
+                { protectedAttempt = null; return; }
+            }
+            byte[] input = Encoding.UTF8.GetBytes($"{DeployScripts.Quote(DeployOperation.Runtime)} finish {DeployScripts.Quote(attempt)}\n");
+            try
+            {
+                string result = await ExecuteAsync((sudo ? "sudo -n -- " : "") + "bash -s", input, true, token);
+                if (result.Trim() != "WDTT_OPERATION_COMPLETE=" + attempt) throw new AdminException("uncertain");
+                protectedAttempt = null;
+            }
+            finally { CryptographicOperations.ZeroMemory(input); }
+        }
         public async Task<string> RunAsync(string script, bool mutating, CancellationToken token)
         {
+            if (mutating && protectedAttempt is { } attempt) script = DeployOperation.Step(attempt, script);
             byte[] input = Encoding.UTF8.GetBytes(script);
             try { return await ExecuteAsync((sudo ? "sudo -n -- " : "") + "bash -s", input, mutating, token).ConfigureAwait(false); }
             finally { CryptographicOperations.ZeroMemory(input); }
         }
         public async Task<string> RunWithProgressAsync(string script, bool mutating, IProgress<DeployProgress> observer, CancellationToken token)
         {
+            if (mutating && protectedAttempt is { } attempt) script = DeployOperation.Step(attempt, script);
             byte[] input = Encoding.UTF8.GetBytes(script);
             try { return DeployProgressOutput.Result(await ExecuteAsync((sudo ? "sudo -n -- " : "") + "bash -s", input, mutating, token, observer).ConfigureAwait(false)); }
             finally { CryptographicOperations.ZeroMemory(input); }
@@ -46,13 +74,13 @@ public sealed class SshDeployTransport : IDeployTransport
         public async Task UploadAsync(string directory, IReadOnlyDictionary<string, byte[]> files, CancellationToken token)
         {
             bool restore = System.Text.RegularExpressions.Regex.IsMatch(directory, @"\A/var/tmp/wdtt-plus-restore-[0-9a-f]{32}\z") && files.Count == 1 && files.ContainsKey("payload.json");
-            bool deploy = System.Text.RegularExpressions.Regex.IsMatch(directory, @"\A/var/tmp/wdtt-plus-deploy-[0-9a-f]{32}\z") && !files.Keys.Any(x => x is not ("server" or "install.sh" or "database.json"));
+            bool deploy = System.Text.RegularExpressions.Regex.IsMatch(directory, @"\A/var/tmp/wdtt-plus-deploy-[0-9a-f]{32}\z") && !files.Keys.Any(x => x is not ("server" or "install.sh" or "database.json" or "bot-settings.json" or "server-operation" or "recovery.sh"));
             if (!restore && !deploy) throw new ArgumentException();
             await RunAsync($"set -e\numask 077\nmkdir -m 700 -- {DeployScripts.Quote(directory)}\n", true, token);
             foreach (var file in files)
             {
                 if (file.Value.Length is < 1 or > 64 * 1024 * 1024) throw new InvalidDataException();
-                string command = (sudo ? "sudo -n -- " : "") + "bash -c " + DeployScripts.Quote($"set -eC; umask 077; [ ! -L {DeployScripts.Quote(directory)} ] && [ \"$(stat -c %u {DeployScripts.Quote(directory)})\" = \"$(id -u)\" ]; cat > {DeployScripts.Quote(directory + "/" + file.Key)}");
+                string command = (sudo ? "sudo -n -- " : "") + "bash -c " + DeployScripts.Quote($"set -eC; umask 077; [ ! -L {DeployScripts.Quote(directory)} ] && [ \"$(stat -c %u {DeployScripts.Quote(directory)})\" = \"$(id -u)\" ]; cat > {DeployScripts.Quote(directory + "/" + file.Key)}; chmod {(file.Key == "server-operation" ? "700" : "600")} {DeployScripts.Quote(directory + "/" + file.Key)}");
                 await ExecuteAsync(command, file.Value, true, token);
             }
         }

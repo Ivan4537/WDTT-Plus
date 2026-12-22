@@ -406,7 +406,7 @@ internal sealed partial class MainWindow : Window
         snapshot = value;
         ObserveStartupConnection(value);
         if (response.Check != null) proxyCheck = response.Check;
-        if (!ConnectionDiagnostics.IsCurrent(value, proxyCheck, DateTimeOffset.UtcNow.ToUnixTimeSeconds())) proxyCheck = null;
+        if (!ConnectionDiagnostics.IsForConnection(value, proxyCheck, DateTimeOffset.UtcNow.ToUnixTimeSeconds())) proxyCheck = null;
         status.Text = StatusText.State(value.State);
         RefreshConnectionNotice(value, response.Ok, response.Code, connectionReply);
         RefreshRuntimeDetails(); RefreshLogs(); RefreshUiState(serviceUnavailable: false);

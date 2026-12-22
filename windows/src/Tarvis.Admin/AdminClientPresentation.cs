@@ -18,6 +18,30 @@ public sealed partial class AdminClientInfo
     public string Title => Label.Length == 0 ? "Без имени" : Label;
     public string StatusLabel => Status switch { "active" => "Активен", "deactivated" => "Отключён", "expired" or "expired_retained" => "Срок истёк", _ => "Требует проверки" };
     public string ExpiryLabel => ExpiresAt == 0 ? "Без срока" : AdminBackupStatus.Date(ExpiresAt);
+    private string connectionState = "";
+    private long connectionCheckedAt;
+    public string ConnectionState { get => connectionState; init => connectionState = value; }
+    public long ConnectionCheckedAt { get => connectionCheckedAt; init => connectionCheckedAt = value; }
+    public string DeviceId { get; init; } = "";
+    public void ApplyPresence(AdminClientPresence? update)
+    {
+        if (update == null || update.Password != Password || update.DeviceId != DeviceId)
+        { connectionState = ""; connectionCheckedAt = 0; return; }
+        connectionState = update.State;
+        connectionCheckedAt = update.CheckedAt;
+        lastSeen = Math.Max(LastSeen, update.LastSeen);
+    }
+    public string ConnectionStateAt(long now) =>
+        ConnectionState is "online" or "offline" && ConnectionCheckedAt > 0 &&
+        ConnectionCheckedAt <= now + 30 && now - ConnectionCheckedAt <= 120 ? ConnectionState : "unknown";
+    public string DescribeConnection(long now)
+    {
+        string state = ConnectionStateAt(now) switch { "online" => "Онлайн", "offline" => "Офлайн", _ => "Статус связи не обновлён" };
+        return state + "\nПоследняя связь: " + AdminBackupStatus.Date(LastSeen) +
+            (ConnectionCheckedAt > 0 ? "\nПроверено: " + AdminBackupStatus.Date(ConnectionCheckedAt) : "\nСервер не передал состояние подключения.") +
+            (ConnectionCheckedAt > 0 ? "\nСостояние обновляется автоматически, пока список открыт." :
+                "\nДля статуса онлайн обновите серверную часть.");
+    }
     public string LimitsDescription => ClientAdministration.DescribeLimits(Limits);
     public string ConnectionLink(string publicHost, string fallbackHost, string profileName = "")
     {
@@ -89,7 +113,7 @@ public sealed partial class AdminReply
             $"Производитель: {Value("manufacturer")}; модель: {Value("model")}\n" +
             $"ОС: {Value("android_version")}; SDK: {Number(device, "sdk")}\nПриложение: {Value("app_version")}\n" +
             $"Архитектура: {Value("abi")}\nРегион: {Value("country")}; язык: {Value("locale")}\n" +
-            $"Часовой пояс: {Value("time_zone")}\nВнешний IP: {Value("remote_ip", 64)}\nПоследняя связь: {AdminBackupStatus.Date(Number(device, "last_seen_at"))}";
+            $"Часовой пояс: {Value("time_zone")}\nВнешний IP: {Value("remote_ip", 64)}\nПоследняя связь: {AdminBackupStatus.Date(Math.Max(Number(device, "last_seen_at"), Number(client, "connection_last_seen")))}";
     }
     private static IReadOnlyList<string> ReadLimitEvents(JsonElement client)
     {

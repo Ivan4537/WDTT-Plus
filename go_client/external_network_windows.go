@@ -6,6 +6,7 @@ import (
 	"flag"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"syscall"
@@ -17,7 +18,7 @@ import (
 
 var underlayV4 = flag.Uint("underlay-v4", 0, "physical IPv4 interface index (required on Windows)")
 var underlayV6 = flag.Uint("underlay-v6", 0, "physical IPv6 interface index; zero disables external IPv6")
-var underlayDNS = flag.String("underlay-dns", "", "literal physical-interface DNS IPv4 address")
+var underlayDNS = flag.String("underlay-dns", "", "literal access-interface DNS address")
 
 // ws2ipdef.h: both families use option 31, with different byte ordering.
 const ipUnicastIF = 31
@@ -40,9 +41,10 @@ func preparePlatformNetwork(checkOnly bool) error {
 	if *underlayV4 == 0 || *underlayV4 > 0xffffff || *underlayV6 > 0xffffff {
 		return errors.New("invalid Windows underlay interface")
 	}
-	ip := net.ParseIP(*underlayDNS)
-	if ip == nil || ip.To4() == nil || ip.IsLoopback() || ip.IsUnspecified() {
-		return errors.New("physical-interface DNS IPv4 address required")
+	ip, err := netip.ParseAddr(*underlayDNS)
+	if err != nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.Is4() && ip.As4()[0] == 0 || ip.Is6() && (*underlayV6 == 0 || windowsPlaceholderDNS(ip)) {
+		return errors.New("access-interface DNS address required")
 	}
 	// PreferGo is mandatory: Windows DNS APIs are outside socket Control.
 	// This resolver keeps UDP -> TCP fallback within the selected interface.
@@ -52,6 +54,15 @@ func preparePlatformNetwork(checkOnly bool) error {
 	deviceSystemResolver = resolver
 	net.DefaultResolver = resolver
 	return nil
+}
+
+func windowsPlaceholderDNS(ip netip.Addr) bool {
+	if !ip.Is6() {
+		return false
+	}
+	value := ip.As16()
+	return value[15] >= 1 && value[15] <= 3 && ip.WithZone("").Compare(netip.MustParseAddr("fec0:0:0:ffff::1")) >= 0 &&
+		ip.WithZone("").Compare(netip.MustParseAddr("fec0:0:0:ffff::3")) <= 0
 }
 
 func platformStdinClosed(cancel context.CancelFunc) { cancel() }

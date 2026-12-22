@@ -53,7 +53,8 @@ public sealed class VkAccountRuntime : IAsyncDisposable
     private void Publish()
     {
         Volatile.Write(ref view, new(data.Uid, data.Name, Volatile.Read(ref withdrawn) != 0 ? "" : data.Avatar, Volatile.Read(ref withdrawn) != 0 ? "LOGOUT_PENDING" : data.Status,
-            AccessIssue, data.PauseUntil, Pool, CreationBlocked, data.PendingSessions.Count > 0));
+            AccessIssue, data.PauseUntil, Pool, CreationBlocked, data.PendingSessions.Any(x => VkSessionRecovery.Uncertain(data, x)),
+            data.ExpiredSessions.Count(x => !VkSessionRecovery.Uncertain(data, x)), data.SessionRecoveredAt));
         Changed?.Invoke();
     }
     private void Save() { storage.Save(data); Publish(); }
@@ -68,13 +69,14 @@ public sealed class VkAccountRuntime : IAsyncDisposable
     }
     private void Access()
     { Account(); if (AccessIssue.Length > 0) throw new VkAccountException(AccessIssue); }
-    private async Task<T> Operation<T>(Func<CancellationToken, Task<T>> action, CancellationToken token)
+    private async Task<T> Operation<T>(Func<CancellationToken, Task<T>> action, CancellationToken token, bool preserveAccountBlock = false)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
         await serial.WaitAsync(linked.Token);
+        string priorStatus = preserveAccountBlock ? data.Status : "";
         try { var result = await action(linked.Token); data.Failures = 0; return result; }
         catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
-        { data.Status = "VK_RESPONSE"; Save(); throw new VkAccountException("VK_RESPONSE"); }
+        { data.Status = VkAccountPolicy.RetainedLoginStatus(priorStatus, "VK_RESPONSE"); Save(); throw new VkAccountException("VK_RESPONSE"); }
         catch (VkAccountException e)
         {
             if (e.LocalGate) throw;
@@ -90,6 +92,7 @@ public sealed class VkAccountRuntime : IAsyncDisposable
                     if (e.Code == "LIMITED") data.PauseUntil = Math.Max(data.PauseUntil, clock() + 60000);
                 }
             }
+            data.Status = VkAccountPolicy.RetainedLoginStatus(priorStatus, data.Status);
             Save(); throw;
         }
         finally { serial.Release(); }
@@ -98,6 +101,8 @@ public sealed class VkAccountRuntime : IAsyncDisposable
         Operation(async ct =>
         {
             Active();
+            if (VkAccountPolicy.LoginRetryIssue(data.Status, data.PauseUntil, clock()) is { } pause)
+                throw new VkAccountException(pause, localGate: true);
             if (uid <= 0 || token.Length is < 1 or > 8192 || token.Any(char.IsControl)) throw new VkAccountException("WEB_PROTOCOL");
             var response = await RawApi("users.get", new() { ["access_token"] = token, ["fields"] = "photo_100,has_photo" }, ct);
             var user = response.GetProperty("response").EnumerateArray().Single();
@@ -107,17 +112,18 @@ public sealed class VkAccountRuntime : IAsyncDisposable
                 .Where(x => !string.IsNullOrWhiteSpace(x))).Trim();
             if (name.Length > 256 || name.Any(char.IsControl)) throw new VkAccountException("VK_RESPONSE");
             if (data.Uid != uid)
-            { data.Sessions.Clear(); data.PendingSessions.Clear(); data.Devices.Clear(); data.Turns.Clear(); data.CheckTimes.Clear(); data.Avatar = ""; proof = ""; data.Challenge = null; }
+            { data.Sessions.Clear(); data.PendingSessions.Clear(); VkSessionRecovery.Clear(data); data.Devices.Clear(); data.Turns.Clear(); data.CheckTimes.Clear(); data.Avatar = ""; proof = ""; data.Challenge = null; }
             data.Uid = uid;
             data.Name = name;
             data.ApiToken = token; data.ApiExpires = expires; data.ApiInvalid = false; data.WebLoginRequired = false;
+            proof = ""; data.Challenge = null;
             data.Status = ""; data.Failures = 0; data.PauseUntil = 0; data.CheckTimes.Clear(); Save();
             string photoUrl = VkAvatarImage.PhotoUrl(user);
             long generation = ++avatarGeneration;
             if (photoUrl.Length == 0) { data.Avatar = ""; Save(); }
             else avatarWork = LoadAvatarAsync(photoUrl, uid, generation);
             return true;
-        }, cancellation);
+        }, cancellation, preserveAccountBlock: true);
 
     private async Task LoadAvatarAsync(string url, long uid, long generation)
     {
@@ -202,11 +208,13 @@ public sealed class VkAccountRuntime : IAsyncDisposable
         }
         string key = VkAccountPolicy.Hash(hash) + ":" + group;
         if (data.Turns.TryGetValue(key, out var cached) && cached.Until > clock() + 60000)
-        { if (data.Status.Length > 0) { data.Status = ""; Save(); } return cached with { Cached = true }; }
+        { if (data.Status.Length > 0) { data.Status = ""; Save(); } return cached with { Cached = true, SessionRecovered = false }; }
         Account();
-        if (data.PendingSessions.Contains(group)) throw new VkAccountException("SESSION_RENEW_REQUIRED");
-        if (!data.Sessions.TryGetValue(group, out var session))
+        bool renewed = false;
+        if (VkSessionRecovery.Uncertain(data, group)) throw new VkAccountException("SESSION_RENEW_REQUIRED", localGate: true);
+        async Task<VkCallSession> ObtainSession()
         {
+            VkSessionRecovery.Check(data, group, clock());
             Access();
             if (data.Sessions.Count >= 64) throw new VkAccountException("LIMITED");
             var settings = (await Api("calls.getSettings", [], ct)).GetProperty("response").GetProperty("settings");
@@ -217,7 +225,7 @@ public sealed class VkAccountRuntime : IAsyncDisposable
             if (callToken.Length is < 1 or > 8192) throw new VkAccountException("VK_RESPONSE");
             string endpoint = VkAccountPolicy.Endpoint(response.TryGetProperty("api_base_url", out var api) ? api.GetString() ?? "" : "");
             if (!data.Devices.TryGetValue(group, out var device)) data.Devices[group] = device = Guid.NewGuid().ToString("D");
-            data.PendingSessions.Add(group); Save();
+            VkSessionRecovery.Begin(data, group, clock()); Save();
             JsonElement login;
             try
             {
@@ -226,20 +234,34 @@ public sealed class VkAccountRuntime : IAsyncDisposable
                     ["session_data"] = JsonSerializer.Serialize(new { version = 3, device_id = device, client_type = "SDK_JS", client_version = 1.1, auth_token = callToken })
                 }, ct);
             }
-            catch (VkAccountException e) when (e.Code == "SESSION_EXPIRED") { throw new VkAccountException("SESSION_RENEW_REQUIRED"); }
+            catch (VkAccountException e) when (e.LocalGate && e.Code == "NETWORK_REQUIRED")
+            { VkSessionRecovery.NotDispatched(data, group); Save(); throw; }
+            catch (VkAccountException e) when (e.Code is "SESSION_EXPIRED" or "CAPTCHA_REQUIRED" or "CAPTCHA_UNAVAILABLE" or "LIMITED" or "ACCOUNT_RESTRICTED" or "SDK_104" or "SDK_401")
+            {
+                data.PendingSessions.Remove(group); data.PendingSessionTimes.Remove(group); Save();
+                if (e.Code == "SESSION_EXPIRED") throw new VkAccountException("API_REFRESH_REQUIRED");
+                throw;
+            }
             string sessionKey = login.GetProperty("session_key").GetString() ?? "";
             if (sessionKey.Length is < 1 or > 8192) throw new VkAccountException("VK_RESPONSE");
-            session = new(publicKey, sessionKey, endpoint); data.Sessions[group] = session;
-            data.PendingSessions.Remove(group); Save();
+            var created = new VkCallSession(publicKey, sessionKey, endpoint); data.Sessions[group] = created;
+            VkSessionRecovery.Accepted(data, group); Save(); return created;
         }
-        JsonElement joined;
-        try
-        {
-            joined = await Sdk(session, "vchat.joinConversationByLink", new()
+        if (!data.Sessions.TryGetValue(group, out var session))
+        { renewed = data.ExpiredSessions.Contains(group); session = await ObtainSession(); }
+        Task<JsonElement> Join(VkCallSession current) => Sdk(current, "vchat.joinConversationByLink", new()
             { ["joinLink"] = hash, ["isVideo"] = "false", ["protocolVersion"] = VkAccountPolicy.CallProtocolVersion, ["capabilities"] = "0" }, ct);
-        }
+        JsonElement joined;
+        try { joined = await Join(session); }
         catch (VkAccountException e) when (e.Code == "SESSION_EXPIRED")
-        { data.PendingSessions.Add(group); Save(); throw new VkAccountException("SESSION_RENEW_REQUIRED"); }
+        {
+            VkSessionRecovery.Expired(data, group); Save();
+            session = await ObtainSession(); renewed = true;
+            try { joined = await Join(session); }
+            catch (VkAccountException second) when (second.Code == "SESSION_EXPIRED")
+            { VkSessionRecovery.Expired(data, group); Save(); throw new VkAccountException("SESSION_RECOVERY_WAIT", localGate: true); }
+        }
+        VkSessionRecovery.Accepted(data, group); Save();
         var turn = joined.GetProperty("turn_server");
         string username = turn.GetProperty("username").GetString() ?? "", password = turn.GetProperty("credential").GetString() ?? "";
         string[] urls = turn.GetProperty("urls").EnumerateArray().Select(x => VkAccountPolicy.TurnAddress(x.GetString() ?? "")).OfType<string>().Take(32).ToArray();
@@ -247,7 +269,8 @@ public sealed class VkAccountRuntime : IAsyncDisposable
             throw new VkAccountException("VK_RESPONSE");
         long until = long.TryParse(username.Split(':')[0], out long seconds) && seconds <= long.MaxValue / 1000 ? seconds * 1000 : 0;
         if (until <= clock() || until > clock() + 86400000) until = clock() + 480000;
-        var result = new VkTurnCredentials(true, username, password, urls, until);
+        if (renewed) data.SessionRecoveredAt = clock();
+        var result = new VkTurnCredentials(true, username, password, urls, until, SessionRecovered: renewed);
         if (data.Turns.Count >= 64) data.Turns.Remove(data.Turns.Keys.First());
         data.Turns[key] = result; data.Status = ""; Save(); return result;
     }, token);
@@ -300,7 +323,15 @@ public sealed class VkAccountRuntime : IAsyncDisposable
         data.Status = ""; Save();
     }
     public Task AllowRenewalAsync(CancellationToken token = default) => Operation(ct =>
-    { Account(pause: false); foreach (int group in data.PendingSessions) data.Sessions.Remove(group); data.PendingSessions.Clear(); data.CheckTimes.Clear(); data.Status = ""; data.PauseUntil = 0; Save(); return Task.FromResult(true); }, token);
+    {
+        Account(pause: false);
+        if (data.Status == "LIMITED" && data.PauseUntil > clock()) throw new VkAccountException("LIMITED", localGate: true);
+        VkSessionRecovery.RequireRetryPause(data, clock());
+        // Legacy pending entries can retain a working session. Keep it for a
+        // normal join probe instead of discarding it when another reply was lost.
+        data.PendingSessions.Clear(); data.PendingSessionTimes.Clear(); data.CheckTimes.Clear();
+        data.Status = ""; data.PauseUntil = 0; Save(); return Task.FromResult(true);
+    }, token);
     public Task AcceptChallengeAsync(string success, CancellationToken token = default) => Operation(ct =>
     {
         Active(); if (data.Challenge == null || data.Challenge.Uid != data.Uid || !Regex.IsMatch(success, "\\A[A-Za-z0-9._~+/=-]{1,8192}\\z")) throw new VkAccountException("CAPTCHA_REQUIRED");
@@ -327,7 +358,7 @@ public sealed class VkAccountRuntime : IAsyncDisposable
         try
         {
             data.Uid = 0; data.Name = ""; data.Avatar = ""; data.ApiToken = ""; data.ApiExpires = 0; data.ApiInvalid = false; data.WebLoginRequired = false;
-            data.Sessions.Clear(); data.PendingSessions.Clear(); data.Devices.Clear(); data.Turns.Clear(); data.CheckTimes.Clear(); data.Challenge = null; proof = "";
+            data.Sessions.Clear(); data.PendingSessions.Clear(); VkSessionRecovery.Clear(data); data.Devices.Clear(); data.Turns.Clear(); data.CheckTimes.Clear(); data.Challenge = null; proof = "";
             data.Status = "LOGIN_REQUIRED"; data.PauseUntil = 0; data.Failures = 0; Save();
             // Browser cookie deletion must finish before the caller acknowledges the durable marker.
         }

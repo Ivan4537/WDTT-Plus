@@ -37,6 +37,7 @@ class ServerUpdateSafetyTest {
             File(paths.unit).writeText(OLD_UNIT)
             active.writeText("active")
             events.writeText("")
+            executable("python3", "#!/bin/sh\nexit 127")
             executable("systemctl", """
                 #!/bin/bash
                 printf '%s\n' "${'$'}1" >> '${events.path}'
@@ -68,6 +69,20 @@ class ServerUpdateSafetyTest {
                 if [ "${'$'}{NO_SPACE:-0}" = 1 ]; then
                   printf 'Filesystem 1024-blocks Used Available Capacity Mounted\nfixture 100 99 1 99%% /\n'
                 else exec /bin/df "${'$'}@"; fi
+            """.trimIndent())
+            executable("sync", """
+                #!/bin/bash
+                if [ "${'$'}{FAIL_PREPARED_SYNC:-0}" = 1 ] && [ -f '${paths.backup}/state' ] &&
+                   [ "${'$'}(cat '${paths.backup}/state')" = prepared ]; then exit 68; fi
+                exec /bin/sync "${'$'}@"
+            """.trimIndent())
+            executable("install", """
+                #!/bin/bash
+                if [ "${'$'}{FAIL_RESTORE_INSTALL:-0}" = 1 ] && [[ "${'$'}*" = *'.restore.'* ]]; then
+                  printf broken > "${'$'}{@: -1}"
+                  exit 69
+                fi
+                exec /usr/bin/install "${'$'}@"
             """.trimIndent())
         }
         private fun executable(name: String, text: String) {
@@ -109,6 +124,19 @@ class ServerUpdateSafetyTest {
         assertEquals("flushed-stats", File(host.paths.backup, "config/server.log").readText())
         assertEquals("kept", File(host.paths.backup, "config/nested/settings with spaces").readText())
         assertTrue(File(host.paths.backup, "checksums").isFile)
+    }
+
+    @Test fun `mounted managed paths are rejected without Python`() = Host().use { host ->
+        for (paths in listOf(
+            host.paths.copy(config = "/proc"),
+            host.paths.copy(binary = "/proc"),
+            host.paths.copy(unit = "/proc"),
+        )) {
+            val result = host.run(serverUpdateShellContext(paths) + "\nwdtt_mount_safety\nprintf unexpected_success\n")
+            assertEquals(result.second, 2, result.first)
+            assertFalse(result.second.contains("unexpected_success"))
+            assertTrue(host.active.exists())
+        }
     }
 
     @Test fun `verified update of deliberately stopped service can finalize without starting it`() = Host().use { host ->
@@ -181,6 +209,27 @@ class ServerUpdateSafetyTest {
         assertTrue(host.active.exists())
         assertFalse(File(host.paths.backup).exists())
         assertTrue(host.root.listFiles()!!.any { it.name.startsWith("backup.incomplete.") })
+    }
+
+    @Test fun `snapshot flush failure resumes old service before any replacement`() = Host().use { host ->
+        val result = host.prepare("FAIL_PREPARED_SYNC" to "1")
+        assertNotEquals(0, result.first)
+        assertTrue(host.active.exists())
+        assertEquals(OLD_BINARY, File(host.paths.binary).readText())
+        assertFalse(File(host.paths.backup).exists())
+    }
+
+    @Test fun `failed restore cannot truncate the installed binary and remains retryable`() = Host().use { host ->
+        assertEquals(0, host.prepare().first)
+        val candidate = "#!/bin/sh\necho $SERVER_UPDATE_TARGET_VERSION\n"
+        File(host.paths.binary).writeText(candidate)
+        val result = host.run(rollbackServerUpdateScript(host.paths, host.attempt), "FAIL_RESTORE_INSTALL" to "1")
+        assertNotEquals(0, result.first)
+        assertEquals(candidate, File(host.paths.binary).readText())
+        assertTrue(host.probe() is ServerUpdateRollbackState.PreparedValid)
+        assertEquals(0, host.run(rollbackServerUpdateScript(host.paths, host.attempt)).first)
+        assertEquals(OLD_BINARY, File(host.paths.binary).readText())
+        assertTrue(host.active.exists())
     }
 
     @Test fun `restart failure leaves a recoverable preparation rather than deleting evidence`() = Host().use { host ->

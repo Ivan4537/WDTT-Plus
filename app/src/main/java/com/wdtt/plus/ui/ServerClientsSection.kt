@@ -85,6 +85,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -109,6 +110,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.wdtt.plus.ClientPasswordRules
@@ -130,7 +134,11 @@ import com.wdtt.plus.WdttDocument
 import com.wdtt.plus.VkJoinLink
 import com.wdtt.plus.WDTTColors
 import com.wdtt.plus.connectionLink
+import com.wdtt.plus.limitServerClientLabelInput
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -149,6 +157,9 @@ private enum class ClientWizardStep {
 }
 
 private enum class ClientDetailsStep { Overview, Device, History, Edit }
+
+private const val CLIENT_WITHOUT_VK_HASHES_HINT =
+    "Для режима «Без аккаунта» аккаунт ВК и хеши не нужны. В остальных режимах клиент добавит свои ВК-хеши."
 
 private enum class ServerToolsStep { Overview, Owner, Network, Maintenance }
 
@@ -270,7 +281,7 @@ private fun ClientsServerStateCard(
             append(lastRefreshError)
         }
         lastRefreshAt > 0L && state != null ->
-            "Обновлено: ${formatRefreshDateTime(lastRefreshAt)}.\nКлиентов: ${state.passwordCount}, устройств: ${state.deviceCount}."
+            "Обновлено: ${formatRefreshDateTime(lastRefreshAt)}.\nКлиентов: ${state.passwordCount}, привязано устройств: ${state.deviceCount}."
         else -> "При первом раскрытии за текущий запуск список обновится автоматически. Правильность главного пароля проверит сервер."
     }
 
@@ -357,6 +368,7 @@ fun ServerClientsSection(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
     val clientsViewModel: ServerClientsViewModel = viewModel()
     var state by clientsViewModel.serverState
     var busy by remember { mutableStateOf(false) }
@@ -555,6 +567,32 @@ fun ServerClientsSection(
                 refreshBusy = false
                 busy = false
             }
+        }
+    }
+
+    var presencePollingBlocked by remember(targetKey, lastRefreshAt) { mutableStateOf(false) }
+    LaunchedEffect(expanded, targetKey, targetReady, enabled, busy, refreshBusy,
+        state?.clientPresenceVersion, lifecycleOwner, presencePollingBlocked, lastRefreshAt) {
+        if (!expanded || !targetReady || !enabled || busy || refreshBusy ||
+            state?.clientPresenceVersion != 1 || presencePollingBlocked) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            pollServerClientPresence(
+                initialDelayMs = serverPresenceRefreshDelay(
+                    state?.clients?.minOfOrNull { it.connectionCheckedAt } ?: 0L,
+                    System.currentTimeMillis(),
+                ),
+                refresh = {
+                    val presence = ServerAdminClient.presence(target)
+                    currentCoroutineContext().ensureActive()
+                    if (clientsViewModel.targetKey != targetKey) throw CancellationException()
+                    state = state?.let { it.copy(clients = com.wdtt.plus.mergeServerClientPresence(it.clients, presence)) }
+                    detailsClient = detailsClient?.let { com.wdtt.plus.mergeServerClientPresence(listOf(it), presence).single() }
+                    ServerClientsProcessCache.put(targetKey, ServerClientsProcessSnapshot(
+                        state = state, lastRefreshAt = lastRefreshAt, lastRefreshAttemptAt = lastRefreshAttemptAt,
+                        lastRefreshError = lastRefreshError, attempted = automaticRefreshAttempted))
+                },
+            )
+            presencePollingBlocked = true
         }
     }
 
@@ -1477,16 +1515,45 @@ private fun ServerClientCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            if (client.limits.restricted) Text(client.limits.summary(), style = MaterialTheme.typography.bodySmall)
+            if (client.limits.hasActiveRestrictions) Text(client.limits.summary(), style = MaterialTheme.typography.bodySmall)
             if (client.limits.exhausted) Text("Квота исчерпана", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            ClientConnectionPresence(client)
             if (client.vkHash.isBlank()) {
                 Text(
-                    "ВК-хеш не задан: доступ можно передать, но клиенту нужно добавить свой перед запуском.",
+                    CLIENT_WITHOUT_VK_HASHES_HINT,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ClientConnectionPresence(client: ServerClientInfo) {
+    val now by produceState(initialValue = System.currentTimeMillis() / 1000L) {
+        while (true) {
+            value = System.currentTimeMillis() / 1000L
+            delay(15_000L)
+        }
+    }
+    val state = client.connectionStateAt(now)
+    val label = when (state) {
+        "online" -> "Онлайн"
+        "offline" -> "Офлайн"
+        else -> if (client.connectionCheckedAt == 0L) "Статус связи недоступен" else "Статус связи не обновлён"
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            if (state == "online") "●" else if (state == "offline") "○" else "—",
+            color = if (state == "online") Color(0xFF388E3C) else MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Text(
+            if (state == "online") label else "$label · последняя связь: ${formatDateTime(client.lastContactAt)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -1807,9 +1874,13 @@ private fun AccessResultDialog(
                 if (link == null) {
                     Text(noLinkText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
+                    if (missingVkHashes) {
+                        Text(CLIENT_WITHOUT_VK_HASHES_HINT, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     Text(
                         if (missingVkHashes) {
-                            "ВК-хеш не задан. Передать можно, но клиенту нужно добавить свой перед запуском."
+                            "Ссылка содержит пароль. Не публикуйте её."
                         } else {
                             "Ссылка содержит пароль и ВК-хеш. Не публикуйте её."
                         },
@@ -1920,7 +1991,7 @@ private fun ClientDetailsDialog(
                                         InfoLine("ABI", device.abi.ifBlank { "неизвестно" })
                                         InfoLine("Регион", listOf(device.country, device.locale).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "неизвестно" })
                                         InfoLine("Внешний IP", device.remoteIp.ifBlank { "неизвестно" })
-                                        InfoLine("Последняя связь", formatDateTime(device.lastSeenAt))
+                                        InfoLine("Последняя связь", formatDateTime(client.lastContactAt))
                                     }
                                 }
                                 ClientDetailsStep.History -> {
@@ -1951,7 +2022,7 @@ private fun ClientDetailsDialog(
                                     OutlinedButton(onClick = onLimits, enabled = !busy && client.limitsSupported) { Text("Трафик и скорость") }
                                     OutlinedTextField(
                                         value = label,
-                                        onValueChange = { label = it.take(40) },
+                                        onValueChange = { label = limitServerClientLabelInput(it) },
                                         label = { Text("Название") },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
@@ -2741,7 +2812,7 @@ private fun CreateClientWizardDialog(
                                     Text("Короткая метка для списка: друг, дом, ноутбук. Можно оставить пустой.", style = MaterialTheme.typography.bodySmall)
                                     OutlinedTextField(
                                         value = label,
-                                        onValueChange = { label = it.take(40) },
+                                        onValueChange = { label = limitServerClientLabelInput(it) },
                                         label = { Text("Название") },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
@@ -2750,7 +2821,7 @@ private fun CreateClientWizardDialog(
                                 ClientWizardStep.Hash -> {
                                     Text("Хеши клиентской ссылки", fontWeight = FontWeight.Bold)
                                     Text(
-                                        "ВК-хеши владельца не наследуются. Можно указать до 4 хешей или ссылок ВК Звонков: с новой строки, через пробел или запятую. Поле можно оставить пустым — тогда клиент добавит свои.",
+                                        "ВК-хеши владельца не наследуются. Для режима «Без аккаунта» поле можно оставить пустым: аккаунт ВК и хеши не нужны. Для других режимов можно указать до 4 хешей или ссылок ВК Звонков: с новой строки, через пробел или запятую, либо добавить их позже.",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                     OutlinedTextField(
@@ -2829,9 +2900,9 @@ private fun CreateClientWizardDialog(
                                     Text("Пароль: ${if (useAutoPassword) "будет создан автоматически" else customPassword}")
                                     if (vkHash.isBlank()) {
                                         Text(
-                                            "Без ВК-хеша клиент добавит свой перед запуском.",
+                                            CLIENT_WITHOUT_VK_HASHES_HINT,
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.error
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                     Text(
@@ -2992,9 +3063,13 @@ private fun ClientQrDialog(
                 Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Image(bitmap = bitmap.asImageBitmap(), contentDescription = "QR-код TARVIS", modifier = Modifier.fillMaxWidth())
                 }
+                if (missingVkHashes) {
+                    Text(CLIENT_WITHOUT_VK_HASHES_HINT, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Text(
                     if (missingVkHashes) {
-                        "ВК-хеш не задан. Клиенту нужно добавить свой перед запуском."
+                        "QR содержит пароль. Не публикуйте изображение."
                     } else {
                         "QR содержит пароль и ВК-хеш. Не публикуйте изображение."
                     },

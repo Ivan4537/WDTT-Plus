@@ -81,6 +81,31 @@ public sealed class TransferTests
         await Assert.ThrowsAsync<DecoderFallbackException>(() => TransferDocuments.ReadAsync(new MemoryStream([0xff, 0xff])));
         await Assert.ThrowsAsync<FormatException>(() => TransferDocuments.ReadAsync(new MemoryStream(new byte[TransferDocuments.MaxDocumentChars + 1])));
     }
+    [Theory]
+    [InlineData("@Иван_1-# [дом] * + `тест` \\")]
+    [InlineData("-")]
+    [InlineData("name&password=other#?")]
+    public void ClientLabelsSurviveTransferAndNamedLinks(string name)
+    {
+        var client = new ClientTransfer { Password = "ABCDEFGHJKLMNPQR", Label = name, Hashes = "abcdefghijklmnop" };
+        var imported = TransferDocuments.DecodeClient(TransferDocuments.EncodeClient(client));
+        Assert.Equal(name, imported.Label);
+        Assert.Equal(client.Password, imported.Password);
+        var link = ConnectionLink.Build(new() { Host = "vpn.example.org", Password = imported.Password, Hashes = imported.Hashes, Name = imported.Label });
+        var connection = ConnectionLink.Parse(link);
+        Assert.Equal(name, connection.Name);
+        Assert.Equal(client.Password, connection.Password);
+        Assert.Equal(client.Hashes, connection.Hashes);
+    }
+
+    [Fact]
+    public void ClientLabelAtServerUtf16LimitRetainsWholeEmoji()
+    {
+        string name = new string('a', 38) + "🐉";
+        var client = new ClientTransfer { Password = "ABCDEFGHJKLMNPQR", Label = name };
+        Assert.Equal(name, TransferDocuments.DecodeClient(TransferDocuments.EncodeClient(client)).Label);
+    }
+
     [Fact]
     public void ClientPasswordAlphabetAndExpiryAreValidated()
     {

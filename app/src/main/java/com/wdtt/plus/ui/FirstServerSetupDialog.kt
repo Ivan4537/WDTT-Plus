@@ -75,6 +75,7 @@ internal data class ServerSetupDraft(
     val mainPassword: String = "", val dns1: String = "1.1.1.1", val dns2: String = "1.0.0.1",
     val dtlsPort: String = "56000", val wgPort: String = "56001", val localPort: String = "9000",
     val adminId: String = "", val botToken: String = "",
+    val disableBot: Boolean = false,
 ) {
     fun accessIssue(): String? = primaryServerSshAccessIssue(
         host.trim(), host.trim().isValidPublicHost(), authMode, sshPassword, privateKey,
@@ -86,8 +87,7 @@ internal data class ServerSetupDraft(
         if (ports.any { it !in 1..65535 }) return "Порты должны быть числами от 1 до 65535."
         if (ports[0] == ports[1]) return "Порты TARVIS и WireGuard должны отличаться."
         runCatching { normalizedDeployDns(dns1, dns2) }.exceptionOrNull()?.let { return it.message ?: "Проверьте DNS." }
-        if ((adminId.isBlank()) != (botToken.isBlank())) return "Для Telegram-бота заполните оба поля или отключите настройку бота."
-        if (adminId.isNotBlank() && adminId.toLongOrNull() == null) return "ID администратора должен быть числом."
+        deployBotSettingsIssue(adminId, botToken, disableBot)?.let { return it }
         return null
     }
     fun request(): DeployRequest {
@@ -96,7 +96,7 @@ internal data class ServerSetupDraft(
         return DeployRequest(host.trim(), user.ifBlank { "root" }, credentials.password,
             credentials.privateKey, credentials.privateKeyPassphrase, credentials.allowPasswordAuthentication,
             sshPort.ifBlank { "22" }.toInt(), mainPassword, adminId, botToken,
-            dtlsPort.toInt(), wgPort.toInt(), localPort.toInt(), dns1.trim(), dns2.trim())
+            dtlsPort.toInt(), wgPort.toInt(), localPort.toInt(), dns1.trim(), dns2.trim(), disableBot)
     }
 }
 
@@ -157,13 +157,16 @@ internal fun FirstServerSetupDialog(
     var error by remember { mutableStateOf("") }
     var customDns by remember { mutableStateOf(initial.dns1 != "1.1.1.1" || initial.dns2 != "1.0.0.1") }
     var customPorts by remember { mutableStateOf(initial.dtlsPort != "56000" || initial.wgPort != "56001" || initial.localPort != "9000") }
-    var useBot by remember { mutableStateOf(initial.adminId.isNotBlank() || initial.botToken.isNotBlank()) }
+    // The operation is deliberately not restored from device settings. A new
+    // phone or another update always starts with 'keep the server settings'.
+    var botAction by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val shown = draft.copy(
         dns1 = if (customDns && kind != ServerSetupKind.STANDALONE) draft.dns1 else "1.1.1.1", dns2 = if (customDns && kind != ServerSetupKind.STANDALONE) draft.dns2 else "1.0.0.1",
         dtlsPort = if (customPorts && kind != ServerSetupKind.STANDALONE) draft.dtlsPort else "56000", wgPort = if (customPorts && kind != ServerSetupKind.STANDALONE) draft.wgPort else "56001",
         localPort = if (customPorts && kind != ServerSetupKind.STANDALONE) draft.localPort else "9000",
-        adminId = if (useBot && kind != ServerSetupKind.STANDALONE) draft.adminId else "", botToken = if (useBot && kind != ServerSetupKind.STANDALONE) draft.botToken else "",
+        adminId = if (botAction == 1 && kind != ServerSetupKind.STANDALONE) draft.adminId else "", botToken = if (botAction == 1 && kind != ServerSetupKind.STANDALONE) draft.botToken else "",
+        disableBot = botAction == 2 && kind != ServerSetupKind.STANDALONE,
     )
     fun openStep(target: Int) {
         if (busy || target == step) return
@@ -343,9 +346,10 @@ internal fun FirstServerSetupDialog(
                     }
                 }
                 AppSectionCard {
-                    SetupChoice("Telegram-бот · необязательно", listOf(if (fresh) "Пропустить" else "Не менять", "Настроить"), if (useBot) 1 else 0) { useBot = it == 1 }
-                    Text("Управление через приложение работает без бота.", style = MaterialTheme.typography.bodySmall)
-                    if (useBot) {
+                    SetupChoice("Telegram-бот · необязательно", listOf(if (fresh) "Пропустить" else "Не менять", "Настроить", "Отключить"), botAction) { botAction = it }
+                    Text(if (shown.disableBot) "После подтверждения ID администратора и токен будут удалены из настроек сервера. VPN, клиенты и ключи сохранятся при обновлении с сохранением. Повторно включить бота можно через «Настроить»."
+                        else "«Не менять» и пустые поля сохраняют настройки бота на сервере. Управление через приложение работает без бота.", style = MaterialTheme.typography.bodySmall)
+                    if (botAction == 1) {
                         SetupTextField(draft.adminId, { draft = draft.copy(adminId = it.trim()) }, "Telegram ID администратора", numeric = true)
                         SetupSecretField(draft.botToken, { draft = draft.copy(botToken = it.trim()) }, "Токен бота")
                     }
@@ -356,7 +360,7 @@ internal fun FirstServerSetupDialog(
                 AppSectionCard {
                     Text(if (fresh) "Первая установка" else if (kind == ServerSetupKind.STANDALONE) "Подключение к готовому серверу" else "Проверка существующей установки", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(shown.host, fontWeight = FontWeight.SemiBold)
-                    Text("SSH: ${shown.user.ifBlank { "root" }} · порт ${shown.sshPort.ifBlank { "22" }}\nTARVIS: ${shown.dtlsPort}\nWireGuard: ${shown.wgPort}\nDNS: ${shown.dns1}${if (shown.dns2.isBlank()) "" else ", ${shown.dns2}"}\nTelegram-бот: ${if (shown.adminId.isNotBlank()) "настроен" else if (fresh) "пропущен" else "без изменений"}")
+                    Text("SSH: ${shown.user.ifBlank { "root" }} · порт ${shown.sshPort.ifBlank { "22" }}\nTARVIS: ${shown.dtlsPort}\nWireGuard: ${shown.wgPort}\nDNS: ${shown.dns1}${if (shown.dns2.isBlank()) "" else ", ${shown.dns2}"}\nTelegram-бот: ${if (shown.disableBot) "будет отключён" else if (shown.adminId.isNotBlank()) "будет настроен" else if (fresh) "пропущен" else "без изменений"}")
                 }
                 if (!fresh && kind != ServerSetupKind.STANDALONE && kind != ServerSetupKind.RECOVERY) {
                     AppSectionCard {
@@ -423,7 +427,7 @@ private fun SetupTextField(value: String, onChange: (String) -> Unit, label: Str
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SetupChoice(title: String, labels: List<String>, selected: Int, enabled: Boolean = true, onSelect: (Int) -> Unit) {
+internal fun SetupChoice(title: String, labels: List<String>, selected: Int, enabled: Boolean = true, onSelect: (Int) -> Unit) {
     Text(title, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodyMedium)
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
         labels.forEachIndexed { index, label ->
@@ -469,9 +473,9 @@ internal fun FirstServerSetupResultDialog(draft: ServerSetupDraft, tunnelPrepare
 internal fun ServerWorkflowHelpDialog(onDismiss: () -> Unit) {
 SettingsDialogLayout(title = "Установка и подключение", onDismiss = onDismiss) {
                 Text("Установить", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                Text("На пустом профиле «Установка сервера» откроет мастер. Когда SSH-доступ и пароль TARVIS уже заполнены, «Обновить сервер» сразу проверит VPS, покажет отличия и предложит обновление с сохранением данных или переустановку. «Изменить настройки» откроет мастер с текущими значениями. Если TARVIS не найден, приложение предложит первую установку. После успешной первой установки SSH и параметры сохраняются автоматически. Пустой «Туннель» заполняется в режиме «Вручную»; остаётся добавить ВК-хеши. После закрытия данных сервера и отсчёта таймера приложение перейдёт на вкладку «Туннель», если вы не перешли в другой раздел или окно. Такой переход отменяет только переключение вкладки — пустое подключение всё равно заполняется. Обновление и переустановка не меняют подключение и не переключают вкладку. Прежнее подключение сохраняется. Новый пароль создаётся только для чистого VPS; удаление данных требует отдельного подтверждения.")
+                Text("На пустом профиле «Установка сервера» откроет мастер. Когда SSH-доступ и пароль TARVIS уже заполнены, «Обновить сервер» сразу проверит VPS, покажет отличия и предложит обновление с сохранением данных или переустановку. «Изменить настройки» откроет мастер с текущими значениями. Если TARVIS не найден, приложение предложит первую установку. После успешной первой установки SSH и параметры сохраняются автоматически. Пустой «Туннель» заполняется в режиме «Вручную». Для подключения выберите режим ВК: в режиме «Без аккаунта» аккаунт ВК и хеши не нужны; для других режимов добавьте свои ВК-хеши. После закрытия данных сервера и отсчёта таймера приложение перейдёт на вкладку «Туннель», если вы не перешли в другой раздел или окно. Такой переход отменяет только переключение вкладки — пустое подключение всё равно заполняется. Обновление и переустановка не меняют подключение и не переключают вкладку. Прежнее подключение сохраняется. Новый пароль создаётся только для чистого VPS; удаление данных требует отдельного подтверждения.")
                 Text("Подключить", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                Text("Считывает настройки уже работающего TARVIS-сервера. Нужны SSH-доступ и существующий главный пароль администратора. Приложение покажет отличия и запросит подтверждение перед заменой локальных полей. На сервер ничего не записывается, доступы клиентов не меняются.")
+                Text("Считывает настройки уже работающего TARVIS-сервера. Нужны SSH-доступ и существующий главный пароль администратора. SSH-адрес и адрес VPN хранятся отдельно: изменение SSH-настроек само по себе не меняет подключение во вкладке «Туннель». Нажмите «Подключиться», чтобы получить и применить настройки VPN. Приложение покажет отличия и запросит подтверждение перед заменой локальных полей. На сервер ничего не записывается, доступы клиентов не меняются.")
                 Text("Настройки выходного IP загружаются отдельно в блоке «Выходной IP и прокси». Диагностика сервера доступна по лупе; удаление — по значку корзины и только после отдельного подтверждения.")
             }
 }

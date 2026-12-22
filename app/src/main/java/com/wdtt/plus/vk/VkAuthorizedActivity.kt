@@ -143,8 +143,7 @@ open class VkAuthorizedActivity : ComponentActivity() {
                     "API_REFRESH_REQUIRED" else ""
             }
             val hasAccount = state.optLong("uid") > 0
-            val accountBlocked = state.optString("status") in setOf("CAPTCHA_REQUIRED", "CAPTCHA_UNAVAILABLE",
-                "ACCOUNT_RESTRICTED", "ACCOUNT_CHANGED", "VK_7", "VK_15", "VK_1051", "LOGOUT_PENDING")
+            val accountBlocked = state.optString("status") in VkAuthorizedProtocol.accountBlocks
             val pauseActive = state.optLong("pause_until") > maxOf(clock, System.currentTimeMillis())
             // A persisted request pause can expire while this screen stays open.
             // Do not wait for a provider request to refresh the old snapshot flag.
@@ -161,6 +160,8 @@ open class VkAuthorizedActivity : ComponentActivity() {
                         !accountBlocked && !state.optBoolean("blocked_creation") }.orEmpty()
                 } }
             val problem = problemCode.takeIf(String::isNotBlank)?.let(VkAuthorizedProtocol::message).orEmpty()
+            val accountRecoveryNeeded = hasAccount && listOf(problemCode, state.optString("status"))
+                .any(VkAuthorizedProtocol::accountRecoveryRequired)
             suspend fun completeAction(action: VkAccountAction) {
                 when (action) {
                     VkAccountAction.CHECK -> {
@@ -289,12 +290,17 @@ open class VkAuthorizedActivity : ComponentActivity() {
                                         Button(onClick = { work { runtime.login() } }, enabled = prepared && !busy,
                                             modifier = Modifier.fillMaxWidth()) { Text("Войти в ВК") }
                                     }
+                                    if (accountRecoveryNeeded) {
+                                        OutlinedButton(onClick = { work { runtime.login() } }, enabled = prepared && !busy && !pauseActive,
+                                            modifier = Modifier.fillMaxWidth()) { Text("Проверить вход ВК") }
+                                        Text("Откроется официальная страница ВК. Выходить из аккаунта и удалять хеши не нужно.", style = MaterialTheme.typography.bodySmall)
+                                    }
                                     if (hasAccount) {
                                         OutlinedButton(onClick = { confirmLogout = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Выйти из ВК") }
                                     }
                                 }
                             }
-                            if (accountMode && (connectionNeedsAccess || actionNeedsAccess) && !busy) {
+                            if (accountMode && (connectionNeedsAccess || actionNeedsAccess || canRequestAccess && accessIssue == "WEB_LOGIN_REQUIRED") && !busy) {
                                 Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                                     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(if (connectionNeedsAccess) "Продолжение подключения" else "Выбранное действие", style = MaterialTheme.typography.titleSmall)
@@ -384,7 +390,7 @@ open class VkAuthorizedActivity : ComponentActivity() {
                                         if (links.size == 4) OutlinedButton(onClick = { beginAction(VkAccountAction.REPLACE) }, enabled = !busy && (accessReady || canRequestAccess), modifier = Modifier.fillMaxWidth()) { Text("Получить другой набор") }
                                     }
                                     if (state.optBoolean("renew_pending")) {
-                                        OutlinedButton(onClick = { beginAction(VkAccountAction.RENEW) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Восстановить сессию звонков") }
+                                        OutlinedButton(onClick = { beginAction(VkAccountAction.RENEW) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Разрешить повторное подключение") }
                                     }
                                 }
                             }
@@ -504,9 +510,9 @@ open class VkAuthorizedActivity : ComponentActivity() {
                 } }) { Text("Получить новые") } },
                 dismissButton = { OutlinedButton(onClick = { confirmReplace = false }) { Text("Оставить текущие") } })
             if (confirmRenew) AlertDialog(onDismissRequest = { confirmRenew = false },
-                title = { Text("Восстановить сессию звонков?") },
-                text = { Text("Прежняя техническая сессия истекла или её ответ потерян. При следующем подключении приложение запросит замену для затронутых потоков, используя действующий вход ВК. Рабочие сессии и ссылки сохранятся; новые звонки не создаются. Если сам вход ВК истёк, потребуется отдельно войти.") },
-                confirmButton = { Button(onClick = { confirmRenew = false; work { runtime.allowSessionRenewal() } }) { Text("Разрешить восстановление") } },
+                title = { Text("Повторить подключение после обрыва?") },
+                text = { Text("Ответ на получение технической сессии потерян. При следующем подключении приложение сможет запросить её заново. Рабочие сессии, вход и ВК-хеши сохранятся; новые звонки не создаются.") },
+                confirmButton = { Button(onClick = { confirmRenew = false; work { runtime.allowSessionRenewal() } }) { Text("Разрешить повтор") } },
                 dismissButton = { OutlinedButton(onClick = { confirmRenew = false }) { Text("Отмена") } })
         } }
         work { runtime.prepare(owner); runtime.observeCheckEpoch(checkEpoch); prepared = true }

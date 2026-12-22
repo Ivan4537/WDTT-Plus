@@ -77,6 +77,15 @@ public sealed class ConnectionNoticeState
             return new(VpnSharingPolicy.Message(sharing.Code), "warning", sharing.Code);
         }
 
+        int skipped = RoutingDiagnostics.SkippedCount(value);
+        if (skipped > 0)
+        {
+            string key = $"routing:{value.InstanceId}:{value.Generation}:{skipped}";
+            if (lastIssue == key) return null;
+            lastIssue = key; ownsMessage = true;
+            return new(RoutingDiagnostics.PartialMessage(skipped), "warning", "routing_no_ipv4");
+        }
+
         lastIssue = "";
         if (!ownsMessage) return null;
         if (value.State is "vpn_ready" or "proxy_ready" or "disconnected" or "hash_check_complete")

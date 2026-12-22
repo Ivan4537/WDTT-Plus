@@ -26,7 +26,7 @@ public static class TeamsServiceDiagnostics
     {
         "http_response" => $"HTTPS ответил: HTTP {value.HttpStatus}",
         "timeout" => "Ответ не получен вовремя", "network_changed" => "Во время проверки изменилась сеть",
-        "network_unavailable" => "Физическая сеть недоступна", "network_blocked" => "Windows отклонила прямое соединение",
+        "network_unavailable" => "Не выбрано подключение к провайдеру; причины см. в разделе выбора исходной сети", "network_blocked" => "Windows отклонила прямое соединение",
         "tls" => "Не удалось установить защищённое соединение", _ => "Не удалось связаться с узлом"
     }) + $"; {Math.Clamp(value.Milliseconds, 0, 10000)} мс";
 }

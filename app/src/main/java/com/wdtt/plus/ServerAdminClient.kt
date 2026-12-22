@@ -72,12 +72,35 @@ data class ServerAdminState(
     val clients: List<ServerClientInfo>,
     val settingsRevision: String = "",
     val clientLimitsVersion: Int = 0,
+    val clientPresenceVersion: Int = 0,
 ) {
     val linkHost: String
         get() = publicHost.ifBlank { "" }
 }
 
 data class ServerTrafficValue(val down: Long = 0, val up: Long = 0)
+
+data class ServerClientPresence(
+    val password: String,
+    val deviceId: String,
+    val state: String,
+    val checkedAt: Long,
+    val lastSeen: Long,
+) {
+    override fun toString(): String = "ServerClientPresence [protected]"
+}
+
+internal fun mergeServerClientPresence(
+    clients: List<ServerClientInfo>, presence: List<ServerClientPresence>,
+): List<ServerClientInfo> {
+    val updates = presence.associateBy { it.password }
+    return clients.map { client ->
+        val update = updates[client.password]?.takeIf { it.deviceId == client.deviceId }
+        if (update == null) client.copy(connectionState = "", connectionCheckedAt = 0)
+        else client.copy(connectionState = update.state, connectionCheckedAt = update.checkedAt,
+            connectionLastSeen = maxOf(client.lastContactAt, update.lastSeen))
+    }
+}
 
 data class ServerTrafficPeriod(
     val today: ServerTrafficValue = ServerTrafficValue(),
@@ -138,6 +161,9 @@ data class ServerClientInfo(
     val revision: String = "",
     val limits: ServerClientLimits = ServerClientLimits(),
     val limitsSupported: Boolean = false,
+    val connectionState: String = "",
+    val connectionCheckedAt: Long = 0L,
+    val connectionLastSeen: Long = 0L,
 ) {
     val title: String
         get() = label.ifBlank { "Без имени" }
@@ -148,9 +174,24 @@ data class ServerClientInfo(
     val isBound: Boolean
         get() = deviceId.isNotBlank()
 
+    val lastContactAt: Long
+        get() = maxOf(deviceLastSeen, device?.lastSeenAt ?: 0L, connectionLastSeen)
+
+    // Cached replies must not keep showing a green dot indefinitely. A missing
+    // capability on an older server is unknown, never an inferred offline state.
+    fun connectionStateAt(now: Long = System.currentTimeMillis() / 1000L): String =
+        connectionState.takeIf {
+            it in setOf("online", "offline") && connectionCheckedAt > 0 &&
+                connectionCheckedAt <= now + 30 && now - connectionCheckedAt <= 120
+        } ?: "unknown"
+
     fun canCleanupExpired(now: Long = System.currentTimeMillis() / 1000L): Boolean =
         isServerClientCleanable(expiresAt, purgeAfter, now)
 }
+
+// Match the server/transfer UTF-16 limit without leaving half of an emoji.
+internal fun limitServerClientLabelInput(value: String): String =
+    value.take(40).dropLastWhile(Char::isHighSurrogate)
 
 data class ServerClientCreateRequest(
     val days: Int,
@@ -233,6 +274,24 @@ object ServerAdminClient {
 
     suspend fun list(target: ServerAdminTarget): ServerAdminState = withContext(Dispatchers.IO) {
         parseState(callSafeAdmin(target, listOf("list")))
+    }
+
+    suspend fun presence(target: ServerAdminTarget): List<ServerClientPresence> = withContext(Dispatchers.IO) {
+        val items = callSafeAdmin(target, listOf("presence"), timeout = 15_000L).getJSONArray("presence")
+        require(items.length() <= 5000) { "Некорректный ответ состояния подключений" }
+        val result = (0 until items.length()).map { index ->
+            val item = items.getJSONObject(index)
+            val password = item.getString("password")
+            val state = item.getString("connection_state")
+            val checkedAt = item.getLong("connection_checked_at")
+            val lastSeen = item.getLong("connection_last_seen")
+            require(password.isNotBlank() && password.length <= 1024 && state in setOf("online", "offline"))
+            require(checkedAt in 1..253402300799L && lastSeen in 0..253402300799L)
+            ServerClientPresence(password, item.optString("device_id"), state,
+                checkedAt, lastSeen)
+        }
+        require(result.map { it.password }.distinct().size == result.size)
+        result
     }
 
     suspend fun details(target: ServerAdminTarget, password: String): ServerClientInfo = withContext(Dispatchers.IO) {
@@ -809,7 +868,7 @@ object ServerAdminClient {
         )
     }
 
-    private fun parseState(json: JSONObject): ServerAdminState {
+    internal fun parseState(json: JSONObject): ServerAdminState {
         val server = json.optJSONObject("server") ?: JSONObject()
         val clientsJson = json.optJSONArray("passwords")
         val clients = buildList {
@@ -828,7 +887,8 @@ object ServerAdminClient {
             defaultPorts = defaultPorts,
             maxPasswords = server.optInt("max_passwords", 50),
             passwordCount = server.optInt("password_count", clients.size),
-            deviceCount = server.optInt("device_count", 0),
+            // Older servers include former bindings in device_count. The list is complete.
+            deviceCount = clients.map { it.deviceId.trim() }.filter { it.isNotEmpty() }.distinct().size,
             ownerDeviceCount = server.optInt(
                 "owner_device_count",
                 server.optJSONObject("admin_profile")
@@ -850,6 +910,7 @@ object ServerAdminClient {
             clients = clients,
             settingsRevision = server.optString("settings_revision", ""),
             clientLimitsVersion = server.optInt("client_limits_version", 0),
+            clientPresenceVersion = server.optInt("client_presence_version", 0),
         )
     }
 
@@ -904,6 +965,9 @@ object ServerAdminClient {
             deviceName = json.optString("device_name"),
             deviceIp = json.optString("device_ip"),
             deviceLastSeen = json.optLong("device_last_seen", 0),
+            connectionState = json.optString("connection_state"),
+            connectionCheckedAt = json.optLong("connection_checked_at", 0),
+            connectionLastSeen = json.optLong("connection_last_seen", 0),
             bindEventsCount = json.optInt("bind_events_count", 0),
             traffic = parseTrafficPeriod(json.optJSONObject("traffic")),
             device = json.optJSONObject("device")?.let(::parseDevice),

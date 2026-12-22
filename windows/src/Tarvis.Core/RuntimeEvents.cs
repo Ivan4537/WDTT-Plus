@@ -18,6 +18,7 @@ public static class RuntimeEvents
     public static RuntimeEvent? Parse(string line, StartRequest active, bool checking, ProxyNetworkBinding? proxyNetwork = null)
     {
         if (line.Length > 4096 || line.Any(char.IsControl)) return null;
+        if (!checking && RoutingDiagnostics.Parse(line, active) is { } routing) return routing;
         if (active.VkTeams && !checking)
         {
             if (TeamsDiagnostics.Parse(line) is { } issue) return new("teams_issue", TeamsDiagnostics.Log(issue), "warning", issue.Group, issue.Code);
@@ -86,11 +87,12 @@ public static class RuntimeEvents
             return new("error", VpnSharingPolicy.Message("sharing_host_route"), "error");
         if (line is "VPN_ERROR_V1|tunnel_dns" or "VPN_ERROR_V1|host_dns")
             return new("error", VpnSharingPolicy.Message(line.EndsWith("|host_dns", StringComparison.Ordinal) ? "sharing_host_dns" : "sharing_tunnel_dns"), "error");
-        if (Regex.IsMatch(line, @"\AVPN_ERROR_V1\|(configuration|driver|adapter|firewall|wireguard|interface|address|dns|route|applications)\z"))
+        if (Regex.IsMatch(line, @"\AVPN_ERROR_V1\|(configuration|routing_dns|driver|adapter|firewall|wireguard|interface|address|dns|route|applications)\z"))
         {
             string step = line.Split('|')[1] switch
             {
                 "configuration" => "конфигурация сервера",
+                "routing_dns" => "DNS доменных правил (проверьте список в «Правилах VPN»)",
                 "driver" => "проверка DLL Wintun",
                 "adapter" => "создание адаптера Wintun",
                 "firewall" => "сетевая защита (проверьте SID службы)",
@@ -104,7 +106,7 @@ public static class RuntimeEvents
             return new("error", "Ошибка настройки VPN: " + step, "error");
         }
         if (line == "VPN_ERROR|runtime") return new("error", "Не удалось настроить VPN: проверьте драйвер, права службы и сетевую конфигурацию", "error");
-        if (line == "RUNTIME_ERROR_V1|underlay") return new("error", "Не удалось использовать физическое подключение к сети.", "error", Value: "network");
+        if (line == "RUNTIME_ERROR_V1|underlay") return new("error", "Не удалось использовать выбранное подключение к провайдеру. Проверьте состояние интерфейса и отчёт подключения.", "error", Value: "network");
         if (line == "RUNTIME_ERROR_V1|server_dns") return new("error", "Не удалось определить IP-адрес сервера. Проверьте DNS и доступ к сети.", "error", Value: "network");
         if (line == "RUNTIME_ERROR_V1|server_address") return new("error", "Некорректный адрес сервера. Проверьте параметры профиля.", "error");
         if (line == "RUNTIME_ERROR_V1|transport_socket") return new("error", "Windows отклонила сетевой сокет подключения. Проверьте сетевые ограничения.", "error", Value: "network");

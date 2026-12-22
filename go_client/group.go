@@ -889,6 +889,12 @@ func shouldRotateHashAfterRepeatedCredentialError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || authorizedVKNeedsAction(err) {
 		return false
 	}
+	var authorized *authorizedVKError
+	if errors.As(err, &authorized) && authorized.code == "SESSION_RECOVERY_WAIT" {
+		// A per-session renewal cooldown says nothing about the call link.
+		// Rotating links here only spends requests on the same paused session.
+		return false
+	}
 	message := strings.ToUpper(err.Error())
 	return !strings.Contains(message, "CAPTCHA_WAIT_REQUIRED") &&
 		!strings.Contains(message, "FATAL_CAPTCHA") &&

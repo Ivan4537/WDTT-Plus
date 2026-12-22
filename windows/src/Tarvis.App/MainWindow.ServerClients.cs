@@ -4,12 +4,27 @@ using Microsoft.UI.Xaml.Markup;
 using Tarvis.Admin;
 using Tarvis.Core;
 using Tarvis.Protocol;
+using System.ComponentModel;
+using Microsoft.UI.Xaml.Media;
 
 namespace Tarvis.App;
 
 [Microsoft.UI.Xaml.Data.Bindable]
-public sealed class ServerClientRow
+public sealed class ServerClientRow : INotifyPropertyChanged
 {
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private readonly AdminClientInfo connection = new();
+    public ServerClientRow() { }
+    public ServerClientRow(AdminClientInfo source) { connection = source; }
+    private string CurrentConnectionState => connection.ConnectionStateAt(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    public string ConnectionGlyph => CurrentConnectionState switch { "online" => "●", "offline" => "○", _ => "—" };
+    public Brush ConnectionBrush => new SolidColorBrush(CurrentConnectionState == "online" ? Microsoft.UI.Colors.ForestGreen : Microsoft.UI.Colors.Gray);
+    public string ConnectionDescription => connection.DescribeConnection(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+    public void RefreshConnection()
+    {
+        foreach (string property in new[] { nameof(ConnectionGlyph), nameof(ConnectionBrush), nameof(ConnectionDescription) })
+            PropertyChanged?.Invoke(this, new(property));
+    }
     public string Title { get; set; } = "";
     public string Status { get; set; } = "";
     public string Access { get; set; } = "";
@@ -24,6 +39,11 @@ public sealed class ServerClientRow
 internal sealed partial class MainWindow
 {
     private readonly TextBlock serverClientCount = Paragraph("");
+    private bool presenceWindowActive = true, presenceInFlight, presenceBlocked;
+    private AdminReply? presenceReply;
+    private DateTimeOffset nextPresenceCheck;
+    private int presenceFailures;
+    private CancellationTokenSource? presenceCancellation;
     private readonly ComboBox serverClientFilter = new() { Header = "Показать", ItemsSource = new[] { "Всех клиентов", "Активных", "Отключённых", "С истёкшим сроком", "Без устройства" }, SelectedIndex = 0 };
     private void ConfigureClientList()
     {
@@ -36,7 +56,10 @@ internal sealed partial class MainWindow
                   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                   <StackPanel Spacing="6">
                     <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{Binding Title}"/>
-                    <Border Background="{ThemeResource ControlFillColorSecondaryBrush}" CornerRadius="6" Padding="8,3" HorizontalAlignment="Left"><TextBlock Text="{Binding Status}" FontSize="12"/></Border>
+                    <StackPanel Orientation="Horizontal" Spacing="8" ToolTipService.ToolTip="{Binding ConnectionDescription}">
+                      <TextBlock Text="{Binding ConnectionGlyph}" Foreground="{Binding ConnectionBrush}" FontSize="18" VerticalAlignment="Center" ToolTipService.ToolTip="{Binding ConnectionDescription}" AutomationProperties.Name="{Binding ConnectionDescription}"/>
+                      <Border Background="{ThemeResource ControlFillColorSecondaryBrush}" CornerRadius="6" Padding="8,3" HorizontalAlignment="Left"><TextBlock Text="{Binding Status}" FontSize="12"/></Border>
+                    </StackPanel>
                   </StackPanel>
                   <StackPanel Grid.Column="1" Spacing="5">
                     <TextBlock Text="{Binding Access}" TextWrapping="Wrap"/>
@@ -53,8 +76,61 @@ internal sealed partial class MainWindow
             </DataTemplate>
             """);
         serverClients.SelectionChanged += (_, _) => RefreshUiState();
+        var presenceTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+        presenceTimer.Tick += async (_, _) => {
+            if (serverClients.ItemsSource is IEnumerable<ServerClientRow> rows)
+                foreach (var row in rows) row.RefreshConnection();
+            await RefreshClientPresenceAsync();
+        };
+        presenceTimer.Start();
+        Closed += (_, _) => { presenceTimer.Stop(); presenceCancellation?.Cancel(); };
+        Activated += (_, args) => {
+            presenceWindowActive = args.WindowActivationState != WindowActivationState.Deactivated;
+            if (!presenceWindowActive) presenceCancellation?.Cancel();
+        };
         serverClientFilter.SelectionChanged += (_, _) => FilterServerClients();
         serverClients.DoubleTapped += async (_, _) => { if (serverClients.SelectedIndex >= 0) await RunAsync(() => ClientActionAsync("details"), "Сведения о клиенте"); };
+    }
+    private async Task RefreshClientPresenceAsync()
+    {
+        if (closing || !presenceWindowActive || currentSection != "Клиенты сервера" || busy ||
+            serverCancellation != null || presenceInFlight || serverReply?.ClientPresenceSupported != true)
+        { if (!presenceWindowActive || currentSection != "Клиенты сервера" || busy) presenceCancellation?.Cancel(); return; }
+        var source = serverReply!;
+        if (!ReferenceEquals(presenceReply, source)) {
+            presenceReply = source; presenceBlocked = false; presenceFailures = 0;
+            nextPresenceCheck = DateTimeOffset.UtcNow.AddSeconds(30);
+        }
+        if (presenceBlocked || DateTimeOffset.UtcNow < nextPresenceCheck) return;
+        presenceInFlight = true;
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        presenceCancellation = cancel;
+        int slot = profiles.SelectedSlot;
+        long revision = profiles.StorageRevision;
+        try {
+            var target = ServerTarget();
+            var result = await admin.RunAsync(target, AdminOperation.Presence(), cancel.Token);
+            if (closing || cancel.IsCancellationRequested || !presenceWindowActive || busy ||
+                currentSection != "Клиенты сервера" || slot != profiles.SelectedSlot || revision != profiles.StorageRevision ||
+                !ReferenceEquals(source, serverReply) || !ReferenceEquals(target, profiles.Profiles[slot].Server)) return;
+            var updates = result.Presence.ToDictionary(p => p.Password, StringComparer.Ordinal);
+            foreach (var client in source.Clients)
+                client.ApplyPresence(updates.GetValueOrDefault(client.Password));
+            if (serverClients.ItemsSource is IEnumerable<ServerClientRow> rows)
+                foreach (var row in rows) row.RefreshConnection();
+            presenceFailures = 0;
+            nextPresenceCheck = DateTimeOffset.UtcNow.AddSeconds(30);
+        }
+        catch (OperationCanceledException) { nextPresenceCheck = DateTimeOffset.UtcNow.AddSeconds(30); }
+        catch (AdminException error) when (error.Code is "host_key" or "host_key_unavailable" or "authentication" or
+            "private_key" or "main_password" or "sudo" or "authentication_timeout" or "ssh_protocol") { presenceBlocked = true; }
+        catch (AdminException error) when (error.Code == "rejected") { presenceBlocked = true; }
+        catch (Exception error) when (error is InvalidDataException or ProfileEditException) { presenceBlocked = true; }
+        catch (Exception) {
+            presenceFailures = Math.Min(4, presenceFailures + 1);
+            nextPresenceCheck = DateTimeOffset.UtcNow.AddSeconds(Math.Min(300, 30 * (1 << presenceFailures)));
+        }
+        finally { presenceCancellation = null; presenceInFlight = false; }
     }
     private FrameworkElement ClientTableView() => TableView(serverClients, 820, ("Клиент", -1), ("Доступ", 190), ("Трафик", 145), ("Порты", 155));
     private MenuFlyout ClientActionsMenu(bool includeDetails)
@@ -185,7 +261,7 @@ internal sealed partial class MainWindow
         var limits = LimitsFields(new(),state.DirectionalLimitsSupported);
         var panel = new StackPanel { Spacing = 12 };
         panel.Children.Add(label); panel.Children.Add(days); panel.Children.Add(presets);
-        panel.Children.Add(Details("VK-хеши", hashes, Paragraph("Можно добавить позже. Хеши владельца автоматически не копируются.")));
+        panel.Children.Add(Details("VK-хеши", hashes, Paragraph("В режиме «Без аккаунта» аккаунт ВК и ВК-хеши не нужны: поле можно оставить пустым. Для других режимов хеши можно добавить позже. Хеши владельца автоматически не копируются.")));
         panel.Children.Add(Details("Порты и пароль", ports, Paragraph("Пустое поле портов — настройки сервера. Пустой пароль — сервер создаст случайный пароль."), password, generate));
         if (state.ClientLimitsSupported) panel.Children.Add(Details("Квота и скорость", limits.Panel));
         var dialog = ClientDialog("Новый клиент", panel, "Создать"); AdminOperation? operation = null;

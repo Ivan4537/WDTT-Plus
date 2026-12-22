@@ -16,9 +16,10 @@ import org.json.JSONObject
 internal class VkAuthorizedStore(context: Context, profile: Int) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "vk-authorized-$profile.enc"))
     private val alias = "wdtt.vk.authorized.$profile.v1"
-    private fun key(): SecretKey {
+    private fun key(createIfMissing: Boolean = true): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (ks.getKey(alias, null) as? SecretKey)?.let { return it }
+        if (!createIfMissing) throw VkAuthorizedFailure("STORAGE_LOCKED")
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
             init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
@@ -26,10 +27,15 @@ internal class VkAuthorizedStore(context: Context, profile: Int) {
         }.generateKey()
     }
 
-    fun load(): JSONObject {
-        if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return JSONObject()
+    fun load(readOnly: Boolean = false): JSONObject {
+        val backup = File(file.baseFile.path + ".bak")
+        if (!file.baseFile.exists() && !backup.exists()) return JSONObject()
         return try {
-            val data = file.openRead().use { input ->
+            // AtomicFile.openRead() may restore backups. A diagnostic read must
+            // neither move files nor create missing Keystore material.
+            val source = if (readOnly) (if (backup.exists()) backup else file.baseFile).inputStream()
+                else file.openRead()
+            val data = source.use { input ->
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(4096)
                 while (true) {
@@ -44,7 +50,7 @@ internal class VkAuthorizedStore(context: Context, profile: Int) {
             }
             require(data[0] == 1.toByte())
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data.copyOfRange(1, 13)))
+            cipher.init(Cipher.DECRYPT_MODE, key(createIfMissing = !readOnly), GCMParameterSpec(128, data.copyOfRange(1, 13)))
             JSONObject(cipher.doFinal(data.copyOfRange(13, data.size)).toString(Charsets.UTF_8))
         } catch (_: Exception) {
             // Never replace an unreadable operation ledger with an empty ledger.

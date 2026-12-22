@@ -128,7 +128,7 @@ func TestServerBackupOutboundSummaryNeverExposesProfileValues(t *testing.T) {
 	}
 }
 
-func TestServerBackupDeviceCountMatchesClientViewAndKeepsLegacyCompatibility(t *testing.T) {
+func TestServerBackupDeviceCountRetainsHistoryAndKeepsLegacyCompatibility(t *testing.T) {
 	configDir, loaded := backupTestConfig(t)
 	loaded.AdminProfile.DeviceIDs = []string{"owner-phone"}
 	loaded.Passwords["ABCDEFGHJKLMNPQR"].DeviceID = "client-phone"
@@ -151,8 +151,8 @@ func TestServerBackupDeviceCountMatchesClientViewAndKeepsLegacyCompatibility(t *
 		t.Fatal(err)
 	}
 	info := buildAdminServerInfo(configDir, loaded)
-	if created.DeviceCount != info.DeviceCount || created.DeviceCount != 2 {
-		t.Fatalf("backup devices = %d, client view = %d, want 2", created.DeviceCount, info.DeviceCount)
+	if created.DeviceCount != 2 || info.DeviceCount != 1 {
+		t.Fatalf("backup devices = %d, want 2 including history; client view = %d, want 1 current binding", created.DeviceCount, info.DeviceCount)
 	}
 	document, err := readServerBackupByID(configDir, created.ID)
 	if err != nil {
@@ -167,8 +167,8 @@ func TestServerBackupDeviceCountMatchesClientViewAndKeepsLegacyCompatibility(t *
 	if err := validateServerBackupDocument(document); err != nil {
 		t.Fatalf("legacy backup summary became invalid: %v", err)
 	}
-	if summary := backupSummaryFromDocument(document, nil); summary.DeviceCount != info.DeviceCount {
-		t.Fatalf("legacy backup display devices = %d, client view = %d", summary.DeviceCount, info.DeviceCount)
+	if summary := backupSummaryFromDocument(document, nil); summary.DeviceCount != created.DeviceCount {
+		t.Fatalf("legacy backup display devices = %d, want %d including history", summary.DeviceCount, created.DeviceCount)
 	}
 }
 

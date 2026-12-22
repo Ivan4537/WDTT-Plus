@@ -131,10 +131,8 @@ internal sealed partial class MainWindow
         navigation.Content = workspace; Grid.SetRow(navigation, 1); root.Children.Add(navigation); Content = root;
         navigation.SelectionChanged += (_, e) =>
         {
-            if (navigating || e.SelectedItem is not NavigationViewItem { Tag: string section } item) return;
-            if (item.MenuItems.Count > 0)
-                DispatcherQueue.TryEnqueue(() => { if (ReferenceEquals(navigation.SelectedItem, item) && item.IsExpanded) NavigateTo(section); });
-            else ShowSection(section);
+            if (navigating || e.SelectedItem is not NavigationViewItem { Tag: string section } item || item.MenuItems.Count > 0) return;
+            ShowSection(section);
         };
         navigation.Loaded += (_, _) => { NavigateTo(currentSection); QueueNavigationPaneUpdate(); };
         var changes = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };

@@ -104,6 +104,18 @@ class TransferCodecTest {
     }
 
     @Test
+    fun modernConnectionLink_preservesClientNameWithoutChangingConnectionFields() {
+        for (name in listOf("@Иван_1-# [дом] * + `тест` \\", "a".repeat(38) + "🐉", "name&password=other#?")) {
+            val original = WdttLinkParts(
+                host = "vpn.example.org", dtlsPort = 56000, wgPort = 56001, localPort = 9000,
+                password = "ABCDEFGHJKLMNPQR", hashes = "abcdefghijklmnop", profileName = name
+            )
+            val link = WdttTransferCodec.buildConnectionLink(original)
+            assertEquals(original, WdttDeepLink.parse(link))
+        }
+    }
+
+    @Test
     fun modernConnectionLink_omitsEmptyProfileName() {
         val link = WdttTransferCodec.buildConnectionLink(
             WdttLinkParts(

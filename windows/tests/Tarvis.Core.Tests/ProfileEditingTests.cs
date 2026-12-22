@@ -174,6 +174,21 @@ public sealed class ProfileEditingTests : IDisposable
         Assert.DoesNotContain("unused", link); Assert.DoesNotContain(current.DeviceId, link);
         var parsed = ConnectionLink.Parse(link); Assert.Equal("example-password", parsed.Password); Assert.Equal(18, parsed.MaxWorkers); Assert.Equal("Тест", parsed.Name);
     }
+    [Theory]
+    [InlineData("@Иван_1-# [дом] * + `тест` \\")]
+    [InlineData("name&password=other#?")]
+    public void NamedClientLinkPreservesImportedProfileAndStoredName(string name)
+    {
+        var source = Connection(); source.Name = name;
+        var repository = new ProfileRepository(directory, new Protection());
+        var imported = ProfileEdits.ImportConnection(repository.Load(), 1, ConnectionLink.Parse(ConnectionLink.Build(source)));
+        Assert.Equal(name, imported.Profiles[1].Name);
+        Assert.Equal(name, imported.Profiles[1].DisplayName);
+        repository.Save(imported);
+        Assert.Equal(name, repository.Load().Profiles[1].Name);
+        Assert.Equal(name, ConnectionLink.Parse(ProfileEdits.ExportConnection(repository.Load(), 1)).Name);
+    }
+
     [Fact]
     public void ExportRejectsPasswordThatAndroidWouldSilentlyTrim()
     {

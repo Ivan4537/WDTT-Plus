@@ -2,16 +2,16 @@
 # ==============================================================================
 #  TARVIS Server — Универсальный установщик для VPS
 #  Поддержка: Debian 11+, Ubuntu 20.04+, CentOS/RHEL/Fedora/AlmaLinux/Rocky
-#  Версия: 3.17  |  Дата: 2026-11-24
+#  Версия: 3.20  |  Дата: 2026-12-20
 #  NAT:  MASQUERADE через iptables
 #  WG:   порт 56001 (не конфликтует с существующим WG на 51820)
 #  DTLS: порт 56000
 # ==============================================================================
 set -euo pipefail
 
-readonly SCRIPT_VERSION="3.17"
+readonly SCRIPT_VERSION="3.20"
 readonly WDTT_DEPLOY_CONTRACT_VERSION="1"
-readonly WDTT_SERVER_VERSION="22"
+readonly WDTT_SERVER_VERSION="23"
 readonly WDTT_SERVER_BINARY_PATH="/usr/local/bin/wdtt-server"
 readonly WDTT_SYSTEMD_UNIT_PATH="/etc/systemd/system/wdtt.service"
 readonly WDTT_ANDROID_DEPLOY_MARKER="Managed by WDTT Plus Android deploy"
@@ -199,6 +199,7 @@ install_prerequisites() {
 }
 
 require_runtime_tools() {
+    command -v sync >/dev/null 2>&1 || die "Команда sync не найдена. Нужен пакет coreutils."
     command -v ip >/dev/null 2>&1 || die "Команда ip не найдена. Установите iproute2/iproute."
     command -v systemctl >/dev/null 2>&1 || die "systemctl не найден. Нужен VPS с systemd."
 }
@@ -692,9 +693,13 @@ WDTTSVC
 secure_wdtt_service() {
     local replacement
     replacement=$(mktemp "$(dirname "$WDTT_SYSTEMD_UNIT_PATH")/.wdtt-unit.XXXXXX")
-    python3 - "$WDTT_SYSTEMD_UNIT_PATH" "$replacement" "${WDTT_SERVICE_BASELINE:-}" "${WDTT_EXPECTED_UNIT:-}" <<'WDTT_SAFE_UNIT'
+    if ! {
+    if [ -x "${WDTT_OPERATION_TOOL:-/var/lib/wdtt-server-installer/update-runtime/runtime}" ]; then
+        "${WDTT_OPERATION_TOOL:-/var/lib/wdtt-server-installer/update-runtime/runtime}" util unit "$WDTT_SYSTEMD_UNIT_PATH" "$replacement" "${WDTT_SERVICE_BASELINE:-}" "${WDTT_EXPECTED_UNIT:-}" "${WDTT_APPLY_INSTALL_SETTINGS:-0}" "${WDTT_DTLS_PORT:-}" "${WDTT_WG_PORT:-}"
+    else
+    python3 - "$WDTT_SYSTEMD_UNIT_PATH" "$replacement" "${WDTT_SERVICE_BASELINE:-}" "${WDTT_EXPECTED_UNIT:-}" "${WDTT_APPLY_INSTALL_SETTINGS:-0}" "${WDTT_DTLS_PORT:-}" "${WDTT_WG_PORT:-}" <<'WDTT_SAFE_UNIT'
 import os,re,stat,sys
-source,target,baseline,expected=sys.argv[1:]
+source,target,baseline,expected,apply_settings,dtls_port,wg_port=sys.argv[1:]
 info=os.lstat(source)
 if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>262144: raise ValueError('unsafe unit')
 with open(source,'rb') as file: raw=file.read()
@@ -711,17 +716,38 @@ def permit(protocol,name):
     return re.escape(command).replace('PORT',f'(?P<{name}>[1-9][0-9]{{0,4}})',1).replace('PORT',f'(?P={name})',1)
 old_input=re.escape(prefix)+permit('udp','dtls')+r'\ '+permit('udp','wg')+r'\ '+permit('tcp','ssh')+re.escape(' fi"')
 result=[]
+starts=0
 for line in text.splitlines(keepends=True):
     value=line.rstrip('\r\n')
     if value==link or re.fullmatch(old_input,value): continue
     if value.startswith('ExecStart=/usr/local/bin/wdtt-server ') and not value.endswith('\\') and not re.search(r'(?:^|\s)--?manage-input(?:[=\s]|$)',value):
         line=value+' -manage-input\n'
+    if apply_settings=='1' and value.startswith('ExecStart=/usr/local/bin/wdtt-server '):
+        starts+=1
+        if value.endswith('\\') or not all(p.isdigit() and 1<=int(p)<=65535 for p in (dtls_port,wg_port)) or dtls_port==wg_port:
+            raise ValueError('unsupported service port settings')
+        def listen(match):
+            address=match.group(3)
+            if ':' not in address: raise ValueError('unsupported listen address')
+            host,port=address.rsplit(':',1)
+            if not port.isdigit(): raise ValueError('unsupported listen port')
+            return match.group(1)+match.group(2)+host+':'+dtls_port+match.group(2)
+        line,n=re.subn(r'(?<!\S)(--?listen(?:=|\s+))(["\x27]?)([^\s"\x27]+)\2',listen,line)
+        line,m=re.subn(r'(?<!\S)(--?wg-port(?:=|\s+))(["\x27]?)[0-9]+\2',lambda x:x.group(1)+x.group(2)+wg_port+x.group(2),line)
+        if n!=1 or m!=1: raise ValueError('ambiguous service port settings')
     result.append(line)
+if apply_settings=='1' and starts!=1: raise ValueError('ambiguous service start command')
 data=''.join(result).encode('utf-8')
 with open(target,'wb') as file: file.write(data);file.flush();os.fsync(file.fileno())
 if expected:
     with open(expected,'xb') as file: file.write(data);file.flush();os.fsync(file.fileno())
 WDTT_SAFE_UNIT
+    fi
+    }
+    then
+        rm -f -- "$replacement"
+        return 1
+    fi
     chmod --reference="$WDTT_SYSTEMD_UNIT_PATH" "$replacement"
     mv -f -- "$replacement" "$WDTT_SYSTEMD_UNIT_PATH"
     systemctl daemon-reload
@@ -732,6 +758,7 @@ WDTT_SAFE_UNIT
 update_preserved_installation() {
     setup_wdtt_binary
     secure_wdtt_service
+    sync_wdtt_payload
     if [ "${WDTT_START_SERVICE:-1}" = 0 ]; then
         ! systemctl is-active --quiet wdtt || die "Служба неожиданно запущена другим процессом"
         echo WDTT_INSTALL_SERVICE=inactive
@@ -742,6 +769,12 @@ update_preserved_installation() {
 }
 
 # ─── Запуск TARVIS ─────────────────────────────────────────────────────────────
+sync_wdtt_payload() {
+    sync -f "$WDTT_SERVER_BINARY_PATH"
+    sync -f "$WDTT_SYSTEMD_UNIT_PATH"
+    sync -f "$WDTT_CONFIG_DIR"
+}
+
 start_wdtt() {
     prog 0.90 "Запуск..."
     echo "🚀 Запуск TARVIS Server..."
@@ -751,6 +784,7 @@ start_wdtt() {
         return 0
     fi
 
+    sync_wdtt_payload
     systemctl restart wdtt
 
     sleep 2

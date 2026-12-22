@@ -24,10 +24,13 @@ public static class ConnectionDiagnostics
             ? state.Slot.Value : selectedSlot;
     }
 
-    public static bool IsCurrent(ServiceSnapshot? state, ProxyCheck? check, long now) =>
+    public static bool IsForConnection(ServiceSnapshot? state, ProxyCheck? check, long now) =>
         state != null && check != null && state.State is "vpn_ready" or "proxy_ready" &&
         state.Generation == check.Generation && state.TransportEpoch == check.TransportEpoch &&
-        check.CheckedAt > 0 && check.CheckedAt <= now + 5 && check.CheckedAt >= now - LifetimeSeconds;
+        check.CheckedAt > 0 && check.CheckedAt <= now + 5;
+
+    public static bool IsCurrent(ServiceSnapshot? state, ProxyCheck? check, long now) =>
+        IsForConnection(state, check, now) && check!.CheckedAt >= now - LifetimeSeconds;
 
     public static bool Successful(IReadOnlyList<ProbeResult> results) => results.Count is > 0 and <= 8 &&
         results.Any(x => x.Protocol is "vpn" or "socks5" or "http" && x.Code == "https_ok") &&

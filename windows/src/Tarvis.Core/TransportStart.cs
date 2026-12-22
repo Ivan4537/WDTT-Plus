@@ -12,7 +12,9 @@ public static class TransportStart
     public static IReadOnlyList<string> Arguments(StartRequest value, uint interfaceV4, uint interfaceV6, string dns, bool checkHashes = false, ProxyNetworkBinding? proxyNetwork = null)
     {
         StartValidation.Validate(value, checkHashes);
-        if (interfaceV4 is 0 or > 0xffffff || interfaceV6 > 0xffffff || !System.Net.IPAddress.TryParse(dns, out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) throw new ArgumentException("Invalid underlay");
+        if (interfaceV4 is 0 or > 0xffffff || interfaceV6 > 0xffffff || !NetworkAccessPolicy.UsableDns(dns) ||
+            System.Net.IPAddress.Parse(dns).AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && interfaceV6 == 0)
+            throw new ArgumentException("Invalid underlay");
         string[] addresses = ProxyNetworking.ListenAddresses(checkHashes || value.Mode == "vpn" ? "device" : value.Options.ProxyAccess, value.ProxyPort, proxyNetwork);
         bool proxyAuth = !checkHashes && value.Mode != "vpn" && value.Options.ProxyAuthentication;
         return ["-startup-config-stdin", "-peer", $"{value.Connection.Host}:{value.Connection.DtlsPort}",

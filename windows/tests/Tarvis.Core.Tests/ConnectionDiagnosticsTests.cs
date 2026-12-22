@@ -112,7 +112,13 @@ public sealed class ConnectionDiagnosticsTests
         var check = new ProxyCheck(4, timestamp, [new("vpn", "https_ok", 1, 200)], 3);
         Assert.Equal(current, ConnectionDiagnostics.IsCurrent(State(), check, 1000));
         string report = DiagnosticReport.Build(State(), check, now: 1000);
-        Assert.Equal(current, report.Contains("HTTPS подтверждён"));
+        Assert.Equal(current, report.Contains("VPN: HTTPS подтверждён"));
+        if (!current && timestamp is > 0 and <= 1000)
+        {
+            Assert.Contains("Предыдущая проверка подключения (устарела", report);
+            Assert.Contains("при предыдущей проверке: HTTPS подтверждён", report);
+            Assert.True(ConnectionDiagnostics.IsForConnection(State(), check, 1000));
+        }
     }
     [Fact]
     public void StateChangesInvalidateAllStagesAndUnknownValuesAreNotCopied()

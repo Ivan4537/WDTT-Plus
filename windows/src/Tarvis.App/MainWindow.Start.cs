@@ -19,7 +19,7 @@ internal sealed partial class MainWindow
         var choices = new StackPanel { Spacing = 12 };
         choices.Children.Add(ActionRow("Есть ссылка или файл", "Вставьте wdtt:// или выданную HTTPS-ссылку. Можно открыть .wdtt или изображение QR-кода.",
             "Импортировать", () => BeginSetupAsync("link")));
-        choices.Children.Add(ActionRow("Есть параметры подключения", "Введите адрес, пароль и VK-хеши, полученные от владельца сервера.",
+        choices.Children.Add(ActionRow("Есть параметры подключения", "Введите адрес и пароль от владельца сервера. В режиме «Без аккаунта» ВК-хеши не нужны.",
             "Ввести вручную", () => BeginSetupAsync("manual")));
         startServerChoice = ActionRow("Есть свой Linux-сервер", "Добавьте доступ к серверу. Затем получите параметры владельца или установите TARVIS.",
             "Добавить сервер", () => BeginSetupAsync("server"));

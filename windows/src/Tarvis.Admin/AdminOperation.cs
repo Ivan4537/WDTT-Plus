@@ -16,6 +16,7 @@ public sealed partial class AdminOperation
     public string Name => Arguments[0];
     private AdminOperation(bool mutating, params string[] arguments) { Mutating = mutating; Arguments = Array.AsReadOnly(arguments); }
     public static AdminOperation List() => new(false, "list");
+    public static AdminOperation Presence() => new(false, "presence");
     // Recovery alone may read an explicitly stopped server. Never retry an
     // ordinary/mutating admin operation offline after a socket error.
     internal AdminOperation ForStoppedServer()

@@ -50,7 +50,7 @@ import (
 )
 
 const (
-	wdttServerVersion     = "22"
+	wdttServerVersion     = "23"
 	wgIfaceName           = "wdtt0"
 	wgServerAddr          = "10.66.66.1"
 	wgServerCIDR          = wgServerAddr + "/24"
@@ -1785,7 +1785,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 
 	// The WRAP identity is selected while DTLS reads its first encrypted packet.
 	// It therefore becomes available only after a successful handshake.
-	identity, ok := wrappedIdentity(clientConn.RemoteAddr())
+	identity, ok := wrappedIdentity(clientConn.RemoteAddr(), clientConn.LocalAddr())
 	if !ok {
 		failures := atomic.AddInt64(&handshakeFailures, 1)
 		if failures <= 5 || failures%100 == 0 {
@@ -2844,7 +2844,7 @@ func (c *wrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		c.key = key
 		c.identity = identity
-		c.sessionKey, c.session = registerWrappedSession(addr, identity)
+		c.sessionKey, c.session = registerWrappedSession(addr, c.inner.LocalAddr(), identity)
 		c.obfsCfg = NewObfsConfig()
 		c.obfsWrite = NewObfsState()
 		atomic.StoreInt32(&c.selected, 1)
@@ -3809,7 +3809,7 @@ func isRelayedDeployAdminCommandAllowed(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "list":
+	case "list", "presence":
 		return len(args) == 1
 	case "details":
 		return len(args) == 3 && args[1] == "--password" && strings.TrimSpace(args[2]) != ""

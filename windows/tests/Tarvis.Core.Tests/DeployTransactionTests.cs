@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text.Json;
 using Tarvis.Admin;
 
 namespace Tarvis.Core.Tests;
@@ -15,7 +16,8 @@ public sealed class DeployTransactionTests
         public string Hash { get; }
         public Host()
         {
-            Paths = new(Path.Combine(Root, "backup"), Path.Combine(Root, "config"), Path.Combine(Root, "binary"), Path.Combine(Root, "unit"), Path.Combine(Root, "lock"), Path.Combine(Root, "ownership"));
+            Paths = new(Path.Combine(Root, "backup"), Path.Combine(Root, "config"), Path.Combine(Root, "binary"), Path.Combine(Root, "unit"), Path.Combine(Root, "lock"), Path.Combine(Root, "ownership"), Path.Combine(Root, "native-operation"));
+            File.WriteAllBytes(Paths.OperationTool, DeployOperation.RuntimeBytes());
             Stage = Directory.CreateDirectory(Path.Combine(Root, "stage")).FullName;
             Directory.CreateDirectory(Paths.Config); Directory.CreateDirectory(Path.Combine(Paths.Config, "copies"));
             File.WriteAllText(Path.Combine(Paths.Config, "passwords.json"), "{\"main_password\":\"synthetic-private-owner\"}");
@@ -29,19 +31,20 @@ public sealed class DeployTransactionTests
             File.WriteAllText(Path.Combine(Root, "active"), "1"); File.WriteAllText(Path.Combine(Root, "enabled"), "1");
             if (OperatingSystem.IsLinux())
             {
+                File.SetUnixFileMode(Paths.OperationTool, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                File.SetUnixFileMode(Path.Combine(Paths.Config, "passwords.json"), UnixFileMode.UserRead | UnixFileMode.UserWrite);
                 File.SetUnixFileMode(Stage, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
                 File.SetUnixFileMode(Paths.Binary, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             }
         }
-        public async Task<(int Code, string Output)> Run(string script)
-        {
-            string prelude = $"ROOT={DeployScripts.Quote(Root)}\n" + """
+        public string Prelude => $"ROOT={DeployScripts.Quote(Root)}\nexport WDTT_OPERATION_TOOL={DeployScripts.Quote(Paths.OperationTool)}\n" + """
+                python3() { echo 'unexpected Python invocation in native deploy fixture' >&2; return 127; }
                 systemctl() {
                   case "$1" in
                     is-active) [ "$(cat "$ROOT/active")" = 1 ] ;;
                     is-enabled) [ "$(cat "$ROOT/enabled")" = 1 ] ;;
                     stop) echo 0 > "$ROOT/active" ;;
-                    start|restart) [ ! -e "$ROOT/start-fail" ] || return 1; echo 1 > "$ROOT/active" ;;
+                    start|restart) [ ! -e "$ROOT/start-fail" ] || return 1; if [ -f "$ROOT/config/passwords.json" ]; then cp "$ROOT/config/passwords.json" "$ROOT/started-database.json"; fi; echo 1 > "$ROOT/active" ;;
                     enable) echo 1 > "$ROOT/enabled" ;;
                     disable) echo 0 > "$ROOT/enabled" ;;
                     daemon-reload) : ;;
@@ -50,10 +53,12 @@ public sealed class DeployTransactionTests
                   esac
                 }
                 """ + "\n";
+        public async Task<(int Code, string Output)> Run(string script)
+        {
             var start = new ProcessStartInfo("/bin/bash") { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
             using var process = Process.Start(start)!;
             var output = process.StandardOutput.ReadToEndAsync(); var error = process.StandardError.ReadToEndAsync();
-            await process.StandardInput.WriteAsync(prelude + script); process.StandardInput.Close();
+            await process.StandardInput.WriteAsync(Prelude + script); process.StandardInput.Close();
             await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
             return (process.ExitCode, await output + await error);
         }
@@ -62,11 +67,174 @@ public sealed class DeployTransactionTests
             var result = await Run(DeployScripts.Inspect(Paths)); Assert.Equal(0, result.Code); return DeployInspection.Parse(result.Output);
         }
         public string Install => "install -m 755 \"$STAGE/server\" \"$BINARY\"\n";
-        public async Task<(int Code, string Output)> Apply(string install, string prefix = "")
+        public async Task<(int Code, string Output)> Apply(string install, string prefix = "", bool botSettings = false)
         {
-            var plan = await Inspect(); return await Run(prefix + DeployScripts.Apply(Attempt, Stage, plan.Fingerprint, Hash, false, Paths, install));
+            var plan = await Inspect(); return await Run(prefix + DeployScripts.Apply(Attempt, Stage, plan.Fingerprint, Hash, false, Paths, install, botSettings: botSettings));
+        }
+        public void BotRequest(string id, string token, bool disable = false)
+        {
+            string path = Path.Combine(Stage, "bot-settings.json");
+            File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(new { admin_id = id, bot_token = token, disable }));
+            if (OperatingSystem.IsLinux()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
         public void Dispose() { Directory.Delete(Root, true); }
+    }
+
+    [LinuxSshFact]
+    public async Task SupervisorRecoversAbandonedWindowsTransactionWithoutClient()
+    {
+        using var host = new Host();
+        string runtime = Path.Combine(host.Root, "operation"), recovery = Path.Combine(host.Root, "recovery.sh"), action = Path.Combine(host.Root, "action.sh");
+        File.WriteAllBytes(runtime, DeployOperation.RuntimeBytes());
+        File.WriteAllBytes(recovery, System.Text.Encoding.UTF8.GetBytes(host.Prelude + System.Text.Encoding.UTF8.GetString(DeployOperation.Recovery(host.Attempt, host.Paths))));
+        var plan = await host.Inspect();
+        File.WriteAllText(action, host.Prelude + DeployScripts.Apply(host.Attempt, host.Stage, plan.Fingerprint, host.Hash, false, host.Paths, host.Install));
+        if (OperatingSystem.IsLinux())
+            foreach (string path in new[] { runtime, recovery, action }) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        if (OperatingSystem.IsLinux()) File.SetUnixFileMode(runtime, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        string command = $"{DeployScripts.Quote(runtime)} --test-root {DeployScripts.Quote(host.Root)} ";
+        Assert.Equal(0, (await host.Run(command + $"arm {host.Attempt} {DeployScripts.Quote(recovery)}")).Code);
+        Assert.Equal(0, (await host.Run(command + $"step {host.Attempt} {DeployScripts.Quote(action)}")).Code);
+        string state = Path.Combine(host.Root, "var/lib/wdtt-server-installer/update-runtime", host.Attempt, "state.json");
+        var document = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(state))!;
+        document["heartbeat"] = 0;
+        string expired = state + ".fixture-expired";
+        File.WriteAllText(expired, document.ToJsonString());
+        if (OperatingSystem.IsLinux()) File.SetUnixFileMode(expired, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.Move(expired, state, true);
+        // No recovery API is called: the independent guardian must do the work.
+        DateTime deadline = DateTime.UtcNow.AddSeconds(12);
+        while (Directory.Exists(host.Paths.Backup) && DateTime.UtcNow < deadline) await Task.Delay(50);
+        Assert.False(Directory.Exists(host.Paths.Backup));
+        Assert.Contains("echo 19", File.ReadAllText(host.Paths.Binary));
+        Assert.Equal("synthetic-key", File.ReadAllText(Path.Combine(host.Paths.Config, "wg-keys.dat")));
+        Assert.Equal("1", File.ReadAllText(Path.Combine(host.Root, "active")).Trim());
+    }
+
+    private const string BotDatabase = """
+        {"main_password":"synthetic-private-owner","admin_id":"123","bot_token":"111:old_token","passwords":{"client":{"expires_at":42,"down_bytes":12345,"up_bytes":987}},"devices":{"device":"10.66.66.2"},"owner_vk_hash":"synthetic_hash","dns":"9.9.9.9","default_ports":"59980,59981,9000","unknown":{"keep":[1,2,3]}}
+        """;
+
+    [LinuxSshFact]
+    public async Task ExplicitBotDisableClearsOnlyCredentialsBeforeStartAndCanRollBack()
+    {
+        using var host = new Host(); string path = Path.Combine(host.Paths.Config, "passwords.json");
+        File.WriteAllText(path, BotDatabase); host.BotRequest("", "", disable: true);
+        var result = await host.Apply(host.Install, botSettings: true); Assert.True(result.Code == 0, result.Output);
+        using var actual = JsonDocument.Parse(File.ReadAllText(path)); using var old = JsonDocument.Parse(BotDatabase);
+        foreach (var field in old.RootElement.EnumerateObject())
+        {
+            if (field.Name is "admin_id" or "bot_token") Assert.Equal("", actual.RootElement.GetProperty(field.Name).GetString());
+            else Assert.True(JsonElement.DeepEquals(field.Value, actual.RootElement.GetProperty(field.Name)), field.Name);
+        }
+        using var started = JsonDocument.Parse(File.ReadAllText(Path.Combine(host.Root, "started-database.json")));
+        Assert.Equal("", started.RootElement.GetProperty("bot_token").GetString());
+        Assert.Equal("synthetic-key", File.ReadAllText(Path.Combine(host.Paths.Config, "wg-keys.dat")));
+        Assert.DoesNotContain("old_token", result.Output);
+        Assert.Equal(0, (await host.Run(DeployScripts.Recovery(host.Attempt, false, host.Paths))).Code);
+        Assert.Equal(BotDatabase, File.ReadAllText(path));
+    }
+
+    [LinuxSshTheory] [InlineData(false)] [InlineData(true)]
+    public async Task DataOnlyRestoreKeepsClientsAndAppliesOrRetainsBot(bool blank)
+    {
+        using var host = new Host();
+        File.Delete(host.Paths.Unit); File.Delete(host.Paths.Binary);
+        File.WriteAllText(Path.Combine(host.Root, "active"), "0"); File.WriteAllText(Path.Combine(host.Root, "enabled"), "0");
+        File.WriteAllText(Path.Combine(host.Paths.Config, "passwords.json"), BotDatabase);
+        File.WriteAllText(Path.Combine(host.Paths.Config, ".android-deploy-preserved"), "Preserved by WDTT Plus Android deploy\n");
+        if (OperatingSystem.IsLinux())
+        {
+            File.SetUnixFileMode(host.Paths.Config, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            foreach (string file in new[] { "passwords.json", "wg-keys.dat" }) File.SetUnixFileMode(Path.Combine(host.Paths.Config, file), UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        host.BotRequest(blank ? "" : "987", blank ? "" : "222:new_token");
+        Assert.Equal("preserved", (await host.Inspect()).Owner);
+        string install = host.Install + "printf '# Managed by WDTT Plus Android deploy\\n# WDTT deploy compatibility: 1\\nExecStart=/usr/local/bin/wdtt-server -config-dir /etc/wdtt\\n' > \"$UNIT\"\n[ \"$DTLS:$WG\" = 59980:59981 ]\n";
+        var result = await host.Apply(install, botSettings: true); Assert.True(result.Code == 0, result.Output);
+        using var actual = JsonDocument.Parse(File.ReadAllText(Path.Combine(host.Paths.Config, "passwords.json")));
+        using var old = JsonDocument.Parse(BotDatabase);
+        Assert.True(JsonElement.DeepEquals(old.RootElement.GetProperty("passwords"), actual.RootElement.GetProperty("passwords")));
+        Assert.Equal(blank ? "111:old_token" : "222:new_token", actual.RootElement.GetProperty("bot_token").GetString());
+        Assert.Equal("synthetic-key", File.ReadAllText(Path.Combine(host.Paths.Config, "wg-keys.dat")));
+        Assert.Equal(0, (await host.Run(DeployScripts.Recovery(host.Attempt, false, host.Paths))).Code);
+        Assert.Equal(BotDatabase, File.ReadAllText(Path.Combine(host.Paths.Config, "passwords.json")));
+        Assert.Equal("preserved", (await host.Inspect()).Owner);
+    }
+
+    [LinuxSshTheory] [InlineData(false)] [InlineData(true)]
+    public async Task BotUpdatePreservesAllOtherConfigurationAndSupportsFullRollback(bool blank)
+    {
+        using var host = new Host(); string path = Path.Combine(host.Paths.Config, "passwords.json");
+        File.WriteAllText(path, BotDatabase);
+        // A nested file with the same name must not escape the preservation check.
+        File.WriteAllText(Path.Combine(host.Paths.Config, "copies", "passwords.json"), "nested-retained-file");
+        host.BotRequest(blank ? "" : "987", blank ? "" : "222:new_token");
+        var result = await host.Apply(host.Install, botSettings: true);
+        Assert.True(result.Code == 0, result.Output);
+        using var actual = JsonDocument.Parse(File.ReadAllText(path));
+        using var original = JsonDocument.Parse(BotDatabase);
+        foreach (var field in original.RootElement.EnumerateObject())
+        {
+            if (!blank && field.Name is "admin_id" or "bot_token") continue;
+            Assert.True(JsonElement.DeepEquals(field.Value, actual.RootElement.GetProperty(field.Name)), field.Name);
+        }
+        Assert.Equal(blank ? "123" : "987", actual.RootElement.GetProperty("admin_id").GetString());
+        Assert.Equal(blank ? "111:old_token" : "222:new_token", actual.RootElement.GetProperty("bot_token").GetString());
+        if (blank) Assert.Equal(BotDatabase, File.ReadAllText(path));
+        else if (OperatingSystem.IsLinux()) Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+        Assert.Equal("synthetic-key", File.ReadAllText(Path.Combine(host.Paths.Config, "wg-keys.dat")));
+        Assert.Equal("synthetic-outbound", File.ReadAllText(Path.Combine(host.Paths.Config, "outbound-profile.env")));
+        Assert.Equal("nested-retained-file", File.ReadAllText(Path.Combine(host.Paths.Config, "copies", "passwords.json")));
+        Assert.DoesNotContain("new_token", result.Output);
+        Assert.Equal(0, (await host.Run(DeployScripts.Recovery(host.Attempt, false, host.Paths))).Code);
+        Assert.Equal(BotDatabase, File.ReadAllText(path));
+    }
+    [LinuxSshTheory]
+    [InlineData("partial")] [InlineData("start")] [InlineData("database")] [InlineData("nested")]
+    public async Task BotFailureRestoresDatabaseAndKeysWithoutLeakingToken(string failure)
+    {
+        using var host = new Host(); string path = Path.Combine(host.Paths.Config, "passwords.json");
+        File.WriteAllText(path, BotDatabase);
+        File.WriteAllText(Path.Combine(host.Paths.Config, "copies", "passwords.json"), "original");
+        host.BotRequest("987", failure == "partial" ? "" : "222:new_token");
+        string install = host.Install;
+        if (failure == "database") install += "printf '{}' > \"$CONFIG/passwords.json\"\n";
+        if (failure == "nested") install += "printf changed > \"$CONFIG/copies/passwords.json\"\n";
+        if (failure == "start") File.WriteAllText(Path.Combine(host.Root, "start-fail"), "1");
+        var result = await host.Apply(install, botSettings: true);
+        Assert.NotEqual(0, result.Code);
+        Assert.Equal(BotDatabase, File.ReadAllText(path));
+        Assert.Equal("synthetic-key", File.ReadAllText(Path.Combine(host.Paths.Config, "wg-keys.dat")));
+        Assert.Equal("original", File.ReadAllText(Path.Combine(host.Paths.Config, "copies", "passwords.json")));
+        Assert.DoesNotContain("new_token", result.Output); Assert.DoesNotContain("old_token", result.Output);
+    }
+    [LinuxSshTheory] [InlineData(false)] [InlineData(true)]
+    public async Task FreshInstallOrReinstallAppliesBotSettingsBeforeServiceStart(bool reinstall)
+    {
+        using var host = new Host();
+        string install = host.Install + "mkdir -p \"$CONFIG\"; printf '{\"main_password\":\"synthetic-private-owner\",\"passwords\":{},\"devices\":{}}' > \"$CONFIG/passwords.json\"\nprintf '# Managed by WDTT Plus Android deploy\\n# WDTT deploy compatibility: 1\\nExecStart=/usr/local/bin/wdtt-server -config-dir /etc/wdtt\\n' > \"$UNIT\"\n";
+        if (reinstall)
+        {
+            File.WriteAllText(Path.Combine(host.Paths.Config, "passwords.json"), BotDatabase);
+            host.BotRequest("", ""); // Empty fields must retain the old bot even on reset.
+        }
+        else
+        {
+            Directory.Delete(host.Paths.Config, true); File.Delete(host.Paths.Binary); File.Delete(host.Paths.Unit);
+            File.WriteAllText(Path.Combine(host.Root, "active"), "0"); File.WriteAllText(Path.Combine(host.Root, "enabled"), "0");
+            host.BotRequest("987", "222:new_token");
+        }
+        var plan = await host.Inspect();
+        var result = await host.Run(DeployScripts.Apply(host.Attempt, host.Stage, plan.Fingerprint, host.Hash, !reinstall,
+            host.Paths, install, reinstall: reinstall, botSettings: true));
+        Assert.True(result.Code == 0, result.Output);
+        using var actual = JsonDocument.Parse(File.ReadAllText(Path.Combine(host.Paths.Config, "passwords.json")));
+        Assert.Equal(reinstall ? "123" : "987", actual.RootElement.GetProperty("admin_id").GetString());
+        Assert.Equal(reinstall ? "111:old_token" : "222:new_token", actual.RootElement.GetProperty("bot_token").GetString());
+        using var atStart = JsonDocument.Parse(File.ReadAllText(Path.Combine(host.Root, "started-database.json")));
+        Assert.Equal(reinstall ? "111:old_token" : "222:new_token", atStart.RootElement.GetProperty("bot_token").GetString());
+        Assert.Equal(0, (await host.Run(DeployScripts.Recovery(host.Attempt, false, host.Paths))).Code);
     }
     [LinuxSshTheory] [InlineData(false)] [InlineData(true)]
     public async Task HardLinkedServerBinaryHasReadableReadOnlyRefusal(bool restore)
@@ -309,6 +477,21 @@ public sealed class DeployTransactionTests
         Assert.Contains("custom-preserved-settings", File.ReadAllText(host.Paths.Unit));
         Assert.Equal("synthetic-key", File.ReadAllText(Path.Combine(host.Paths.Config, "wg-keys.dat")));
         Assert.True(File.Exists(Path.Combine(host.Paths.Config, "copies", "custom.dat")));
+    }
+    [LinuxSshFact] public async Task SnapshotFlushFailureRestoresServiceBeforeReplacingPayload()
+    {
+        using var host = new Host();
+        string prefix = """
+            sync() {
+              if [ -f "$ROOT/backup/state" ] && [ "$(cat "$ROOT/backup/state")" = prepared ]; then return 7; fi
+              command sync "$@"
+            }
+            """ + "\n";
+        var result = await host.Apply(host.Install, prefix);
+        Assert.NotEqual(0, result.Code);
+        Assert.Contains("echo 19", File.ReadAllText(host.Paths.Binary));
+        Assert.Equal("1", File.ReadAllText(Path.Combine(host.Root, "active")).Trim());
+        Assert.Equal("synthetic-key", File.ReadAllText(Path.Combine(host.Paths.Config, "wg-keys.dat")));
     }
     [LinuxSshFact] public async Task InterruptedProcessLeavesVerifiedRecoverableJournal()
     {

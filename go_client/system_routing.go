@@ -133,8 +133,9 @@ func mobileHostRoutes(prefixes []netip.Prefix, dns []netip.Addr) []netip.Prefix 
 
 // Domains are resolved on the physical-interface resolver before changing routes.
 // Like Android's address routing, this is a connection-time IPv4 snapshot.
-// A failed exact-domain resolution aborts startup rather than routing it silently.
-func systemRoutePrefixes(ctx context.Context, value *systemRouting, dns []netip.Addr, resolve func(context.Context, string) ([]netip.Addr, error)) ([]netip.Prefix, error) {
+// Only confirmed DNS NODATA can be skipped, with a diagnostic. DNS failures
+// abort before routes/filters change; an empty effective list is never /0.
+func systemRoutePrefixes(ctx context.Context, value *systemRouting, dns []netip.Addr, resolve func(context.Context, string) ([]netip.Addr, error), reports ...func(routingDiagnostic)) ([]netip.Prefix, error) {
 	if err := validateSystemRouting(value); err != nil {
 		return nil, err
 	}
@@ -154,48 +155,75 @@ func systemRoutePrefixes(ctx context.Context, value *systemRouting, dns []netip.
 	}
 	deadline, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var mutex sync.Mutex
-	var failure error
+	type resolution struct {
+		addresses []netip.Addr
+		err       error
+	}
+	resolved := make([]resolution, len(domains))
 	var wait sync.WaitGroup
 	sem := make(chan struct{}, 4)
-	for _, domain := range domains {
+	for index, domain := range domains {
 		wait.Add(1)
-		go func(domain string) {
+		go func(index int, domain string) {
 			defer wait.Done()
 			select {
 			case sem <- struct{}{}:
 			case <-deadline.Done():
-				mutex.Lock()
-				failure = errors.New("routing DNS timeout")
-				mutex.Unlock()
+				resolved[index].err = deadline.Err()
 				return
 			}
 			defer func() { <-sem }()
-			addresses, err := resolve(deadline, domain)
-			mutex.Lock()
-			defer mutex.Unlock()
-			count := 0
-			for _, ip := range addresses {
+			resolved[index].addresses, resolved[index].err = resolve(deadline, domain)
+		}(index, domain)
+	}
+	wait.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	emit := func(event routingDiagnostic) {
+		for _, report := range reports {
+			if report != nil {
+				report(event)
+			}
+		}
+	}
+	var failure *routingFailure
+	skipped := 0
+	unique := make(map[netip.Addr]bool)
+	for index, domain := range domains {
+		result := resolved[index]
+		code, count := "ok", 0
+		switch {
+		case errors.Is(result.err, errRoutingNoIPv4):
+			code = "no_ipv4"
+			skipped++
+		case result.err != nil:
+			code = routingFailureCode(result.err)
+		case len(result.addresses) > 64:
+			code, count = "address_limit", len(result.addresses)
+		default:
+			for _, ip := range result.addresses {
 				if ip.Is4() && ip.IsGlobalUnicast() && !ip.IsLoopback() {
 					selected.Add(ip)
+					unique[ip] = true
 					count++
 				}
 			}
-			if err != nil || count == 0 || len(addresses) > 64 {
-				failure = errors.New("routing domain unavailable")
+			if count == 0 {
+				code = "dns_error" // An unclassified empty response is not proof of NODATA.
 			}
-		}(domain)
-	}
-	wait.Wait()
-	if failure != nil {
-		return nil, failure
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+		}
+		emit(routingDiagnostic{Code: code, Domain: domain, Addresses: count})
+		if code != "ok" && code != "no_ipv4" && failure == nil {
+			failure = &routingFailure{Code: code, Domain: domain, Count: count}
+		}
 	}
 	set, err := selected.IPSet()
 	if err != nil {
 		return nil, err
+	}
+	if failure == nil && len(set.Prefixes()) == 0 {
+		failure = &routingFailure{Code: "empty_rules"}
 	}
 	var result netipx.IPSetBuilder
 	if value.Mode == "exclude" {
@@ -213,8 +241,12 @@ func systemRoutePrefixes(ctx context.Context, value *systemRouting, dns []netip.
 		return nil, err
 	}
 	prefixes := set.Prefixes()
+	emit(routingDiagnostic{Code: "plan", Rules: len(value.Rules), Domains: len(domains), Addresses: len(unique), Routes: len(prefixes), Skipped: skipped})
+	if failure != nil {
+		return nil, failure
+	}
 	if len(prefixes) > 4096 {
-		return nil, errors.New("too many effective routes")
+		return nil, &routingFailure{Code: "route_limit", Count: len(prefixes)}
 	}
 	return prefixes, nil
 }

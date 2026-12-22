@@ -5,6 +5,16 @@ namespace Tarvis.Core.Tests;
 
 public sealed class DiagnosticReportTests
 {
+    [Fact] public void HistoricalResultsCannotBeAttributedToAnotherConnection()
+    {
+        var state = new ServiceSnapshot("vpn_ready", 0, 3, "vpn", "Ethernet", [], VpnInterfaceIndex: 12, TransportEpoch: 5);
+        var previous = new ProxyCheck(3, 1000, [new("dns", "dns_failed", 20), new("vpn", "not_checked", 0)], 5);
+        string report = DiagnosticReport.Build(state, previous, now: 1200);
+        Assert.Contains("устарела; не подтверждает текущее состояние", report);
+        Assert.Contains("DNS Windows: при предыдущей проверке: не удалось разрешить имя сайта", report);
+        Assert.DoesNotContain("Предыдущая проверка", DiagnosticReport.Build(state with { Generation = 4 }, previous, now: 1200));
+        Assert.DoesNotContain("Предыдущая проверка", DiagnosticReport.Build(state with { TransportEpoch = 6 }, previous, now: 1200));
+    }
     [Fact] public void ReadyAdapterIsNotPresentedAsAnIndependentDnsOrTrafficCheck()
     {
         var ready = new ServiceSnapshot("vpn_ready", 0, 3, "vpn", "Ethernet", [], VpnInterfaceIndex: 12);

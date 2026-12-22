@@ -81,7 +81,7 @@ public sealed class AdminOwnerProfile
             .Concat(Hashes.Split(',')).Concat(SecondaryHash.Split(',')));
         return AdminPresentation.CleanLines(redactor,
             $"Будет заменено подключение профиля {slot + 1}: «{profile.DisplayName}».\nСервер: {c.Host}; DTLS: {c.DtlsPort}; WG: {c.WgPort}; локальный порт: {c.LocalPort}.\nПароль: главный пароль владельца (скрыт).\nVK-хеши: {(hashSet == "main" ? "основной" : "резервный")} набор, {c.Hashes.Split(',', StringSplitOptions.RemoveEmptyEntries).Length} шт.\nПотоки: сохранено на сервере {Workers}; выбрано для Windows {profile.Workers}.\nTURN TCP/TLS: {(profile.StreamOnly ? "приоритет" : "автоматический выбор")}; SNI: {profile.Sni}.\nDNS: {(profile.Routing.Dns.Length == 0 ? "из профиля WireGuard" : profile.Routing.Dns)}.\nSSH-доступ, режим VPN/прокси, локальные правила маршрутизации и параметры прокси сохраняются.\nDNS Windows в VPN защищён независимо от Android-параметра No DNS.\nВторой набор хешей остаётся на сервере; автоматическое переключение между наборами здесь не включается.\nДействующее подключение продолжит работу. Новые параметры используются после ручного переподключения." +
-            (c.Hashes.Length == 0 ? "\nПеред подключением добавьте VK-хеши." : ""));
+            (c.Hashes.Length == 0 ? "\nВ режиме «Без аккаунта» ВК-хеши не нужны. Для других режимов добавьте свои ВК-хеши." : ""));
     }
     public override string ToString() => "AdminOwnerProfile [protected]";
 }

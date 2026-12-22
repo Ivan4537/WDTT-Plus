@@ -105,6 +105,18 @@ public sealed class AdminTests : IDisposable
         Assert.Equal(2, transport.Calls.Count);
         Assert.Equal(new[] { action, "--password", ClientPassword }, transport.Calls[1].Arguments);
     }
+
+    [Theory]
+    [InlineData("@Иван_1-# [дом] * `a` \\ &<>")]
+    [InlineData("-")]
+    public async Task RenameKeepsClientLabelAndPasswordAsSeparateArguments(string label)
+    {
+        Populate();
+        var transport = new Transport { Reply = op => op.Name == "list" ? Response(Client()) : Encoding.UTF8.GetBytes("{\"ok\":true}") };
+        Assert.Equal(0, (await Run(transport, ["server", "1", "rename", "Дом", label, "--confirm"])).Code);
+        Assert.Equal(2, transport.Calls.Count);
+        Assert.Equal(new[] { "set-label", "--password", ClientPassword, "--label", label }, transport.Calls[1].Arguments);
+    }
     [Fact]
     public async Task AmbiguousMutationIsNotRetriedAndUsesDistinctExitCode()
     {

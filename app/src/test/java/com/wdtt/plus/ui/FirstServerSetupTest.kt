@@ -5,6 +5,15 @@ import org.junit.Test
 import com.wdtt.plus.shouldPrepareInitialServerTunnel
 
 class FirstServerSetupTest {
+    @Test fun `bot disable is an explicit one operation request and never a default`() {
+        assertFalse(ServerSetupDraft().disableBot)
+        val draft = ServerSetupDraft(host = "203.0.113.42", sshPassword = "fixture-ssh", mainPassword = "fixture-owner", disableBot = true)
+        assertNull(draft.settingsIssue())
+        assertTrue(draft.request().disableBot)
+        assertEquals("", draft.request().adminId)
+        assertEquals("", draft.request().botToken)
+        assertNotNull(draft.copy(adminId = "123", botToken = "123:fixture").settingsIssue())
+    }
     private val valid = ServerSetupDraft(host = "203.0.113.42", sshPassword = "vps-secret", mainPassword = "wdtt-secret")
 
     @Test fun `fresh classification requires absence of every installation trace`() {
@@ -51,7 +60,7 @@ class FirstServerSetupTest {
         assertNull(valid.copy(dns1 = "9.9.9.9", dns2 = "", dtlsPort = "60000", wgPort = "60001", localPort = "9100").settingsIssue())
     }
     @Test fun `request uses the confirmed settings and keeps VPS and WDTT passwords separate`() {
-        val request = valid.copy(user = "operator", sshPort = "2222", dtlsPort = "60000", wgPort = "60001", localPort = "9100", dns1 = "9.9.9.9", dns2 = "", adminId = "123", botToken = "token").request()
+        val request = valid.copy(user = "operator", sshPort = "2222", dtlsPort = "60000", wgPort = "60001", localPort = "9100", dns1 = "9.9.9.9", dns2 = "", adminId = "123", botToken = "123:fixture_token").request()
         assertEquals("vps-secret", request.pass)
         assertEquals("wdtt-secret", request.mainPass)
         assertEquals("operator", request.user)
@@ -62,7 +71,7 @@ class FirstServerSetupTest {
         assertEquals("9.9.9.9", request.dns1)
         assertEquals("", request.dns2)
         assertEquals("123", request.adminId)
-        assertEquals("token", request.botToken)
+        assertEquals("123:fixture_token", request.botToken)
         val localOnly = valid.copy(localPort = "9100").request()
         assertEquals(56000, localOnly.dtlsPort)
         assertEquals(56001, localOnly.wgPort)

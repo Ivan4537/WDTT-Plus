@@ -41,26 +41,30 @@ open class VkAuthorizedService : Service() {
             val task = scope.launch(start = CoroutineStart.LAZY) {
                 try {
                 val result = try {
-                    val runtime = VkAuthorizedRuntime.get(this@VkAuthorizedService, profile)
-                    val sameOwner = runtime.snapshot().optString("owner") == owner
-                    if (!sameOwner) {
-                        if (operation == "state") JSONObject().put("owner", owner).put("uid", 0)
-                            .put("name", "").put("status", "LOGIN_REQUIRED")
-                        else throw VkAuthorizedFailure("LOGIN_REQUIRED")
+                    if (operation == "login_diagnostic") {
+                        VkAuthorizedRuntime.readLoginDiagnostic(this@VkAuthorizedService, profile, owner)
                     } else {
-                        if (operation in setOf("state", "preview", "check_batch")) runtime.observeCheckEpoch(msg.data.getString("check_epoch").orEmpty())
-                        val args = JSONObject(raw)
-                        when (operation) {
-                            "state" -> runtime.snapshot()
-                            "preview" -> runtime.preview(args.getString("hash"), msg.data.getString("check_epoch").orEmpty())
-                            "check_batch" -> runtime.checkHashes(VkAuthorizedProtocol.links(args.getJSONArray("hashes")), msg.data.getString("check_epoch").orEmpty()) { progress ->
-                                runCatching { reply.send(Message.obtain().apply {
-                                    data = Bundle().apply { putString("nonce", nonce); putString("result", JSONObject(progress.toString()).put("progress", true).toString()) }
-                                }) }
+                        val runtime = VkAuthorizedRuntime.get(this@VkAuthorizedService, profile)
+                        val sameOwner = runtime.snapshot().optString("owner") == owner
+                        if (!sameOwner) {
+                            if (operation == "state") JSONObject().put("owner", owner).put("uid", 0)
+                                .put("name", "").put("status", "LOGIN_REQUIRED")
+                            else throw VkAuthorizedFailure("LOGIN_REQUIRED")
+                        } else {
+                            if (operation in setOf("state", "preview", "check_batch")) runtime.observeCheckEpoch(msg.data.getString("check_epoch").orEmpty())
+                            val args = JSONObject(raw)
+                            when (operation) {
+                                "state" -> runtime.snapshot()
+                                "preview" -> runtime.preview(args.getString("hash"), msg.data.getString("check_epoch").orEmpty())
+                                "check_batch" -> runtime.checkHashes(VkAuthorizedProtocol.links(args.getJSONArray("hashes")), msg.data.getString("check_epoch").orEmpty()) { progress ->
+                                    runCatching { reply.send(Message.obtain().apply {
+                                        data = Bundle().apply { putString("nonce", nonce); putString("result", JSONObject(progress.toString()).put("progress", true).toString()) }
+                                    }) }
+                                }
+                                "credentials" -> runtime.credentials(args.getString("hash"), args.getInt("group"))
+                                "logout" -> { runtime.logout(); runtime.snapshot() }
+                                else -> throw VkAuthorizedFailure("IPC")
                             }
-                            "credentials" -> runtime.credentials(args.getString("hash"), args.getInt("group"))
-                            "logout" -> { runtime.logout(); runtime.snapshot() }
-                            else -> throw VkAuthorizedFailure("IPC")
                         }
                     }
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }

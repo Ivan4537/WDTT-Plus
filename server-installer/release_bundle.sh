@@ -10,6 +10,8 @@ readonly INSTALLER="$SCRIPT_DIR/install.sh"
 readonly CONTRACT="$SCRIPT_DIR/compatibility-contract.env"
 readonly LOCAL_SERVER="$SCRIPT_DIR/wdtt-server"
 readonly LOCAL_SUMS="$SCRIPT_DIR/SHA256SUMS"
+readonly OPERATION_SOURCE="$REPOSITORY_ROOT/app/src/main/assets/server-operation"
+readonly LOCAL_OPERATION="$SCRIPT_DIR/server-operation"
 readonly SERVER_ASSET="$REPOSITORY_ROOT/app/src/main/assets/server"
 readonly APK_DIR="$REPOSITORY_ROOT/app/build/outputs/apk/release/named"
 readonly OUTPUTS_ROOT="$REPOSITORY_ROOT/app/build/outputs"
@@ -140,6 +142,9 @@ build_reference_server() {
 
 verify_source_and_local_files() {
     local reference="$TEMP_ROOT/reference-wdtt-server"
+    local operation_reference="$TEMP_ROOT/reference-server-operation"
+    (cd "$REPOSITORY_ROOT"; env GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$operation_reference" ./server-update)
+    cmp -s "$operation_reference" "$OPERATION_SOURCE" || die "server-operation не соответствует текущим исходникам"
     validate_linux_server "$SERVER_ASSET"
     validate_linux_server "$LOCAL_SERVER"
     build_reference_server "$reference"
@@ -148,6 +153,8 @@ verify_source_and_local_files() {
     cmp -s "$reference" "$LOCAL_SERVER" ||
         die "server-installer/wdtt-server не совпадает с текущими исходниками и Android-деплоем"
     require_regular_file "$LOCAL_SUMS"
+    require_regular_file "$LOCAL_OPERATION"
+    cmp -s "$OPERATION_SOURCE" "$LOCAL_OPERATION" || die "server-operation не соответствует исходникам"
     (
         cd "$SCRIPT_DIR"
         sha256sum -c SHA256SUMS >/dev/null
@@ -198,6 +205,7 @@ verify_archive() {
         "$BUNDLE_NAME/" \
         "$BUNDLE_NAME/SHA256SUMS" \
         "$BUNDLE_NAME/install.sh" \
+        "$BUNDLE_NAME/server-operation" \
         "$BUNDLE_NAME/wdtt-server")"
     [[ "$members" == "$expected_members" ]] ||
         die "архив содержит неожиданные пути или неполный комплект"
@@ -209,15 +217,19 @@ verify_archive() {
     [[ -d "$extracted" && ! -L "$extracted" ]] || die "архив не создал ожидаемый каталог"
     [[ "$(stat -c '%a' "$extracted")" == "755" ]] || die "у каталога архива неверные права"
     require_regular_file "$extracted/install.sh"
+    require_regular_file "$extracted/server-operation"
     require_regular_file "$extracted/wdtt-server"
     require_regular_file "$extracted/SHA256SUMS"
     [[ "$(stat -c '%a' "$extracted/install.sh")" == "755" ]] ||
         die "у install.sh в архиве должны быть права 755"
+    [[ "$(stat -c '%a' "$extracted/server-operation")" == "755" ]] ||
+        die "у server-operation в архиве должны быть права 755"
     [[ "$(stat -c '%a' "$extracted/wdtt-server")" == "755" ]] ||
         die "у wdtt-server в архиве должны быть права 755"
     [[ "$(stat -c '%a' "$extracted/SHA256SUMS")" == "644" ]] ||
         die "у SHA256SUMS в архиве должны быть права 644"
     cmp -s "$INSTALLER" "$extracted/install.sh" || die "в архив попал другой install.sh"
+    cmp -s "$OPERATION_SOURCE" "$extracted/server-operation" || die "в архив попал другой server-operation"
     cmp -s "$LOCAL_SERVER" "$extracted/wdtt-server" || die "в архив попал другой wdtt-server"
     cmp -s "$LOCAL_SUMS" "$extracted/SHA256SUMS" || die "в архив попал другой SHA256SUMS"
     (
@@ -241,6 +253,8 @@ verify_apks() {
         cmp -s "$LOCAL_SERVER" "$extracted_server" ||
             die "сервер в APK $abi не совпадает со standalone-комплектом"
         validate_linux_server "$extracted_server"
+        unzip -p "$apk" assets/server-operation | cmp -s "$OPERATION_SOURCE" - ||
+            die "защита обновления внутри APK $abi не совпадает с исходниками"
         if unzip -Z1 "$apk" | grep -Eq '(^|/)server-installer(\.sh|/|$)'; then
             die "standalone-установщик ошибочно попал внутрь APK $abi"
         fi
@@ -261,12 +275,14 @@ verify_release_set() {
 write_local_standalone_files() {
     local pending_server="$SCRIPT_DIR/.wdtt-server.new.$$"
     local pending_sums="$SCRIPT_DIR/.SHA256SUMS.new.$$"
+    (cd "$REPOSITORY_ROOT"; env GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$OPERATION_SOURCE" ./server-update)
     install -m 0755 "$SERVER_ASSET" "$pending_server"
     cmp -s "$SERVER_ASSET" "$pending_server" || die "не удалось проверить копию серверного бинарника"
     mv -f "$pending_server" "$LOCAL_SERVER"
+    install -m 0755 "$OPERATION_SOURCE" "$LOCAL_OPERATION"
     (
         cd "$SCRIPT_DIR"
-        sha256sum install.sh wdtt-server >"$pending_sums"
+        sha256sum install.sh server-operation wdtt-server >"$pending_sums"
     )
     chmod 0644 "$pending_sums"
     mv -f "$pending_sums" "$LOCAL_SUMS"
@@ -282,6 +298,7 @@ create_archive() {
     [[ "$epoch" =~ ^[0-9]+$ ]] || die "SOURCE_DATE_EPOCH должен быть Unix-временем"
     install -d -m 0755 "$bundle_dir"
     install -m 0755 "$INSTALLER" "$bundle_dir/install.sh"
+    install -m 0755 "$OPERATION_SOURCE" "$bundle_dir/server-operation"
     install -m 0755 "$LOCAL_SERVER" "$bundle_dir/wdtt-server"
     install -m 0644 "$LOCAL_SUMS" "$bundle_dir/SHA256SUMS"
     (

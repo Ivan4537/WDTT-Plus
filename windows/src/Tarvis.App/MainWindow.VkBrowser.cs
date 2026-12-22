@@ -51,6 +51,10 @@ internal sealed partial class MainWindow
     }
     private async Task ShowVkLoginAsync(VkAccountRuntime actor, int slot, string scope, bool refresh = false, bool challenge = false)
     {
+        if (!challenge && VkAccountPolicy.LoginRetryIssue(actor.View.Status, actor.View.PauseUntil, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) is { } pause)
+            throw new VkAccountException(pause, localGate: true);
+        bool freshToken = refresh || actor.View.Uid > 0 && actor.View.AccessIssue.Length > 0 ||
+            VkAccountPolicy.AccountBlocks.Contains(actor.View.Status) || VkAccountPolicy.AccountRecoveryRequired(actor.View.Status);
         string nonce = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         var environment = await VkEnvironmentAsync(scope);
         var panel = new Grid { RowSpacing = 8, Width = Math.Max(280, Math.Min(820, ((FrameworkElement)Content).XamlRoot.Size.Width - 100)),
@@ -110,7 +114,7 @@ internal sealed partial class MainWindow
             {
                 if (!current() || challenge || !VkAccountPolicy.SessionPage(core.Source) || submitted) return;
                 submitted = true; watchCompletion(); finishing.Visibility = Visibility.Visible; hint.Text = "Завершаем вход в ВК…";
-                try { await core.ExecuteScriptAsync(VkAccountBrowser.SessionScript(nonce, refresh || actor.View.Status == "API_REFRESH_REQUIRED")); }
+                try { await core.ExecuteScriptAsync(VkAccountBrowser.SessionScript(nonce, freshToken)); }
                 catch { if (current()) fail("WEB_RENDER"); }
             }
             // Read the committed DOM without waiting for unrelated page resources.
@@ -171,7 +175,7 @@ internal sealed partial class MainWindow
                 finally { deferral.Complete(); }
             };
             // Capture starts with the official document, not its images/analytics.
-            if (!challenge) await core.AddScriptToExecuteOnDocumentCreatedAsync(VkAccountBrowser.SessionScript(nonce, refresh || actor.View.Status == "API_REFRESH_REQUIRED"));
+            if (!challenge) await core.AddScriptToExecuteOnDocumentCreatedAsync(VkAccountBrowser.SessionScript(nonce, freshToken));
             if (challenge && actor.Challenge is { } verification) await core.AddScriptToExecuteOnDocumentCreatedAsync(BrowserSession.ChallengeScript(verification.Url, nonce));
             if (profiles.Profiles[slot].Options.CaptchaMode == "auto") await core.AddScriptToExecuteOnDocumentCreatedAsync(BrowserInteraction.CheckboxScript);
             if (url.Length > 0) core.Navigate(url);

@@ -11,7 +11,9 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/Ivan4537/WDTT-Plus/issues" />
     <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Ivan4537/WDTT-Plus/releases" />
     <Property Id="ARPCOMMENTS" Value="TARVIS для Windows x64" />
-    <MediaTemplate EmbedCab="yes" />
+    <!-- A shared CAB deduplicates identical app/CLI/service files while preserving
+         their installed paths. Compression is lossless; installed files are unchanged. -->
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" MaximumUncompressedMediaSize="512" />
     <?if $(var.IncludeDesktop) = yes ?>
     <Icon Id="TarvisIcon" SourceFile="$(var.PayloadRoot)\app\Tarvis.ico" />
     <Property Id="ARPPRODUCTICON" Value="TarvisIcon" />

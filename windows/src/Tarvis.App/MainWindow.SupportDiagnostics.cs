@@ -62,6 +62,7 @@ internal sealed partial class MainWindow
         Add("Устройство и Windows", "Логических процессоров", Environment.ProcessorCount);
         Add("Устройство и Windows", "Язык интерфейса", CultureInfo.CurrentUICulture.Name);
         Add("Устройство и Windows", "Сеть доступна Windows", System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable());
+        if (networkReport) data.AddRange(await Task.Run(NetworkAccessDiagnostics.Collect));
         Add("Локальная служба", "Установка назначена другой учётной записи", PipeClient.IsConfiguredForAnotherUser());
         Add("Локальная служба", "Доступ", uiServiceAvailable ? "подтверждён" : LocalServiceAccess.Message(serviceAccessCode));
         if (LocalServiceAccess.KnownCode(serviceAccessCode)) Add("Локальная служба", "Код", serviceAccessCode);

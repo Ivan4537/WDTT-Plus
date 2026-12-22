@@ -146,7 +146,7 @@ public sealed class ConnectionNoticeStateTests
     public void ActiveProgressTracksWaitingAndCaptchaWithoutClaimingReadiness()
     {
         var notices = new ConnectionNoticeState(); notices.Begin("Запускаем подключение…");
-        Assert.Contains("физической сети", notices.Update(Snapshot("waiting_network"))!.Text);
+        Assert.Contains("подключения к провайдеру", notices.Update(Snapshot("waiting_network"))!.Text);
         var challenge = notices.Update(Snapshot("user_interaction_required"))!;
         Assert.Equal("warning", challenge.Level); Assert.Contains("CAPTCHA", challenge.Text);
         Assert.Empty(notices.Update(Snapshot("vpn_ready"))!.Text);

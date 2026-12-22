@@ -41,6 +41,35 @@ class ClientTransferCodecTest {
         assertEquals(source, ClientTransferCodec.decode(ClientTransferCodec.encode(source)))
     }
 
+    @Test
+    fun clientTransfer_preservesPunctuationAndEmojiAtServerLabelLimit() {
+        for (name in listOf("@Иван_1-# [дом] * + `тест` \\", "a".repeat(38) + "🐉", "-")) {
+            val source = ClientTransferPayload(
+                password = "ABCDEFGHJKLMNPQR", label = name, vkHash = "abcdefghijklmnop",
+                expiresAt = 0, deactivated = false, createdAt = 12345
+            )
+            assertEquals(source, ClientTransferCodec.decode(ClientTransferCodec.encode(source)))
+        }
+    }
+
+    @Test
+    fun clientLabelInput_remainsPortableWhenTruncatedAroundEmoji() {
+        for ((input, expected) in listOf(
+            "@Иван_1-# [дом] * + `тест`" to "@Иван_1-# [дом] * + `тест`",
+            ("a".repeat(38) + "🐉z") to ("a".repeat(38) + "🐉"),
+            ("a".repeat(39) + "🐉") to "a".repeat(39),
+            "🐉".repeat(21) to "🐉".repeat(20)
+        )) {
+            val label = limitServerClientLabelInput(input)
+            assertEquals(expected, label)
+            val source = ClientTransferPayload(
+                password = "ABCDEFGHJKLMNPQR", label = label, vkHash = "",
+                expiresAt = 0, deactivated = false, createdAt = 12345
+            )
+            assertEquals(source, ClientTransferCodec.decode(ClientTransferCodec.encode(source)))
+        }
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun clientTransfer_rejectsUnsafePassword() {
         ClientTransferCodec.decode(

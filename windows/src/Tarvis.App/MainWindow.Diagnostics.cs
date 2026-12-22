@@ -14,20 +14,29 @@ internal sealed partial class MainWindow
     private readonly StackPanel diagnosticsTechnical = new() { Spacing = 16 };
     private string? renderedTechnicalReport;
     private ProxyCheck? renderedDiagnosticCheck;
+    private Button? checkedReportButton;
 
     private void BuildDiagnosticsPage()
     {
         AddCard("Подключение сейчас", "Состояние действующего подключения. Настройки выбранного профиля сами по себе не включают VPN.",
             diagnosticsState, diagnosticsConnection,
-            TwoColumns(DiagnosticValue("Физическая сеть", diagnosticsNetwork), DiagnosticValue("Транспорт", diagnosticsTransport)));
+            TwoColumns(DiagnosticValue("Исходная сеть", diagnosticsNetwork), DiagnosticValue("Транспорт", diagnosticsTransport)));
         BuildTrafficCard();
         AddCard("Проверка интернета", "Готовность VPN и доступ в интернет проверяются отдельно.", diagnosticsInternet, ProbeControls(), diagnosticsResults);
         AddCard("Отчёт о подключении", "Для ошибок VPN, прокси, звонков ВК и раздачи. Состояние сети, результат последней проверки и журнал включены автоматически. Можно сохранить и при неудачном подключении.",
+            checkedReportButton = Button("Проверить и сохранить отчёт", SaveCheckedConnectionReportAsync,
+                "Запустить проверку DNS, маршрутов и HTTPS, затем сохранить её результат вместе с отчётом. Проверка выполняется по нажатию этой кнопки."),
             TwoColumns(Button("Сохранить отчёт подключения", () => SaveReportAsync(false, networkReport: true)), Button("Копировать отчёт подключения", () => CopyDiagnosticsAsync(true))),
             Button("Сообщить о проблеме", OpenIssueChooserAsync));
         body.Children.Add(Details("Технические сведения",
             Paragraph("Контрольный адрес: " + ProxyDiagnostics.Target + ". Это страница проверки связи Cloudflare. Запрос выполняется через действующий VPN или локальный прокси только по кнопке проверки. Его результат показывает доступность этого адреса, а не всех сайтов."), diagnosticsTechnical));
         RefreshDiagnosticsPresentation();
+    }
+
+    private async Task SaveCheckedConnectionReportAsync()
+    {
+        await ProbeAsync();
+        if (!closing && !exitPending) await SaveReportAsync(false, networkReport: true);
     }
 
     private static StackPanel DiagnosticValue(string label, TextBlock value)
@@ -41,19 +50,22 @@ internal sealed partial class MainWindow
         RefreshTrafficPresentation();
         bool ready = uiServiceAvailable && snapshot?.State is "vpn_ready" or "proxy_ready";
         bool active = uiServiceAvailable && ConnectionPresentation.CanStop(snapshot?.State);
+        if (checkedReportButton != null) checkedReportButton.IsEnabled = ready;
         diagnosticsState.Text = !uiServiceAvailable ? LocalServiceAccess.Title(serviceAccessCode) : snapshot == null ? "Проверяем службу…" : StatusText.State(snapshot.State == "hash_check_complete" ? "disconnected" : snapshot.State);
-        diagnosticsConnection.Text = TeamsDiagnostics.Current(snapshot) != null || VkConnectionIssue.FromSnapshot(snapshot).Length > 0 ? ConnectionPresentation.Summary(snapshot) : snapshot?.State == "other_user_active" ? StatusText.Error("other_windows_user") : active ? (snapshot!.Slot is >= 0 and < 3 ? "Действующий профиль: «" + profiles.Profiles[snapshot.Slot.Value].DisplayName + "». " : "") +
+        diagnosticsConnection.Text = snapshot?.State == "error" || TeamsDiagnostics.Current(snapshot) != null || VkConnectionIssue.FromSnapshot(snapshot).Length > 0 ? ConnectionPresentation.Summary(snapshot) : snapshot != null && RoutingDiagnostics.SkippedCount(snapshot) > 0 ? RoutingDiagnostics.PartialMessage(RoutingDiagnostics.SkippedCount(snapshot)) : snapshot?.State == "other_user_active" ? StatusText.Error("other_windows_user") : active ? (snapshot!.Slot is >= 0 and < 3 ? "Действующий профиль: «" + profiles.Profiles[snapshot.Slot.Value].DisplayName + "». " : "") +
             (snapshot.Mode == "vpn" ? "VPN для Windows." : "Прокси для программ и устройств, настроенных на него.") :
             !uiServiceAvailable ? LocalServiceAccess.Message(serviceAccessCode) : "Подключение не запущено. Сначала настройте профиль и нажмите «Подключить» на главном экране.";
-        diagnosticsNetwork.Text = !active ? "Будет определена при подключении" : snapshot!.InterfaceType switch
-        { "Ethernet" => "Проводная сеть", "Wireless80211" => "Wi-Fi", _ => "Тип сети не передан службой" };
+        diagnosticsNetwork.Text = !active ? "Будет определена при подключении" : NetworkAccessPolicy.InterfaceLabel(snapshot!.InterfaceType);
         diagnosticsTransport.Text = !active ? "Не запущен" : snapshot!.State == "connecting" ? "Устанавливается соединение…" : snapshot.PendingCaptchas > 0 ? "Ожидает CAPTCHA" :
-            !ready ? ConnectionPresentation.Summary(snapshot) : "Активен · " + RuntimePathSample.Describe(snapshot.TransportPath);
-        ProxyCheck? current = ready && ConnectionDiagnostics.IsCurrent(snapshot, proxyCheck, DateTimeOffset.UtcNow.ToUnixTimeSeconds()) ? proxyCheck : null;
+            !ready ? ConnectionPresentation.Summary(snapshot) : string.IsNullOrEmpty(snapshot.TransportPath) ? "Рабочий канал не подтверждён" : "Активен · " + RuntimePathSample.Describe(snapshot.TransportPath);
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        ProxyCheck? previous = ready && ConnectionDiagnostics.IsForConnection(snapshot, proxyCheck, now) ? proxyCheck : null;
+        ProxyCheck? current = ConnectionDiagnostics.IsCurrent(snapshot, previous, now) ? previous : null;
         bool success = current != null && ConnectionDiagnostics.Successful(current.Results);
         diagnosticsInternet.Severity = current == null ? InfoBarSeverity.Informational : success ? InfoBarSeverity.Success : InfoBarSeverity.Warning;
-        diagnosticsInternet.Title = current == null ? ready ? "Интернет ещё не проверен" : "Проверка пока недоступна" : success ? "Проверка пройдена" : "Проверка обнаружила ограничения";
-        diagnosticsInternet.Message = current == null ? ready ? "Нажмите «Проверить подключение». Готовность транспорта не подтверждает прохождение интернет-трафика." : "Подключите VPN или прокси и дождитесь готовности. Отчёт можно сохранить уже сейчас." :
+        diagnosticsInternet.Title = current == null ? previous != null ? "Результат проверки устарел" : ready ? "Интернет ещё не проверен" : "Проверка пока недоступна" : success ? "Проверка пройдена" : "Проверка обнаружила ограничения";
+        diagnosticsInternet.Message = current == null ? previous != null ? "Последняя проверка: " + DateTimeOffset.FromUnixTimeSeconds(previous.CheckedAt).ToLocalTime().ToString("HH:mm:ss") +
+            ". Ниже сохранены её результаты. Повторите проверку, чтобы узнать текущее состояние." : ready ? "Нажмите «Проверить подключение». Готовность транспорта не подтверждает прохождение интернет-трафика." : "Подключите VPN или прокси и дождитесь готовности. Отчёт можно сохранить уже сейчас." :
             "Проверено в " + DateTimeOffset.FromUnixTimeSeconds(current.CheckedAt).ToLocalTime().ToString("HH:mm:ss") + ". Результат относится к этому подключению и действует две минуты.";
         string report = DiagnosticReport.Build(snapshot, proxyCheck);
         if (report != renderedTechnicalReport)
@@ -61,9 +73,9 @@ internal sealed partial class MainWindow
             renderedTechnicalReport = report; diagnosticsTechnical.Children.Clear();
             diagnosticsTechnical.Children.Add(InformationView(report));
         }
-        if (ReferenceEquals(renderedDiagnosticCheck, current)) return;
-        renderedDiagnosticCheck = current; diagnosticsResults.Children.Clear();
-        foreach (var result in current?.Results ?? [])
+        if (ReferenceEquals(renderedDiagnosticCheck, previous)) return;
+        renderedDiagnosticCheck = previous; diagnosticsResults.Children.Clear();
+        foreach (var result in previous?.Results ?? [])
         {
             string label = result.Protocol switch { "dns_config" => "Настройка DNS", "dns" => "Разрешение имени сайта", "route" => "Маршрут через VPN", "vpn" => "HTTPS через VPN", "socks5" => "HTTPS через SOCKS5", "http" => "HTTPS через HTTP-прокси", _ => "Проверка" };
             string detail = StatusText.Probe(result.Code);

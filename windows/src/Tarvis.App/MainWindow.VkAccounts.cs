@@ -102,8 +102,8 @@ internal sealed partial class MainWindow
         foreach (var controls in hashCheckPanels) controls.Visibility = teams ? Visibility.Collapsed : Visibility.Visible;
         if (teamsResetButton != null)
         {
-            teamsResetButton.Visibility = teams && snapshot?.Slot == p.Slot && TeamsDiagnostics.Current(snapshot) != null ? Visibility.Visible : Visibility.Collapsed;
-            teamsResetButton.IsEnabled = !busy && !ConnectionPresentation.CanStopRuntime(snapshot);
+            teamsResetButton.Visibility = teams ? Visibility.Visible : Visibility.Collapsed;
+            teamsResetButton.IsEnabled = !busy && uiServiceAvailable && snapshot != null && !ConnectionPresentation.CanStopRuntime(snapshot);
         }
         vkModeHint.Text = VkModeDescription(teams ? 0 : account ? 1 : 2);
         vkAccountButton.Visibility = vkIdentity.Visibility = account ? Visibility.Visible : Visibility.Collapsed;
@@ -181,8 +181,11 @@ internal sealed partial class MainWindow
                 string hash = VkHashes.Normalize(prompt.Hash) ?? throw new VkAccountException("PROFILE_CHANGED");
                 if (hash.Length == 0 || hash.Contains(',') || VkTurnQueue.Digest(hash) != prompt.HashDigest) throw new VkAccountException("PROFILE_CHANGED");
                 var actor = vkAccounts.Get(profiles, prompt.Slot);
-                payload = await actor.CredentialsAsync(hash, prompt.Group, prompt.Kind == "check", token);
+                var credentials = await actor.CredentialsAsync(hash, prompt.Group, prompt.Kind == "check", token);
+                payload = credentials;
                 if (!VkOwner(prompt.Slot, prompt.Scope) || !profiles.Profiles[prompt.Slot].VkAuthorized) throw new VkAccountException("PROFILE_CHANGED");
+                if (credentials.SessionRecovered && identity == vkTurnIdentity && !token.IsCancellationRequested)
+                    journalHistory.AddAction(prompt.Slot, "info", "Сессия звонков ВК восстановлена автоматически. Вход и ВК-хеши сохранены.");
             }
             catch (VkAccountException e) { payload = new { code = e.Code }; }
             if (identity != vkTurnIdentity || token.IsCancellationRequested) return;
@@ -221,7 +224,14 @@ internal sealed partial class MainWindow
             else
             {
                 if (view.Uid == 0) panel.Children.Add(choose("Войти в ВК", "login", true));
-                else if (VkAccountPolicy.AccessCodes.Contains(view.Status)) panel.Children.Add(choose("Подтвердить доступ ВК", "refresh"));
+                else if (VkAccountPolicy.AccessCodes.Contains(view.Status) || view.AccessIssue == "WEB_LOGIN_REQUIRED")
+                    panel.Children.Add(choose("Подтвердить доступ ВК", "refresh"));
+                if (view.Uid > 0 && VkAccountPolicy.AccountRecoveryRequired(view.Status))
+                {
+                    var recovery = choose("Проверить вход ВК", "login");
+                    panel.Children.Add(recovery);
+                    panel.Children.Add(Paragraph("Откроется официальная страница ВК. Выходить из аккаунта и удалять хеши не нужно."));
+                }
                 panel.Children.Add(InformationHeading($"ВК-хеши профиля: {current.Length} из 4"));
                 if (CurrentHashResults() && snapshot?.State == "hash_check_complete") panel.Children.Add(Paragraph($"Соединение с ВК подтверждено: {snapshot.HashChecks!.Count(x => x.State == "ok")} из {current.Length}."));
                 var checkButton = choose("Проверить ВК-хеши", "check"); checkButton.IsEnabled = current.Length > 0; panel.Children.Add(checkButton);
@@ -241,7 +251,7 @@ internal sealed partial class MainWindow
                         if (current.Length > 0 || view.Hashes.Length == 4)
                             panel.Children.Add(choose("Получить другой набор", "replace"));
                     }
-                    if (view.RenewalPending) panel.Children.Add(choose("Восстановить сессию звонков", "renew"));
+                    if (view.RenewalPending) panel.Children.Add(choose("Разрешить повторное подключение", "renew"));
                     if (view.CreationBlocked) panel.Children.Add(choose("Продолжить получение", "unknown"));
                     panel.Children.Add(Details("Управление аккаунтом", choose("Обновить данные аккаунта", "refresh"), choose("Выйти из ВК в этом профиле", "logout")));
                 }
@@ -294,7 +304,7 @@ internal sealed partial class MainWindow
                 {
                     case "login": await ShowVkLoginAsync(actor, slot, scope); break;
                     case "refresh":
-                        try { await ShowVkLoginAsync(actor, slot, scope, refresh: true); }
+                        try { await ShowVkLoginAsync(actor, slot, scope, refresh: actor.View.AccessIssue != "WEB_LOGIN_REQUIRED"); }
                         catch (VkAccountException e) when (e.Code is "LOGIN_REQUIRED" or "WEB_LOGIN_REQUIRED" or "SESSION_EXPIRED")
                         {
                             if (await ConfirmAsync("ВК просит подтвердить вход", "Обновить доступ из сохранённого входа не удалось. Открыть официальную страницу входа? ВК-хеши сохранятся.", "Открыть вход"))
@@ -329,7 +339,7 @@ internal sealed partial class MainWindow
                         }
                         await actor.CreateCallsAsync(() => VkOwner(slot, scope) && profiles.SelectedSlot == slot && AppWindow.IsVisible && !closing, replace, resumeUnknown: resumeUnknown); break;
                     case "renew":
-                        if (await ConfirmAsync("Восстановить сессию звонков?", "При следующем подключении приложение подготовит отклонённую сессию ВК заново. Новые звонки и хеши не создаются.", "Разрешить")) await actor.AllowRenewalAsync(); break;
+                        if (await ConfirmAsync("Повторить подключение после обрыва?", "Ответ на получение технической сессии потерян. При следующем подключении приложение сможет запросить её заново. Рабочие сессии, вход и ВК-хеши сохранятся; новые звонки не создаются.", "Разрешить повтор")) await actor.AllowRenewalAsync(); break;
                     case "logout": await LogoutVkAsync(actor, slot, scope); break;
                 }
             }

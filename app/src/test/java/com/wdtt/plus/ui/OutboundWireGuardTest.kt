@@ -54,7 +54,7 @@ class OutboundWireGuardTest {
     fun freeWarpScript_hasSafeUpdateChecksAndValidShellSyntax() {
         val script = buildFreeWarpInstallScript(1392)
 
-        assertTrue(WGCF_VERSION == "2.2.32")
+        assertTrue(WGCF_VERSION == "2.3.1")
         assertTrue(THREEPROXY_VERSION == "0.9.7")
         assertTrue("WARP_MTU=1392" in script)
         assertTrue("checksums.txt" in script)
@@ -75,7 +75,8 @@ class OutboundWireGuardTest {
         assertTrue("rollback after WARP check error" in script)
         assertTrue("trap wdtt_wg_up_cleanup 0" in script)
         assertTrue("rollback after WireGuard service start error" in script)
-        assertTrue("WDTT_ERROR=wireguard_exit_service_inactive" in script)
+        assertTrue("wdtt_wg_capture_start_failure" in script)
+        assertTrue("wireguard_exit_ipv6_disabled" in script)
         assertTrue("ip link delete \"${'$'}WDTT_WG_IFACE\"" in script)
         assertShellSyntax(script)
     }
@@ -328,6 +329,10 @@ class OutboundWireGuardTest {
         assertFalse("обязательным узлам VK в зоне .ru" in script)
         assertTrue("api.telegram.org" in script)
         assertTrue("Бесплатный WARP" in script)
+        assertTrue("IPv6 для WireGuard-выхода" in script)
+        assertTrue("wireguard_exit_ipv6_disabled" in script)
+        assertTrue("_SYSTEMD_INVOCATION_ID=" in script)
+        assertFalse("diagnostics must not enable IPv6", "sysctl -w" in script)
         assertTrue("api.cloudflareclient.com" in script)
         assertTrue("регистрация api.cloudflareclient.com" in script)
         assertTrue("engage.cloudflareclient.com" in script)

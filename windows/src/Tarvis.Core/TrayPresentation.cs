@@ -64,7 +64,7 @@ public sealed record TrayPresentation(string State, string Tooltip, TrayConnecti
                     "vpn_ready" => TrayIndicator.Vpn,
                     "proxy_ready" => TrayIndicator.Proxy,
                     "connecting" or "checking_hashes" => TrayIndicator.Connecting,
-                    "user_interaction_required" or "vpn_conflict" => TrayIndicator.Attention,
+                    "user_interaction_required" or "vpn_conflict" or "waiting_network" => TrayIndicator.Attention,
                     "error" => TrayIndicator.Error,
                     _ => requestPending ? TrayIndicator.Connecting : TrayIndicator.Stopped
                 }

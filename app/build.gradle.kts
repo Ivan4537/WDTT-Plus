@@ -46,8 +46,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = "22"
-val appVersionCode = 22
+val appVersionName = "23"
+val appVersionCode = 23
 val releaseApkBaseName = "TARVIS"
 
 val localProperties = Properties()
@@ -105,9 +105,9 @@ android {
         applicationId = "com.wdtt.plus"
         minSdk = 28
         targetSdk = 35
-        versionCode = 22
+        versionCode = 23
         versionName = appVersionName
-        buildConfigField("String", "MOD_RELEASE_DATE", "\"06.12.2026\"")
+        buildConfigField("String", "MOD_RELEASE_DATE", "\"22.12.2026\"")
         buildConfigField("boolean", "TRANSPORT_DIAGNOSTICS", transportDiagnostics.toString())
         buildConfigField("String", "WDTT_PLUS_DOMAIN", buildConfigString(wdttPlusDomain))
         manifestPlaceholders["wdttPlusDomain"] = wdttPlusDomain
@@ -230,6 +230,7 @@ tasks.matching { it.name == "preReleaseBuild" }.configureEach {
 val goClientDir = rootProject.layout.projectDirectory.dir("go_client")
 val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 val serverAssetFile = layout.projectDirectory.file("src/main/assets/server")
+val operationAssetFile = layout.projectDirectory.file("src/main/assets/server-operation")
 val androidSdkDir = localProperties.getProperty("sdk.dir")
     ?: System.getenv("ANDROID_HOME")
     ?: System.getenv("ANDROID_SDK_ROOT")
@@ -395,16 +396,27 @@ tasks.register<Exec>("buildServerAsset") {
     )
 }
 
+tasks.register<Exec>("buildServerOperationAsset") {
+    group = "build"
+    description = "Builds the dependency-free Linux server operation helper."
+    workingDir(rootProject.layout.projectDirectory.asFile)
+    inputs.files(fileTree(rootProject.file("server-update")) { include("*.go") })
+    inputs.files(rootProject.files("go.mod", "go.sum"))
+    outputs.file(operationAssetFile)
+    commandLine("env", "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "go", "build",
+        "-buildvcs=false", "-trimpath", "-ldflags=-s -w", "-o", operationAssetFile.asFile.absolutePath, "./server-update")
+}
+
 tasks.matching {
     it.name.startsWith("merge") && it.name.endsWith("Assets")
 }.configureEach {
-    dependsOn("buildServerAsset")
+    dependsOn("buildServerAsset", "buildServerOperationAsset")
 }
 
 // Native artifacts remain ordered only, so ordinary source-only lint does not
 // build them. The standalone installer is intentionally never an Android asset.
 tasks.matching { it.name.contains("Lint", ignoreCase = true) }.configureEach {
-    mustRunAfter("buildServerAsset", "buildNativeClient")
+    mustRunAfter("buildServerAsset", "buildServerOperationAsset", "buildNativeClient")
 }
 
 val nameReleaseApks = tasks.register<Exec>("nameReleaseApks") {

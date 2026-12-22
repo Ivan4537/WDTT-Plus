@@ -8,7 +8,7 @@ namespace Tarvis.Admin;
 
 public static class DeployContract
 {
-    public const int ServerVersion = 22;
+    public const int ServerVersion = 23;
     public static string ServerVersionText => ServerVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
 }
 
@@ -100,12 +100,13 @@ public sealed class ServerDeploy(IDeployTransport transport, AdminClient admin)
         try { return Convert.ToHexStringLower(SHA256.HashData(bytes)); }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
-    public async Task<DeployInspection> ApplyAsync(ServerAccess access, DeployInspection plan, DeployBundle bundle, int dtls, int wg, int ssh, string dns, CancellationToken token = default, IProgress<DeployProgress>? progress = null, bool reinstall = false)
+    public async Task<DeployInspection> ApplyAsync(ServerAccess access, DeployInspection plan, DeployBundle bundle, int dtls, int wg, int ssh, string dns, CancellationToken token = default, IProgress<DeployProgress>? progress = null, bool reinstall = false, ServerBotSettings? bot = null)
     {
         access = Detached(access);
         if (plan.Target != Identity(access) || !plan.MayDeploy) throw new ProfileEditException("Установка не разрешена: проверьте владельца и незавершённую транзакцию.");
         if (reinstall && !plan.MayReinstall) throw new ProfileEditException("Полная переустановка разрешена только для подтверждённой установки приложения. Старую совместимую установку сначала обновите с сохранением.");
         string[] addresses = ValidateSettings(dtls, wg, ssh, dns);
+        bot?.Validate();
         bundle = new() { Binary = bundle.Binary.ToArray(), Hash = bundle.Hash };
         if (bundle.Binary.Length is < 64 or > 64 * 1024 * 1024 || Convert.ToHexStringLower(SHA256.HashData(bundle.Binary)) != bundle.Hash) throw new InvalidDataException();
         DeployProgress.Report(progress, "connect");
@@ -120,14 +121,6 @@ public sealed class ServerDeploy(IDeployTransport transport, AdminClient admin)
             DeployProgress.Report(progress, "backup");
             var safety = await admin.RunAsync(access, AdminOperation.CreateBackup(), token);
             if (safety.Backup?.Valid != true) throw new ProfileEditException("Сервер не подтвердил постоянную резервную копию. Обновление остановлено.");
-        }
-        else if (reinstall)
-        {
-            // A stopped/data-only installation still requires the existing WDTT
-            // password. This read does not start it or execute an old server binary.
-            string verified = (await session.RunAsync(DeployScripts.VerifyResetPassword(access.MainPassword), false, token)).Trim();
-            if (verified == "WDTT_DEPLOY_PASSWORD=invalid") throw new AdminException("main_password");
-            if (verified != "WDTT_DEPLOY_PASSWORD=ok") throw new AdminException("invalid_response");
         }
         string attempt = Guid.NewGuid().ToString("D"), stage = "/var/tmp/wdtt-plus-deploy-" + Guid.NewGuid().ToString("N");
         using var resource = typeof(ServerDeploy).Assembly.GetManifestResourceStream("Tarvis.Deploy.sh")!;
@@ -144,18 +137,30 @@ public sealed class ServerDeploy(IDeployTransport transport, AdminClient admin)
             canonical[..^"main \"$@\"\n".Length] + "\ncheck_root\nrequire_runtime_tools\nvalidate_runtime_limits\nvalidate_deploy_data_mode\nsetup_wdtt_binary\n" +
             (fresh || restore || reinstall ? "setup_wdtt_service\n" : "secure_wdtt_service\n");
         var files = new Dictionary<string, byte[]> { ["server"] = bundle.Binary, ["install.sh"] = Encoding.UTF8.GetBytes(install) };
+        files["server-operation"] = DeployOperation.RuntimeBytes();
+        files["recovery.sh"] = DeployOperation.Recovery(attempt);
         // Сервер требует обе коллекции даже в пустой базе новой установки.
         if (newData) files["database.json"] = JsonSerializer.SerializeToUtf8Bytes(new { main_password = access.MainPassword, passwords = new Dictionary<string, object>(), devices = new Dictionary<string, object>(), dns = string.Join(',', addresses), default_ports = $"{dtls},{wg},9000", public_ip = access.Host, max_passwords = 50 });
-        bool staging = false, dispatched = false, commitSent = false;
+        if (bot != null) files["bot-settings.json"] = JsonSerializer.SerializeToUtf8Bytes(new { admin_id = bot.AdminId, bot_token = bot.Token, disable = bot.Disable });
+        bool staging = false, dispatched = false, commitSent = false, recoveryVerified = false;
         DeployInspection? checkedState = null, outcome = null;
         try
         {
             staging = true;
             DeployProgress.Report(progress, "upload");
             await session.UploadAsync(stage, files, token);
+            if (reinstall && !plan.Active)
+            {
+                // Still before any service/data mutation. The bundled helper is
+                // now available even on a minimal VPS without an interpreter.
+                string verified = (await session.RunAsync(DeployScripts.VerifyResetPassword(access.MainPassword, operationTool: stage + "/server-operation"), false, token)).Trim();
+                if (verified == "WDTT_DEPLOY_PASSWORD=invalid") throw new AdminException("main_password");
+                if (verified != "WDTT_DEPLOY_PASSWORD=ok") throw new AdminException("invalid_response");
+            }
+            if (session is IProtectedDeploySession guarded) await guarded.ArmOperationAsync(stage, attempt, token);
             token.ThrowIfCancellationRequested(); dispatched = true;
             DeployProgress.Report(progress, "safety");
-            string script = DeployScripts.Apply(attempt, stage, plan.Fingerprint, bundle.Hash, fresh, dtls: dtls, wg: wg, ssh: ssh, reportProgress: progress != null, reinstall: reinstall);
+            string script = DeployScripts.Apply(attempt, stage, plan.Fingerprint, bundle.Hash, fresh, dtls: dtls, wg: wg, ssh: ssh, reportProgress: progress != null, reinstall: reinstall, botSettings: bot != null);
             string result = session is IDeployProgressSession observed && progress != null
                 ? await observed.RunWithProgressAsync(script, true, progress, token)
                 : DeployProgressOutput.Result(await session.RunAsync(script, true, token));
@@ -172,6 +177,7 @@ public sealed class ServerDeploy(IDeployTransport transport, AdminClient admin)
             if ((await session.RunAsync(DeployScripts.Commit(attempt, healthState.Fingerprint), true, token)).Trim() != "WDTT_DEPLOY_COMMIT=ok") throw new AdminException("uncertain");
             // Завершённая копия архивируется, сохраняется для ручного восстановления.
             if ((await session.RunAsync(DeployScripts.Recovery(attempt, finalize: true, fingerprint: healthState.Fingerprint), true, token)).Trim() != "WDTT_DEPLOY_FINALIZE=ok") throw new AdminException("uncertain");
+            if (session is IProtectedDeploySession protectedSession) await protectedSession.FinishOperationAsync(attempt, token);
             outcome = healthState with { Transaction = "none", Target = Identity(access) };
         }
         catch (Exception error) when (dispatched && error is not AdminException { Code: "host_key" })
@@ -181,12 +187,16 @@ public sealed class ServerDeploy(IDeployTransport transport, AdminClient admin)
             {
                 using var recovery = new CancellationTokenSource(TimeSpan.FromMinutes(3));
                 await using var peer = await transport.OpenAsync(access, recovery.Token);
+                if (peer is IProtectedDeploySession)
+                    await peer.RunAsync($"{DeployScripts.Quote(DeployOperation.Runtime)} recover {DeployScripts.Quote(attempt)}\n", true, recovery.Token);
                 var after = DeployInspection.Parse(await peer.RunAsync(DeployScripts.Inspect(), false, recovery.Token));
                 if (commitSent && checkedState is { } proven && after == (proven with { Transaction = after.Transaction }) && after.Transaction is "committed" or "none")
                 {
                     await ConfirmHealthAsync(access, fresh || restore || plan.Active, recovery.Token);
                     if ((await peer.RunAsync(DeployScripts.Recovery(attempt, true, fingerprint: proven.Fingerprint), true, recovery.Token)).Trim() != "WDTT_DEPLOY_FINALIZE=ok") throw new InvalidDataException();
+                    if (peer is IProtectedDeploySession protectedPeer) await protectedPeer.FinishOperationAsync(attempt, recovery.Token, reconciled: true);
                     DeployProgress.Report(progress, "complete");
+                    recoveryVerified = true;
                     return proven with { Transaction = "none", Target = Identity(access) };
                 }
                 // A committed operation is never a candidate for automatic
@@ -199,6 +209,7 @@ public sealed class ServerDeploy(IDeployTransport transport, AdminClient admin)
                     after = DeployInspection.Parse(await peer.RunAsync(DeployScripts.Inspect(), false, recovery.Token));
                 }
                 if (after != (plan with { Target = "" })) throw new InvalidDataException();
+                recoveryVerified = true;
             }
             catch { throw new AdminException("uncertain"); }
             throw new ProfileEditException("Установка или обновление остановлены. Предыдущая установка сохранена или восстановлена; обновите проверку сервера.");
@@ -206,8 +217,9 @@ public sealed class ServerDeploy(IDeployTransport transport, AdminClient admin)
         finally
         {
             if (files.TryGetValue("database.json", out var database)) CryptographicOperations.ZeroMemory(database);
+            if (files.TryGetValue("bot-settings.json", out var botPayload)) CryptographicOperations.ZeroMemory(botPayload);
             // Только уникальная загрузочная папка этой операции. Копия /etc/wdtt не удаляется.
-            if (staging) try
+            if (staging && (!dispatched || outcome != null || recoveryVerified)) try
             {
                 string cleanupScript = $"set -e\n[ ! -L {DeployScripts.Quote(stage)} ] && [ -d {DeployScripts.Quote(stage)} ] && [ \"$(stat -c %u {DeployScripts.Quote(stage)})\" = \"$(id -u)\" ] && rm -rf -- {DeployScripts.Quote(stage)}\n";
                 try

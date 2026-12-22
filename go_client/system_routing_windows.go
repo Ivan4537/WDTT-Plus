@@ -18,14 +18,19 @@ func configurePlatformRouting(value *systemRouting) error {
 	return nil
 }
 
-// This dynamic session adds only deny filters outside the VPN, never broad
-// hard permits for ordinary applications. The upstream WireGuard session owns
+// This dynamic session protects VPN destinations outside the tunnel. Native LAN
+// exceptions are soft, interface/source/destination scoped; no broad hard
+// permits for ordinary applications. The upstream WireGuard session owns
 // the transport executable + service SID exception at a higher sublayer weight.
-func enableSplitGuard(luid uint64, prefixes []netip.Prefix) (_ *wf.Session, result error) {
+func enableSplitGuard(luid uint64, prefixes []netip.Prefix) (_ *hostRouteGuard, result error) {
 	return enableRouteGuard(luid, prefixes, 0, false)
 }
 
-func enableRouteGuard(luid uint64, prefixes []netip.Prefix, private uint64, mobileHost bool) (_ *wf.Session, result error) {
+func enableRouteGuard(luid uint64, prefixes []netip.Prefix, private uint64, mobileHost bool) (_ *hostRouteGuard, result error) {
+	return enableRouteGuardWithLocal(luid, prefixes, private, mobileHost, nil)
+}
+
+func enableRouteGuardWithLocal(luid uint64, prefixes []netip.Prefix, private uint64, mobileHost bool, local []hostLocalRoute) (_ *hostRouteGuard, result error) {
 	session, err := wf.New(&wf.Options{Name: "TARVIS split routing", Dynamic: true})
 	if err != nil {
 		return nil, err
@@ -106,6 +111,16 @@ func enableRouteGuard(luid uint64, prefixes []netip.Prefix, private uint64, mobi
 	outside := match(wf.FieldIPLocalInterface, wf.MatchTypeNotEqual, luid)
 	nonloop := match(wf.FieldFlags, wf.MatchTypeFlagsNoneSet, uint32(wf.ConditionFlagIsLoopback))
 	for _, layer := range []wf.LayerID{wf.LayerALEAuthConnectV4, wf.LayerALEAuthRecvAcceptV4} {
+		for _, route := range local {
+			// This only skips our own lower-weight destination denies. Other
+			// firewalls keep their authority; DNS blocks below have priority.
+			if err = add(layer, wf.ActionPermit, 3,
+				match(wf.FieldIPLocalInterface, wf.MatchTypeEqual, route.Interface),
+				match(wf.FieldIPLocalAddress, wf.MatchTypeEqual, route.Source),
+				match(wf.FieldIPRemoteAddress, wf.MatchTypeEqual, route.Network)); err != nil {
+				return nil, err
+			}
+		}
 		if private != 0 {
 			// Only local ICS DNS/DHCP control sockets on the downstream NIC.
 			// Ordinary traffic on that NIC remains subject to the VPN guard.
@@ -136,7 +151,7 @@ func enableRouteGuard(luid uint64, prefixes []netip.Prefix, private uint64, mobi
 		}
 	}
 	for _, protocol := range []uint8{6, 17} {
-		if err = add(wf.LayerALEAuthConnectV4, wf.ActionBlock, 2, outside, nonloop, match(wf.FieldIPProtocol, wf.MatchTypeEqual, protocol), match(wf.FieldIPRemotePort, wf.MatchTypeEqual, uint16(53))); err != nil {
+		if err = add(wf.LayerALEAuthConnectV4, wf.ActionBlock, 4, outside, nonloop, match(wf.FieldIPProtocol, wf.MatchTypeEqual, protocol), match(wf.FieldIPRemotePort, wf.MatchTypeEqual, uint16(53))); err != nil {
 			return nil, err
 		}
 	}
@@ -155,5 +170,5 @@ func enableRouteGuard(luid uint64, prefixes []netip.Prefix, private uint64, mobi
 			return nil, err
 		}
 	}
-	return session, nil
+	return &hostRouteGuard{Session: session, provider: provider, sublayer: sublayer, failed: make(chan struct{})}, nil
 }

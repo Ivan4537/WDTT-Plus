@@ -56,6 +56,13 @@ internal sealed partial class MainWindow
     private async Task DeployServerAsync()
     {
         var access = ServerTarget();
+        int configuredSlot = profiles.SelectedSlot;
+        long configuredRevision = profiles.StorageRevision;
+        var botAdmin = new TextBox { Header = "Telegram ID владельца", Text = access.BotAdminId, MaxLength = 19,
+            PlaceholderText = "Числовой ID вашей учётной записи", IsSpellCheckEnabled = false, IsTextPredictionEnabled = false };
+        var botToken = new SecretBox { Header = "Токен бота от BotFather", Password = access.BotToken, MaxLength = 256 };
+        var botAction = new ComboBox { Header = "Telegram-бот сервера", ItemsSource = new[] { "Не менять", "Настроить", "Отключить" }, SelectedIndex = 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch };
         using var cancel = new CancellationTokenSource(); serverCancellation = cancel;
         try
         {
@@ -91,14 +98,38 @@ internal sealed partial class MainWindow
             Help(dns, "DNS преобразует названия сайтов в IP-адреса. Укажите до четырёх DNS IPv4 через запятую.");
             settings.Children.Add(Details("Изменения в системе", Paragraph("Устанавливаются /usr/local/bin/wdtt-server, wdtt.service и /etc/wdtt. Сервер создаёт wdtt0, включает IPv4 forwarding и собственные правила NAT/FORWARD и доступа к портам. Нужны systemd, ip, iptables и Python 3; приложение не устанавливает пакеты Linux. Состояние службы и её автозапуска при переустановке сохраняется.")));
             panel.Children.Add(settings);
+            var botFields = new StackPanel { Spacing = 12, Visibility = Visibility.Collapsed };
+            botFields.Children.Add(botAdmin); botFields.Children.Add(botToken);
+            var botNotice = new InfoBar { IsOpen = false, IsClosable = false, Severity = InfoBarSeverity.Warning,
+                Title = "Бот будет отключён после подтверждения плана",
+                Message = "ID владельца и токен будут удалены из настроек сервера. VPN, клиенты и ключи WireGuard сохранятся при обновлении с сохранением. Для повторного включения выберите «Настроить» и введите реквизиты." };
+            panel.Children.Add(FormSection("Telegram-бот сервера · необязательно",
+                "Управляет пользователями вашего сервера через Telegram. «Не менять» и пустые поля сохраняют настройки на сервере. Для отключения выберите отдельное действие «Отключить».",
+                botAction, botFields, botNotice, Paragraph("Реквизиты хранятся в защищённом хранилище профиля. После настройки откройте своего бота в Telegram и нажмите «Запустить».")));
             panel.Children.Add(Details("Технические сведения", InformationRows(("Файл сервера", plan.BinaryHash == bundle.Hash ? "Совпадает с установленным" : "Будет установлен из приложения")), Selectable("SHA-256: " + bundle.Hash)));
             var validation = Paragraph(""); validation.Visibility = Visibility.Collapsed; panel.Children.Add(validation);
             bool Reinstall() => !fresh && reset.IsChecked == true;
-            void Validate() { if (fresh || Reinstall()) ServerDeploy.ValidateSettings(Port(dtlsPort), Port(wgPort), access.Port, dns.Text); }
+            ServerBotSettings ReadBot() => botAction.SelectedIndex switch
+            {
+                1 => new(botAdmin.Text, botToken.Password),
+                2 => new(disable: true),
+                _ => new()
+            };
+            void Validate()
+            {
+                if (fresh || Reinstall()) ServerDeploy.ValidateSettings(Port(dtlsPort), Port(wgPort), access.Port, dns.Text);
+                ReadBot().Validate();
+            }
             var dialog = Dialog(fresh ? "Установка TARVIS" : "Установка и обновление", panel, fresh ? null : action, preferredWidth: 680);
             dialog.CloseButtonText = "Отмена";
             bool confirmed = false;
             HoldToConfirmButton? hold = null;
+            botAction.SelectionChanged += (_, _) =>
+            {
+                hold?.Cancel(); validation.Visibility = Visibility.Collapsed;
+                botFields.Visibility = botAction.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+                botNotice.IsOpen = botAction.SelectedIndex == 2;
+            };
             if (fresh || plan.MayReinstall)
             {
                 hold = new(this, fresh ? "Установить TARVIS" : "Переустановить с удалением данных", () =>
@@ -110,6 +141,7 @@ internal sealed partial class MainWindow
                 hold.Visibility = fresh ? Visibility.Visible : Visibility.Collapsed;
                 panel.Children.Add(hold);
                 dtlsPort.ValueChanged += (_, _) => hold.Cancel(); wgPort.ValueChanged += (_, _) => hold.Cancel(); dns.TextChanged += (_, _) => hold.Cancel();
+                botAdmin.TextChanged += (_, _) => hold.Cancel(); botToken.PasswordChanged += (_, _) => hold.Cancel();
             }
             void ModeChanged()
             {
@@ -121,12 +153,28 @@ internal sealed partial class MainWindow
                 dialog.PrimaryButtonText = replace ? "" : action;
             }
             reset.Checked += (_, _) => ModeChanged(); preserve.Checked += (_, _) => ModeChanged();
-            dialog.PrimaryButtonClick += (_, e) => { if (Reinstall()) { e.Cancel = true; return; } Validate(); };
+            dialog.PrimaryButtonClick += (_, e) =>
+            {
+                if (Reinstall()) { e.Cancel = true; return; }
+                try { Validate(); validation.Visibility = Visibility.Collapsed; }
+                catch (ProfileEditException error) { e.Cancel = true; validation.Text = error.Message; validation.Visibility = Visibility.Visible; }
+            };
             try { var choice = await dialog.ShowAsync(); confirmed = confirmed || (!Reinstall() && choice == ContentDialogResult.Primary); }
             finally { hold?.Dispose(); }
             bool reinstall = Reinstall();
             if (!confirmed) { notice.Text = "Установка отменена. Данные сервера не менялись."; return; }
             cancel.Token.ThrowIfCancellationRequested();
+            var bot = ReadBot(); bot.Validate();
+            if (profiles.SelectedSlot != configuredSlot || profiles.StorageRevision != configuredRevision) throw new ProfileConflictException();
+            // Persist only after the plan is confirmed, before any server change.
+            // Keep the detached access/inspection pair for this exact operation.
+            if (bot.HasValues)
+            {
+                var candidate = ProfileEdits.Clone(profiles);
+                candidate.Profiles[configuredSlot].Server!.BotAdminId = bot.AdminId;
+                candidate.Profiles[configuredSlot].Server!.BotToken = bot.Token;
+                Commit(candidate);
+            }
             bool applying = true;
             var observer = new Progress<DeployProgress>(value => DispatcherQueue.TryEnqueue(() =>
             {
@@ -136,15 +184,37 @@ internal sealed partial class MainWindow
                 ShowOperationProgress(true);
             }));
             DeployInspection completed;
-            try { completed = await serverMutations.RunAsync(() => Deployment.ApplyAsync(access, plan, bundle, Port(dtlsPort), Port(wgPort), access.Port, dns.Text, cancel.Token, observer, reinstall)); }
+            try { completed = await serverMutations.RunAsync(() => Deployment.ApplyAsync(access, plan, bundle, Port(dtlsPort), Port(wgPort), access.Port, dns.Text, cancel.Token, observer, reinstall, bot)); }
             catch { lastDeploymentInspection = null; throw; }
             finally { applying = false; deploymentProgress = null; ClearBackupView(); }
+            string? localBotNotice = null;
+            if (bot.Disable)
+            {
+                // Clear the cached credentials only after the server confirms the
+                // operation. A failed/cancelled update must keep them available.
+                try
+                {
+                    var candidate = ProfileEdits.Clone(profiles);
+                    var saved = candidate.Profiles[configuredSlot].Server;
+                    if (saved == null || !ServerDeploy.MatchesTarget(saved, completed)) throw new ProfileConflictException();
+                    saved.BotAdminId = ""; saved.BotToken = ""; Commit(candidate);
+                }
+                catch (Exception error) when (error is ProfileEditException or IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+                { localBotNotice = "Бот отключён на сервере, но локальные реквизиты не удалось очистить. Проверьте их перед повторной настройкой бота."; }
+                RecordJournalSuccess("Telegram-бот сервера отключён; запись настроек проверена.");
+            }
             RememberDeployment(completed);
             ShowSuccess(reinstall ? "Переустановка завершена. Получите новые параметры владельца и подключения клиентов." : fresh ? "TARVIS установлен. Служба и доступ к управлению проверены." : "Обновление завершено. Данные сохранены, состояние службы проверено.");
             RecordJournalSuccess(reinstall ? "Полная переустановка сервера завершена; прежние данные сохранены в страховочной копии." : fresh ? "TARVIS установлен и проверен." : "Сервер обновлён с сохранением данных.");
-            await Dialog("Установка завершена", DeploymentInformation(access, completed, bundle.Hash), preferredWidth: 640).ShowAsync();
+            var information = new StackPanel { Spacing = 14 };
+            information.Children.Add(DeploymentInformation(access, completed, bundle.Hash));
+            information.Children.Add(Paragraph(bot.Disable ? "Telegram-бот отключён. ID владельца и токен удалены из настроек сервера; результат проверен." : bot.HasValues
+                ? "Настройки Telegram-бота записаны на сервер и проверены. Откройте своего бота в Telegram и нажмите «Запустить». Доступность Telegram и действительность токена этой проверкой не подтверждаются."
+                : "Настройки Telegram-бота сохранены. Если на чистом сервере бот не был настроен, он остаётся выключенным."));
+            if (localBotNotice != null) information.Children.Add(Paragraph(localBotNotice));
+            await Dialog("Установка завершена", information, preferredWidth: 640).ShowAsync();
         }
-        finally { deploymentProgress = null; serverCancellation = null; }
+        finally { botToken.Password = ""; botAdmin.Text = ""; deploymentProgress = null; serverCancellation = null; }
     }
     private static int Port(NumberBox field) => double.IsFinite(field.Value) && field.Value == Math.Truncate(field.Value) && field.Value is >= 1 and <= 65535
         ? checked((int)field.Value) : throw new ProfileEditException("Порты должны быть целыми числами от 1 до 65535.");

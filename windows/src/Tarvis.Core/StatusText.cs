@@ -20,7 +20,7 @@ public static class StatusText
     };
     public static string Hash(string code) => code switch
     {
-        "pending" => "ожидание", "checking" => "проверяется", "ok" => "соединение с ВК проверено", "dead" => "звонок закрыт или не найден",
+        "pending" => "ожидание", "checking" => "проверяется", "ok" => "соединение с ВК проверено", "dead" => "не удалось присоединиться к звонку",
         "captcha" => "требуется проверка ВК", "auth_required" => "требуется вход в ВК", "access_required" => "нужно подтвердить доступ ВК", "blocked" => "анонимный вход запрещён",
         "full" => "звонок заполнен", "limited" => "ограничение частоты запросов", "network" => "ошибка сети",
         "cancelled" => "проверка прервана", _ => "ошибка проверки"
@@ -70,7 +70,8 @@ public static class DiagnosticReport
         {
             text.AppendLine($"Поколение: {state.Generation}");
             if (state.Slot is >= 0 and <= 2) text.AppendLine($"Профиль операции: {state.Slot + 1}");
-            text.AppendLine("Физическая сеть: " + (state.InterfaceType is "Ethernet" or "Wireless80211" ? state.InterfaceType : "не определена"));
+            text.AppendLine("Исходная сеть: " + NetworkAccessPolicy.InterfaceLabel(state.InterfaceType));
+            if (state.State == "waiting_network") text.AppendLine("Причина ожидания сети: " + ConnectionPresentation.Summary(state));
             text.AppendLine("Режим: " + (state.Mode is "vpn" or "auto" or "socks5" or "http" ? state.Mode : "не активен"));
             if (state.Slot is >= 0 and <= 2) text.AppendLine("ВК, последний запуск: " + VkAccountDiagnostics.Mode(state.VkAuthorized, state.VkTeams));
             if (state.VkTeams && state.TeamsIssues != null)
@@ -81,20 +82,24 @@ public static class DiagnosticReport
                 text.AppendLine("Причина ВК: " + VkConnectionIssue.Message(vkIssue));
             }
             if (state.Mode == "vpn") text.AppendLine("Маршрутизация: " + RoutingPresentation.Description(state.RoutingMode));
+            if (RoutingDiagnostics.Report(state) is { Length: > 0 } routing) text.AppendLine(routing);
             if (state.PendingCaptchas is > 0 and <= 4) text.AppendLine($"Ожидают действия CAPTCHA: {state.PendingCaptchas}");
             text.AppendLine("Локальный транспорт: " + (state.RuntimeVersion == RuntimeContract.Version ? $"v{RuntimeContract.Version}, совместим со службой" : "совместимость не подтверждена"));
             text.AppendLine("Рабочий путь: " + RuntimePathSample.Describe(state.TransportPath));
             foreach (var item in (state.HashChecks ?? []).Where(x => x.Index is >= 1 and <= 4).Take(4)) text.AppendLine($"VK-хеш {item.Index}: {StatusText.Hash(item.State)}");
         }
-        if (ConnectionDiagnostics.IsCurrent(state, check, now ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+        long reportTime = now ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        bool currentCheck = ConnectionDiagnostics.IsCurrent(state, check, reportTime);
+        if (ConnectionDiagnostics.IsForConnection(state, check, reportTime))
         {
-            text.AppendLine("Проверка подключения: " + DateTimeOffset.FromUnixTimeSeconds(check!.CheckedAt).ToString("u"));
+            text.AppendLine((currentCheck ? "Проверка подключения: " : "Предыдущая проверка подключения (устарела; не подтверждает текущее состояние): ") +
+                DateTimeOffset.FromUnixTimeSeconds(check!.CheckedAt).ToString("u"));
             foreach (var item in check.Results.Take(8))
             {
                 string? label = item.Protocol switch { "vpn" => "VPN", "socks5" => "SOCKS5", "http" => "HTTP CONNECT",
                     "dns_config" => "Настройка DNS", "dns" => "DNS Windows", "route" => "Маршрут сайта", _ => null };
                 if (label == null || item.Milliseconds is < 0 or > 10000) continue;
-                text.AppendLine($"{label}: {StatusText.Probe(item.Code)}, {item.Milliseconds} мс" +
+                text.AppendLine($"{label}: {(currentCheck ? "" : "при предыдущей проверке: ")}{StatusText.Probe(item.Code)}, {item.Milliseconds} мс" +
                     (item.HttpStatus is >= 100 and <= 599 ? $", HTTP {item.HttpStatus}" : ""));
             }
         }

@@ -5,21 +5,26 @@ namespace Tarvis.Admin;
 // Пути внедряются только внутренними тестами. Пользователь/IPC их не задают.
 internal sealed record DeployPaths(string Backup = "/var/tmp/wdtt-plus-update-backup", string Config = "/etc/wdtt",
     string Binary = "/usr/local/bin/wdtt-server", string Unit = "/etc/systemd/system/wdtt.service",
-    string Lock = "/run/lock/wdtt-plus-update.lock", string Ownership = "/var/lib/wdtt-server-installer/ownership");
+    string Lock = "/run/lock/wdtt-plus-update.lock", string Ownership = "/var/lib/wdtt-server-installer/ownership",
+    string OperationTool = "/var/lib/wdtt-server-installer/update-runtime/runtime");
 
 internal static class DeployScripts
 {
-    internal static string VerifyResetPassword(string password, DeployPaths? paths = null)
+    internal static string VerifyResetPassword(string password, DeployPaths? paths = null, string? operationTool = null)
     {
         byte[] bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(password);
         string encoded;
         try { encoded = Convert.ToBase64String(bytes); }
         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
-        return Context(paths) + """
+        return Context(paths) + (operationTool == null ? "" : $"OPERATION_TOOL={Quote(operationTool)}\n") + """
             lock
             inspect >/dev/null
             case "$owner" in app|preserved) ;; *) exit 2 ;; esac
             [ "$pending" = none ] || exit 2
+            if [ -x "$OPERATION_TOOL" ]; then
+            "$OPERATION_TOOL" util verify-reset "$CONFIG/passwords.json" <<'WDTT_NATIVE_RESET'
+            """ + $"\n{encoded}\nWDTT_NATIVE_RESET\n" + """
+            else
             python3 - "$CONFIG/passwords.json" <<'WDTT_RESET_PASSWORD'
             import base64,hmac,json,os,stat,sys
             def unique(pairs):
@@ -35,6 +40,7 @@ internal static class DeployScripts
             valid=hmac.compare_digest(data['main_password'].encode('utf-8'),provided.encode('utf-8'))
             print('WDTT_DEPLOY_PASSWORD='+('ok' if valid else 'invalid'))
             WDTT_RESET_PASSWORD
+            fi
             """ + "\n";
     }
     internal static string PromoteLegacyUnit() => """
@@ -44,7 +50,7 @@ internal static class DeployScripts
         mv -f -- "$promoted" "$WDTT_SYSTEMD_UNIT_PATH"
         """ + "\n";
     internal static string RestoreSettings(string? database = "/etc/wdtt/passwords.json") =>
-        "settings=$(python3 - " + (database == null ? "\"$CONFIG/passwords.json\"" : Quote(database)) + " <<'WDTT_SAVED_SETTINGS'\n" + """
+        "settings=$(if [ -x \"$OPERATION_TOOL\" ]; then \"$OPERATION_TOOL\" util saved-settings " + (database == null ? "\"$CONFIG/passwords.json\"" : Quote(database)) + "; else python3 - " + (database == null ? "\"$CONFIG/passwords.json\"" : Quote(database)) + " <<'WDTT_SAVED_SETTINGS'\n" + """
         import ipaddress,json,sys
         def unique(pairs):
             result={}
@@ -62,6 +68,7 @@ internal static class DeployScripts
         if type(limit)!=int or not 1<=limit<=1000000: raise ValueError('invalid saved limit')
         print(int(ports[0]),int(ports[1]),limit,','.join(dns))
         WDTT_SAVED_SETTINGS
+        fi
         ) || { echo 'Не удалось проверить сохранённые порты и DNS; восстановление не запущено.' >&2; exit 2; }
         read -r WDTT_DTLS_PORT WDTT_WG_PORT WDTT_MAX_PASSWORDS WDTT_DNS <<< "$settings"
         export WDTT_DTLS_PORT WDTT_WG_PORT WDTT_MAX_PASSWORDS WDTT_DNS
@@ -71,7 +78,7 @@ internal static class DeployScripts
     {
         var p = paths ?? new();
         string manualTransaction = p.Ownership[..p.Ownership.LastIndexOf('/')] + "/transaction";
-        return $"PRODUCTION={(paths == null ? 1 : 0)}\nTARGET_VERSION={DeployContract.ServerVersion}\nBACKUP={Quote(p.Backup)}\nCONFIG={Quote(p.Config)}\nBINARY={Quote(p.Binary)}\nUNIT={Quote(p.Unit)}\nLOCK={Quote(p.Lock)}\nOWNERSHIP={Quote(p.Ownership)}\nMANUAL_TRANSACTION={Quote(manualTransaction)}\n" + """
+        return $"PRODUCTION={(paths == null ? 1 : 0)}\nTARGET_VERSION={DeployContract.ServerVersion}\nBACKUP={Quote(p.Backup)}\nCONFIG={Quote(p.Config)}\nBINARY={Quote(p.Binary)}\nUNIT={Quote(p.Unit)}\nLOCK={Quote(p.Lock)}\nOWNERSHIP={Quote(p.Ownership)}\nOPERATION_TOOL={Quote(p.OperationTool)}\nMANUAL_TRANSACTION={Quote(manualTransaction)}\n" + """
             set -euo pipefail
             umask 077
             regular() { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %h "$1")" = 1 ]; }
@@ -88,7 +95,7 @@ internal static class DeployScripts
               exec 9<"$LOCK"
               flock -n 9 || exit 2
             }
-            phase() { printf '%s\n' "$1" > "$BACKUP/state.next"; mv -f -- "$BACKUP/state.next" "$BACKUP/state"; }
+            phase() { printf '%s\n' "$1" > "$BACKUP/state.next"; mv -f -- "$BACKUP/state.next" "$BACKUP/state"; sync -f "$BACKUP"; }
             fresh_input_rules() {
               local pair protocol port status
               command -v iptables >/dev/null || return 0
@@ -236,6 +243,7 @@ internal static class DeployScripts
               else rm -f -- "$UNIT" || return 3; fi
               rm -rf -- "$CONFIG" || return 3
               if [ -f "$BACKUP/had_config" ]; then cp -a -- "$BACKUP/config" "$CONFIG" && diff -qr "$BACKUP/config" "$CONFIG" >/dev/null || return 3; fi
+              for path in "$BINARY" "$UNIT" "$CONFIG"; do [ ! -e "$path" ] || sync -f "$path" || return 3; done
               systemctl daemon-reload || return 3
               if [ -f "$BACKUP/was_enabled" ]; then systemctl enable wdtt >/dev/null 2>&1 || return 3
               elif [ -f "$BACKUP/had_service" ]; then systemctl disable wdtt >/dev/null 2>&1 || return 3; fi
@@ -243,6 +251,7 @@ internal static class DeployScripts
               else ! systemctl is-active --quiet wdtt || return 3; fi
               archive=$(mktemp -d "${BACKUP}.rolled-back.XXXXXX") || return 3
               mv -T -- "$BACKUP" "$archive/copy" || return 3
+              sync -f "$(dirname "$BACKUP")" || return 3
               echo WDTT_DEPLOY_ROLLBACK=ok
             }
             """ + "\nwdtt_mount_safety() {\n" + RestoreScripts.MountSafety + "\n}\n";
@@ -256,7 +265,7 @@ internal static class DeployScripts
           if [ "$links" -gt 1 ]; then echo {{prefix}}=binary_links; exit 0; fi
         fi
         """ + "\n";
-    internal static string Inspect(DeployPaths? paths = null) => Context(paths) + InspectionPrerequisites("WDTT_DEPLOY_BLOCKED") + "command -v python3 >/dev/null || { echo WDTT_DEPLOY_BLOCKED=python; exit 0; }\nif ! wdtt_mount_safety 2>/dev/null; then echo WDTT_DEPLOY_BLOCKED=mount; exit 0; fi\ninspect\n";
+    internal static string Inspect(DeployPaths? paths = null) => Context(paths) + InspectionPrerequisites("WDTT_DEPLOY_BLOCKED") + "if ! wdtt_mount_safety 2>/dev/null; then echo WDTT_DEPLOY_BLOCKED=mount; exit 0; fi\ninspect\n";
     internal static string Commit(string attempt, string fingerprint, DeployPaths? paths = null)
     {
         if (!Guid.TryParseExact(attempt, "D", out _) || !Regex.IsMatch(fingerprint, @"\A[0-9a-f]{64}\z")) throw new ArgumentException();
@@ -278,7 +287,7 @@ internal static class DeployScripts
             [ ! -e "$BACKUP/state" ] && [ ! -L "$BACKUP/state" ] || exit 2
             [ -z "$(find "$BACKUP" -mindepth 1 -maxdepth 1 ! -name config -print -quit)" ] || exit 2
             archive=$(mktemp -d "${BACKUP}.incomplete.XXXXXX")
-            mv -T -- "$BACKUP" "$archive/copy"
+            mv -T -- "$BACKUP" "$archive/copy"; sync -f "$(dirname "$BACKUP")"
             echo WDTT_DEPLOY_ARCHIVE=ok
             """ + "\n";
     }
@@ -306,7 +315,7 @@ internal static class DeployScripts
             if [ -f "$BACKUP/was_active" ] || [ ! -f "$BACKUP/had_service" ]; then systemctl is-active --quiet wdtt || exit 3
             else ! systemctl is-active --quiet wdtt || exit 3; fi
             archive=$(mktemp -d "${BACKUP}.completed.XXXXXX")
-            mv -T -- "$BACKUP" "$archive/copy"
+            mv -T -- "$BACKUP" "$archive/copy"; sync -f "$(dirname "$BACKUP")"
             echo WDTT_DEPLOY_FINALIZE=ok
             """ : """
             if backup_valid; then rollback; else
@@ -317,7 +326,7 @@ internal static class DeployScripts
               case "$owner" in app|legacy|preserved) ;; empty) [ ! -e "$BACKUP/was_active" ] && [ ! -e "$BACKUP/was_enabled" ] || exit 3 ;; *) exit 3 ;; esac
               [ ! -e "$BACKUP/was_active" ] || regular "$BACKUP/was_active" || exit 2
               if [ -f "$BACKUP/was_active" ]; then systemctl start wdtt; systemctl is-active --quiet wdtt || exit 3; fi
-              archive=$(mktemp -d "${BACKUP}.incomplete.XXXXXX"); mv -T -- "$BACKUP" "$archive/copy"
+              archive=$(mktemp -d "${BACKUP}.incomplete.XXXXXX"); mv -T -- "$BACKUP" "$archive/copy"; sync -f "$(dirname "$BACKUP")"
               echo WDTT_DEPLOY_ROLLBACK=ok
             fi
             """);
@@ -352,7 +361,7 @@ internal static class DeployScripts
             backup_valid
             phase applying
             """ + "\n";
-    internal static string Apply(string attempt, string stage, string expected, string binaryHash, bool fresh, DeployPaths? paths = null, string? installForTests = null, int dtls = 56000, int wg = 56001, int ssh = 22, bool reportProgress = false, bool reinstall = false)
+    internal static string Apply(string attempt, string stage, string expected, string binaryHash, bool fresh, DeployPaths? paths = null, string? installForTests = null, int dtls = 56000, int wg = 56001, int ssh = 22, bool reportProgress = false, bool reinstall = false, bool botSettings = false)
     {
         if (!Guid.TryParseExact(attempt, "D", out _) || !Regex.IsMatch(stage, @"\A/var/tmp/wdtt-plus-deploy-[0-9a-f]{32}\z") && paths == null ||
             !Regex.IsMatch(expected, @"\A[0-9a-f]{64}\z") || !Regex.IsMatch(binaryHash, @"\A[0-9a-f]{64}\z") || dtls is < 1 or > 65535 || wg is < 1 or > 65535 || ssh is < 1 or > 65535 || fresh && reinstall) throw new ArgumentException();
@@ -396,7 +405,7 @@ internal static class DeployScripts
             regular "$STAGE/server" && [ "$(sha256sum "$STAGE/server" | cut -d ' ' -f1)" = "$NEW_HASH" ] || exit 2
             chmod 755 "$STAGE/server"
             [ "$(timeout 10 "$STAGE/server" --version)" = "$TARGET_VERSION" ] || exit 2
-            for tool in cp cmp diff sha256sum find sort xargs stat mktemp du df awk flock install; do command -v "$tool" >/dev/null || exit 2; done
+            for tool in cp cmp diff sha256sum find sort xargs stat mktemp du df awk flock install sync; do command -v "$tool" >/dev/null || exit 2; done
             required=32768
             for path in "$CONFIG" "$BINARY" "$UNIT"; do if [ -e "$path" ]; then required=$((required + $(du -sk "$path" | awk '{print $1}'))); fi; done
             available=$(df -Pk "$(dirname "$BACKUP")" | awk 'NR==2 {print $4}')
@@ -428,7 +437,8 @@ internal static class DeployScripts
               elif [ "$PRODUCTION" != 1 ]; then cmp -s "$BACKUP/wdtt.service" "$UNIT"
               else exit 3; fi
             fi
-            if [ -f "$BACKUP/had_config" ] && [ "$REINSTALL" != 1 ]; then diff -qr "$BACKUP/config" "$CONFIG" >/dev/null; fi
+            """ + "\n" + (botSettings ? DeployBotScripts.ApplyAndVerify() : "if [ -f \"$BACKUP/had_config\" ] && [ \"$REINSTALL\" != 1 ]; then diff -qr \"$BACKUP/config\" \"$CONFIG\" >/dev/null; fi\n") + """
+            for path in "$BINARY" "$UNIT" "$CONFIG"; do [ ! -e "$path" ] || sync -f "$path"; done
             systemctl daemon-reload
             # Canonical service creation enables it; retain the previous choice on reset.
             if [ "$REINSTALL" = 1 ] && [ "$restoring" != 1 ] && [ "$enabled" != 1 ]; then systemctl disable wdtt >/dev/null 2>&1; fi

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,10 @@ type udpPacketWriter interface {
 	WriteTo([]byte, net.Addr) (int, error)
 }
 
+type udpControlPacketWriter interface {
+	WriteMsgUDP([]byte, []byte, *net.UDPAddr) (int, int, error)
+}
+
 type opportunisticUDPWriteResult struct {
 	n   int
 	err error
@@ -59,6 +64,7 @@ type opportunisticUDPWriteResult struct {
 type opportunisticUDPWriteRequest struct {
 	payload []byte
 	addr    net.Addr
+	control []byte
 	result  chan opportunisticUDPWriteResult
 	state   atomic.Uint32
 }
@@ -186,6 +192,16 @@ func (w *opportunisticUDPWriter) writeTo(
 	connectionClosed <-chan struct{},
 	writeDeadline <-chan struct{},
 ) (int, error) {
+	return w.writeToWithControl(payload, addr, nil, connectionClosed, writeDeadline)
+}
+
+func (w *opportunisticUDPWriter) writeToWithControl(
+	payload []byte,
+	addr net.Addr,
+	control []byte,
+	connectionClosed <-chan struct{},
+	writeDeadline <-chan struct{},
+) (int, error) {
 	if w == nil || w.direct == nil {
 		return 0, net.ErrClosed
 	}
@@ -208,7 +224,7 @@ func (w *opportunisticUDPWriter) writeTo(
 				w.finishDirectWrite()
 				return 0, err
 			}
-			result := w.writeSingleResult(payload, addr)
+			result := w.writeSingleResult(payload, addr, control)
 			w.finishDirectWrite()
 			return result.n, result.err
 		}
@@ -216,6 +232,7 @@ func (w *opportunisticUDPWriter) writeTo(
 			request := w.requestsPool.Get().(*opportunisticUDPWriteRequest)
 			request.payload = append(request.payload[:0], payload...)
 			request.addr = addr
+			request.control = append(request.control[:0], control...)
 			request.state.Store(opportunisticUDPWriteQueued)
 
 			tail := (w.queueHead + w.queueLen) % len(w.queue)
@@ -314,6 +331,7 @@ func (w *opportunisticUDPWriter) recycleRequest(request *opportunisticUDPWriteRe
 		request.payload = request.payload[:0]
 	}
 	request.addr = nil
+	request.control = request.control[:0]
 	w.requestsPool.Put(request)
 }
 
@@ -425,6 +443,7 @@ func (w *opportunisticUDPWriter) processWriteRequests(
 		messages[i] = ipv4.Message{
 			Buffers: buffers[i : i+1],
 			Addr:    request.addr,
+			OOB:     request.control,
 		}
 	}
 	w.writeBatch(requests, messages[:len(requests)])
@@ -435,15 +454,28 @@ func (w *opportunisticUDPWriter) processWriteRequests(
 }
 
 func (w *opportunisticUDPWriter) writeSingle(request *opportunisticUDPWriteRequest) {
-	request.result <- w.writeSingleResult(request.payload, request.addr)
+	request.result <- w.writeSingleResult(request.payload, request.addr, request.control)
 }
 
 func (w *opportunisticUDPWriter) writeSingleResult(
 	payload []byte,
 	addr net.Addr,
+	control []byte,
 ) opportunisticUDPWriteResult {
 	w.stats.singleWrites.Add(1)
-	n, err := w.direct.WriteTo(payload, addr)
+	var n int
+	var err error
+	if len(control) == 0 {
+		n, err = w.direct.WriteTo(payload, addr)
+	} else if direct, ok := w.direct.(udpControlPacketWriter); ok {
+		if udpAddr, ok := addr.(*net.UDPAddr); ok {
+			n, _, err = direct.WriteMsgUDP(payload, control, udpAddr)
+		} else {
+			err = errors.New("udp: source-address control requires a UDP destination")
+		}
+	} else {
+		err = errors.New("udp: source-address control is unavailable")
+	}
 	if err == nil && n != len(payload) {
 		err = io.ErrShortWrite
 	}
@@ -504,6 +536,7 @@ type opportunisticUDPListener struct {
 	writer     *opportunisticUDPWriter
 
 	readBatchSize int
+	controlSize   int
 	acceptFilter  func([]byte) bool
 	acceptCh      chan *opportunisticUDPConn
 	doneCh        chan struct{}
@@ -511,7 +544,7 @@ type opportunisticUDPListener struct {
 
 	mu        sync.Mutex
 	accepting bool
-	conns     map[string]*opportunisticUDPConn
+	conns     map[opportunisticUDPConnKey]*opportunisticUDPConn
 	readErr   error
 	closeErr  error
 
@@ -522,6 +555,9 @@ type opportunisticUDPListener struct {
 type opportunisticUDPConn struct {
 	listener *opportunisticUDPListener
 	remote   net.Addr
+	local    net.Addr
+	key      opportunisticUDPConnKey
+	control  []byte
 	buffer   *packetio.Buffer
 
 	doneCh        chan struct{}
@@ -529,6 +565,11 @@ type opportunisticUDPConn struct {
 	closed        atomic.Bool
 	accepted      bool
 	writeDeadline *deadline.Deadline
+}
+
+type opportunisticUDPConnKey struct {
+	remote string
+	local  netip.Addr
 }
 
 func listenOpportunisticUDP(
@@ -566,6 +607,10 @@ func listenOpportunisticUDP(
 	if config.WriteBufferSize > 0 {
 		_ = packetConn.SetWriteBuffer(config.WriteBufferSize)
 	}
+	controlSize, err := enableOpportunisticUDPDestination(packetConn, network)
+	if err != nil {
+		return nil, err
+	}
 
 	var batchIO *ipv4.PacketConn
 	if runtime.GOOS == "linux" && network != "udp6" &&
@@ -590,12 +635,13 @@ func listenOpportunisticUDP(
 		batchRead:     batchReader,
 		writer:        writer,
 		readBatchSize: config.ReadBatchSize,
+		controlSize:   controlSize,
 		acceptFilter:  config.AcceptFilter,
 		acceptCh:      make(chan *opportunisticUDPConn, config.Backlog),
 		doneCh:        make(chan struct{}),
 		readDoneCh:    make(chan struct{}),
 		accepting:     true,
-		conns:         make(map[string]*opportunisticUDPConn),
+		conns:         make(map[opportunisticUDPConnKey]*opportunisticUDPConn),
 	}
 	activeOpportunisticUDPWriteStats.Store(&writer.stats)
 	go listener.readLoop()
@@ -609,8 +655,8 @@ func (l *opportunisticUDPListener) Accept() (net.PacketConn, net.Addr, error) {
 		case conn := <-l.acceptCh:
 			l.mu.Lock()
 			if !l.accepting || conn.closed.Load() {
-				if current := l.conns[conn.remote.String()]; current == conn {
-					delete(l.conns, conn.remote.String())
+				if current := l.conns[conn.key]; current == conn {
+					delete(l.conns, conn.key)
 				}
 				shouldClose := !l.accepting && len(l.conns) == 0
 				l.mu.Unlock()
@@ -724,14 +770,14 @@ func (l *opportunisticUDPListener) readBatchLoop() error {
 	messages := make([]ipv4.Message, l.readBatchSize)
 	for i := range messages {
 		messages[i].Buffers = [][]byte{make([]byte, opportunisticUDPReceiveMTU)}
-		messages[i].OOB = make([]byte, 40)
+		messages[i].OOB = make([]byte, l.controlSize)
 	}
 	for {
 		n, err := l.batchRead.ReadBatch(messages, 0)
 		for i := 0; i < n; i++ {
 			message := &messages[i]
 			if message.N > 0 && message.Addr != nil {
-				l.dispatchMessage(message.Addr, message.Buffers[0][:message.N])
+				l.dispatchMessage(message.Addr, message.OOB[:message.NN], message.Buffers[0][:message.N])
 			}
 			message.N = 0
 		}
@@ -743,17 +789,30 @@ func (l *opportunisticUDPListener) readBatchLoop() error {
 
 func (l *opportunisticUDPListener) readLoopSingle() error {
 	buffer := make([]byte, opportunisticUDPReceiveMTU)
+	control := make([]byte, l.controlSize)
 	for {
-		n, remote, err := l.packetConn.ReadFrom(buffer)
+		if l.controlSize == 0 {
+			n, remote, err := l.packetConn.ReadFrom(buffer)
+			if err != nil {
+				return err
+			}
+			l.dispatchMessage(remote, nil, buffer[:n])
+			continue
+		}
+		n, controlLen, _, remote, err := l.packetConn.ReadMsgUDP(buffer, control)
 		if err != nil {
 			return err
 		}
-		l.dispatchMessage(remote, buffer[:n])
+		l.dispatchMessage(remote, control[:controlLen], buffer[:n])
 	}
 }
 
-func (l *opportunisticUDPListener) dispatchMessage(remote net.Addr, payload []byte) {
-	conn, ok := l.connectionFor(remote, payload)
+func (l *opportunisticUDPListener) dispatchMessage(remote net.Addr, control, payload []byte) {
+	local, ok := opportunisticUDPLocalDestination(control, l.packetConn.LocalAddr().(*net.UDPAddr), l.controlSize > 0)
+	if !ok {
+		return
+	}
+	conn, ok := l.connectionFor(remote, local, payload)
 	if ok {
 		_, _ = conn.buffer.Write(payload)
 	}
@@ -761,12 +820,13 @@ func (l *opportunisticUDPListener) dispatchMessage(remote net.Addr, payload []by
 
 func (l *opportunisticUDPListener) connectionFor(
 	remote net.Addr,
+	local netip.Addr,
 	payload []byte,
 ) (*opportunisticUDPConn, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	key := remote.String()
+	key := opportunisticUDPConnKey{remote: remote.String(), local: local}
 	if conn, ok := l.conns[key]; ok && !conn.closed.Load() {
 		return conn, true
 	}
@@ -780,9 +840,17 @@ func (l *opportunisticUDPListener) connectionFor(
 	conn := &opportunisticUDPConn{
 		listener:      l,
 		remote:        remote,
+		local:         l.packetConn.LocalAddr(),
+		key:           key,
 		buffer:        packetio.NewBuffer(),
 		doneCh:        make(chan struct{}),
 		writeDeadline: deadline.New(),
+	}
+	if local.IsValid() {
+		conn.local = &net.UDPAddr{IP: local.AsSlice(), Port: l.packetConn.LocalAddr().(*net.UDPAddr).Port, Zone: local.Zone()}
+		if l.controlSize > 0 {
+			conn.control = opportunisticUDPReplyControl(local)
+		}
 	}
 	select {
 	case l.acceptCh <- conn:
@@ -796,8 +864,8 @@ func (l *opportunisticUDPListener) connectionFor(
 
 func (l *opportunisticUDPListener) removeConn(conn *opportunisticUDPConn) {
 	l.mu.Lock()
-	if current := l.conns[conn.remote.String()]; current == conn {
-		delete(l.conns, conn.remote.String())
+	if current := l.conns[conn.key]; current == conn {
+		delete(l.conns, conn.key)
 	}
 	shouldClose := !l.accepting && len(l.conns) == 0
 	l.mu.Unlock()
@@ -819,9 +887,10 @@ func (c *opportunisticUDPConn) WriteTo(payload []byte, _ net.Addr) (int, error) 
 		return 0, context.DeadlineExceeded
 	default:
 	}
-	return c.listener.writer.writeTo(
+	return c.listener.writer.writeToWithControl(
 		payload,
 		c.remote,
+		c.control,
 		c.doneCh,
 		c.writeDeadline.Done(),
 	)
@@ -844,7 +913,7 @@ func (c *opportunisticUDPConn) closeLocal() error {
 }
 
 func (c *opportunisticUDPConn) LocalAddr() net.Addr {
-	return c.listener.Addr()
+	return c.local
 }
 
 func (c *opportunisticUDPConn) SetDeadline(value time.Time) error {

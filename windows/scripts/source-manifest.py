@@ -12,7 +12,7 @@ sys.dont_write_bytecode = True
 from package_version import read_release_date
 
 GENERATED_DIRS = {"bin", "obj", ".gradle", ".kotlin", ".vs", "TestResults", "__pycache__"}
-GENERATED_FILES = {"app/src/main/assets/server"}
+GENERATED_FILES = {"app/src/main/assets/server", "app/src/main/assets/server-operation"}
 
 
 def digest(path: Path) -> str:

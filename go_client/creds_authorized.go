@@ -195,8 +195,10 @@ func classifyAuthorizedVKError(err error) (string, string, bool) {
 		return "captcha", "Пройдите проверку VK в настройках авторизованных звонков", true
 	case "LIMITED":
 		return "limited", "VK временно ограничил запросы", true
+	case "VK_7", "VK_15", "VK_1051":
+		return "auth_required", "VK не разрешил действие; проверьте вход в настройках аккаунта VK", true
 	case "CALL_UNAVAILABLE":
-		return "dead", "Звонок закрыт или ссылка недоступна", true
+		return "dead", "VK не разрешил присоединиться к этому звонку; повторите позже или выберите другую сохранённую ссылку", true
 	default:
 		return "network", "Не удалось получить ответ от авторизованной сессии VK", true
 	}

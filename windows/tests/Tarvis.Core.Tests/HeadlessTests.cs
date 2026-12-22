@@ -228,7 +228,8 @@ public sealed class HeadlessTests : IDisposable
             new("vpn_ready", 0, 1, "vpn", "Ethernet", [], VpnInterfaceIndex: 12),
             new(1, at, [new("dns_config", "dns_config_ok", 1), new("dns", "dns_ok", 1), new("route", "route_ok", 1), new("vpn", "https_ok", 2, 200)]))));
         Assert.Equal(expired ? 3 : 0, probe.Exit);
-        Assert.Equal(!expired, probe.Out.Contains("HTTPS подтверждён"));
+        Assert.Equal(!expired, probe.Out.Contains("VPN: HTTPS подтверждён"));
+        if (expired) Assert.Contains("Предыдущая проверка подключения (устарела", probe.Out);
     }
     [Fact]
     public async Task CancelledOrInvalidUtf8ExportCannotDamageAnExistingFile()

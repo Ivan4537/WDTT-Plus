@@ -30,7 +30,7 @@
       "tarvis.core": {
         "type": "Project",
         "dependencies": {
-          "Tarvis.Protocol": "[20.0.0, )",
+          "Tarvis.Protocol": "[23.0.0, )",
           "ZXing.Net": "[0.16.11, )"
         }
       },

@@ -15,6 +15,9 @@ public sealed class VkAccountDiagnosticsTests
         Assert.Contains("Неизвестен результат создания: да", report);
         foreach (string secret in new[] { "private-user-name", "private-avatar", "private-hash", "private-scope", "12345" }) Assert.DoesNotContain(secret, report);
         Assert.Contains("другой код", string.Join(';', VkAccountDiagnostics.Facts(new Profile(), view with { Status = "private-error" }).Select(x => x.Value)));
+        string recovery = SupportDiagnostics.Build(VkAccountDiagnostics.Facts(new Profile(), view with { RecoveryWaiting = 2, SessionRecoveredAt = 123456789 }), "", "", []);
+        Assert.Contains("Сессий ожидают автоматического восстановления: 2", recovery);
+        Assert.Contains("Автоматическое восстановление выполнялось: да", recovery);
     }
     [Fact]
     public void UnloadedAccountIsReportedAsUnknownWithoutCreatingRuntime()

@@ -92,6 +92,7 @@ public sealed class TrayPresentationTests
     [InlineData("vpn_ready", TrayIndicator.Vpn)]
     [InlineData("proxy_ready", TrayIndicator.Proxy)]
     [InlineData("connecting", TrayIndicator.Connecting)]
+    [InlineData("waiting_network", TrayIndicator.Attention)]
     [InlineData("checking_hashes", TrayIndicator.Connecting)]
     [InlineData("user_interaction_required", TrayIndicator.Attention)]
     [InlineData("error", TrayIndicator.Error)]

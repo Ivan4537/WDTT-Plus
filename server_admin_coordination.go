@@ -18,7 +18,7 @@ func adminCommandReadOnly(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "list", "details", "export-client-state", "backup-status", "backup-list", "backup-verify", "backup-export", "safe-inspect":
+	case "list", "presence", "details", "export-client-state", "backup-status", "backup-list", "backup-verify", "backup-export", "safe-inspect":
 		return true
 	}
 	return false

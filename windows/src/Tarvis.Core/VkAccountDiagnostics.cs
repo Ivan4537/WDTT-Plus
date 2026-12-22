@@ -33,7 +33,9 @@ public static class VkAccountDiagnostics
         facts.Add(new("Звонки ВК", "Вход в загруженной сессии", view.Uid > 0 ? "сохранён" : "нет"));
         facts.Add(new("Звонки ВК", "Последний код аккаунта", Code(view.Status)));
         facts.Add(new("Звонки ВК", "Доступ для новых действий, последнее состояние", Code(view.AccessIssue)));
-        facts.Add(new("Звонки ВК", "Восстановление сессии ожидает разрешения", view.RenewalPending ? "да" : "нет"));
+        facts.Add(new("Звонки ВК", "Повтор после потерянного ответа ожидает разрешения", view.RenewalPending ? "да" : "нет"));
+        facts.Add(new("Звонки ВК", "Сессий ожидают автоматического восстановления", view.RecoveryWaiting.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        facts.Add(new("Звонки ВК", "Автоматическое восстановление выполнялось", view.SessionRecoveredAt > 0 ? "да" : "нет"));
         facts.Add(new("Звонки ВК", "Неизвестен результат создания", view.CreationBlocked ? "да" : "нет"));
         facts.Add(new("Звонки ВК", "Получено хешей до применения", view.Hashes.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)));
         return facts;

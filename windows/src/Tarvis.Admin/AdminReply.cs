@@ -22,6 +22,8 @@ public sealed partial class AdminClientInfo
 
 public sealed partial class AdminReply
 {
+    public bool ClientPresenceSupported { get; private init; }
+    public IReadOnlyList<AdminClientPresence> Presence { get; private init; } = [];
     public string ServerVersion { get; private init; } = "";
     public string PublicHost { get; private init; } = "";
     public string EffectivePublicHost { get; private init; } = "";
@@ -59,6 +61,7 @@ public sealed partial class AdminReply
             // Сбой ответа сокета после изменяющей команды не доказывает её отмену.
             throw new AdminException(unavailable ? (operation.Mutating ? "uncertain" : "server_unavailable") : "rejected");
         }
+        if (operation.Name == "presence") return new() { Presence = ReadPresence(root) };
         root.TryGetProperty("server", out var server);
         bool limitsSupported = Number(server, "client_limits_version") >= 1;
         var clients = new List<AdminClientInfo>();
@@ -82,6 +85,7 @@ public sealed partial class AdminReply
         return new() { ServerVersion = Text(server, "wdtt_plus_version", 32), PublicHost = Text(server, "public_ip", 253),
             EffectivePublicHost = Text(server, "effective_public_ip", 253), ClientLimitsSupported = limitsSupported, DirectionalLimitsSupported = Number(server,"client_limits_version") >= 2, DefaultPorts = Text(server, "default_ports", 32),
             RestartRequired = Bool(root, "restart_required"), Clients = clients.AsReadOnly(), Client = client,
+            ClientPresenceSupported = Number(server, "client_presence_version") == 1,
             Settings = maintenance.Settings, Backups = maintenance.Backups, Backup = maintenance.Backup,
             Snapshot = maintenance.Snapshot, BackupSummary = maintenance.Backups?.Describe() ?? maintenance.Backup?.Describe() ?? "",
             RestartRequested = operation.Name == "restart", Owner = owner, ClientState = state };
@@ -97,7 +101,9 @@ public sealed partial class AdminReply
         return new() { Password = password, Label = label, Ports = ports, Status = status, Hashes = Text(item, "vk_hash", 4096),
             ExpiresAt = Number(item, "expires_at"), DownBytes = Number(item, "down_bytes"), UpBytes = Number(item, "up_bytes"),
             Bound = Text(item, "device_id", 256).Length > 0, History = AdminHistory.Read(item),
-            DeviceName = Text(item, "device_name", 512), LastSeen = Number(item, "device_last_seen"),
+            DeviceId = Text(item, "device_id", 256),
+            DeviceName = Text(item, "device_name", 512), LastSeen = Math.Max(Number(item, "device_last_seen"), Number(item, "connection_last_seen")),
+            ConnectionState = Text(item, "connection_state", 32), ConnectionCheckedAt = Number(item, "connection_checked_at"),
             Traffic = ReadTraffic(item, "Трафик клиента"), Device = ReadDevice(item), LimitsSupported = limitsSupported,
             Limits = item.TryGetProperty("limits", out var limits) ? ClientLimits.Read(limits) : new(),
             LimitsRevision = item.TryGetProperty("limits", out limits) ? Number(limits, "revision") : 0,
@@ -108,6 +114,23 @@ public sealed partial class AdminReply
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty(name, out var value)) return "";
         if (value.ValueKind != JsonValueKind.String || value.GetString()!.Length > limit) throw new InvalidDataException();
         return value.GetString()!;
+    }
+
+    private static IReadOnlyList<AdminClientPresence> ReadPresence(JsonElement root)
+    {
+        if (!root.TryGetProperty("presence", out var list) || list.ValueKind != JsonValueKind.Array || list.GetArrayLength() > 5000)
+            throw new InvalidDataException();
+        var result = new List<AdminClientPresence>();
+        var passwords = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in list.EnumerateArray())
+        {
+            string password = Text(item, "password", 1024), state = Text(item, "connection_state", 32);
+            long checkedAt = Number(item, "connection_checked_at"), seen = Number(item, "connection_last_seen");
+            if (password.Length == 0 || !passwords.Add(password) || state is not ("online" or "offline") ||
+                checkedAt is <= 0 or > 253402300799 || seen > 253402300799) throw new InvalidDataException();
+            result.Add(new(password, Text(item, "device_id", 256), state, checkedAt, seen));
+        }
+        return result.AsReadOnly();
     }
     private static long Number(JsonElement item, string name)
     {

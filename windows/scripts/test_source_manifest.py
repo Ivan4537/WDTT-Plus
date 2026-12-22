@@ -24,6 +24,24 @@ class SourceManifestTests(unittest.TestCase):
         (self.root / "windows/artifacts/x64/output.txt").write_text("output")
         module.verify(self.root, self.manifest)
 
+    def test_only_exact_rebuilt_native_assets_are_allowed(self):
+        asset = self.root / "app/src/main/assets/server-operation"
+        asset.parent.mkdir(parents=True)
+        asset.write_bytes(b"synthetic compiled helper")
+        module.verify(self.root, self.manifest)
+        extra = asset.with_name("server-operation-extra")
+        extra.write_bytes(b"unreviewed input")
+        with self.assertRaises(ValueError):
+            module.verify(self.root, self.manifest)
+        extra.unlink()
+        asset.unlink()
+        try:
+            asset.symlink_to(self.root / "main.cs")
+        except OSError:
+            self.skipTest("Symlinks unavailable on this host")
+        with self.assertRaises(ValueError):
+            module.verify(self.root, self.manifest)
+
     def test_changed_missing_and_added_sources_are_rejected(self):
         (self.root / "extra.cs").write_text("extra")
         with self.assertRaises(ValueError): module.verify(self.root, self.manifest)

@@ -215,7 +215,7 @@ func classifyHashCheckError(err error) (string, string) {
 		strings.Contains(text, "error 9008") ||
 		strings.Contains(text, "error_code:9000") ||
 		strings.Contains(text, "error_code:9008"):
-		return "dead", "Звонок не найден или закрыт"
+		return "dead", "ВК не разрешил присоединиться к этому звонку; повторите позже или выберите другую сохранённую ссылку"
 	case strings.Contains(text, "anon_blocked") || strings.Contains(text, "anonymous join is disabled"):
 		return "blocked", "VK отклонил анонимный вход по этой ссылке"
 	case strings.Contains(text, "call_full") || strings.Contains(text, "call is full"):

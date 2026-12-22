@@ -7,6 +7,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ServerClientsAccessTest {
+    @Test fun backgroundPresenceRetriesNetworkFailuresButDoesNotRepeatRejectedCredentials() {
+        assertTrue(isTransientServerPresenceFailure(java.net.SocketTimeoutException("timed out")))
+        assertTrue(isTransientServerPresenceFailure(IllegalStateException("SSH", java.net.ConnectException("connection refused"))))
+        assertFalse(isTransientServerPresenceFailure(IllegalStateException("auth fail", java.net.SocketException("closed"))))
+        assertFalse(isTransientServerPresenceFailure(IllegalStateException("главный пароль администратора не совпадает")))
+        assertFalse(isTransientServerPresenceFailure(IllegalArgumentException("invalid response")))
+    }
     @Test
     fun primaryServerAccessExplainsEveryLocalBlocker() {
         val key = "-----BEGIN OPENSSH PRIVATE KEY-----\ndGVzdA==\n-----END OPENSSH PRIVATE KEY-----"

@@ -38,7 +38,8 @@ public sealed partial class AdminClientInfo
 {
     public IReadOnlyList<AdminHistory> History { get; init; } = [];
     public string DeviceName { get; init; } = "";
-    public long LastSeen { get; init; }
+    private long lastSeen;
+    public long LastSeen { get => lastSeen; init => lastSeen = value; }
     public string Traffic { get; init; } = "";
 }
 

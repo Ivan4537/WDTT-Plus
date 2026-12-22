@@ -14,6 +14,8 @@ public sealed class ServerAccess
     public string PrivateKey { get; set; } = "";
     public string Passphrase { get; set; } = "";
     public string MainPassword { get; set; } = "";
+    public string BotAdminId { get; set; } = "";
+    public string BotToken { get; set; } = "";
     public bool Sudo { get; set; }
 
     public void Validate()
@@ -27,9 +29,12 @@ public sealed class ServerAccess
     // Saving configured access and every authenticated transport still call Validate.
     public void ValidateCredentials()
     {
+        // Cached bot values are not SSH credentials. An old/partial cache must
+        // not block access to the server or its explicit bot-disable action.
         if (!ConnectionLink.ValidHost(Host) || Port is < 1 or > 65535 ||
             !Regex.IsMatch(User, "\\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\\z") ||
             MainPassword.Length is < 1 or > 1024 || MainPassword.Any(char.IsControl) ||
+            BotAdminId.Length > 64 || BotToken.Length > 256 ||
             Password.Length > 4096 || Passphrase.Length > 4096 || PrivateKey.Length > 32768 ||
             (PrivateKey.Length == 0 ? Password.Length == 0 || Passphrase.Length != 0 : Password.Length != 0))
             throw new ProfileEditException("Проверьте SSH-адрес, порт, пользователя и главный пароль. Выберите один способ входа: пароль или закрытый ключ.");

@@ -30,6 +30,27 @@ func TestAuthorizedVKActionRequiredNeverRotatesHashesOrRetriesAccountRequests(t 
 	}
 }
 
+func TestAuthorizedVKSessionRecoveryWaitDoesNotRequireUserActionOrRotateHashes(t *testing.T) {
+	err := &authorizedVKError{code: "SESSION_RECOVERY_WAIT"}
+	if authorizedVKNeedsAction(err) || isTerminalGroupCredentialError(err) ||
+		shouldRotateHashAfterRepeatedCredentialError(err) || isHashFallbackCredentialError(err) {
+		t.Fatal("technical session cooldown must preserve the configured hash and remain recoverable")
+	}
+}
+
+func TestAuthorizedVKRequestDenialAndExpiredAccessAreNotClosedCalls(t *testing.T) {
+	for _, code := range []string{"VK_7", "VK_15", "VK_1051", "WEB_LOGIN_REQUIRED", "API_REFRESH_REQUIRED", "SESSION_EXPIRED"} {
+		status, _, ok := classifyAuthorizedVKError(&authorizedVKError{code: code})
+		if !ok || status == "dead" || shouldRotateHashAfterRepeatedCredentialError(&authorizedVKError{code: code}) {
+			t.Fatalf("request/access refusal treated as a closed call: %s", code)
+		}
+	}
+	_, message, _ := classifyAuthorizedVKError(&authorizedVKError{code: "CALL_UNAVAILABLE"})
+	if strings.Contains(strings.ToLower(message), "закрыт") {
+		t.Fatal("join refusal alone does not prove that the call was closed")
+	}
+}
+
 func TestAuthorizedVKConcurrentCancellationAndDuplicateReplies(t *testing.T) {
 	const count = 200
 	channels := make([]chan authorizedVKReply, count)

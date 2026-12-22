@@ -145,7 +145,7 @@ public sealed class ServerDeployRecoveryTests
     {
         var host = new Host(fault); var access = AdminTests.Access(); var deploy = host.Deploy; var plan = await deploy.InspectAsync(access);
         var error = await Assert.ThrowsAsync<AdminException>(() => deploy.ApplyAsync(access, plan, host.Bundle, 59980, 59981, 22, "1.1.1.1"));
-        Assert.Equal("uncertain", error.Code); Assert.Equal(1, host.Applies); Assert.Equal(1, host.Cleanups);
+        Assert.Equal("uncertain", error.Code); Assert.Equal(1, host.Applies); Assert.Equal(0, host.Cleanups);
         if (fault != "broken_rollback") Assert.Equal(0, host.Rollbacks);
     }
     [Theory]

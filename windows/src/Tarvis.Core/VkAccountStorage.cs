@@ -19,6 +19,10 @@ public sealed class VkAccountState
     public Dictionary<long, List<string>> Pools { get; set; } = [];
     public Dictionary<int, VkCallSession> Sessions { get; set; } = [];
     public HashSet<int> PendingSessions { get; set; } = [];
+    public HashSet<int> ExpiredSessions { get; set; } = [];
+    public Dictionary<int, long> PendingSessionTimes { get; set; } = [];
+    public Dictionary<int, List<long>> SessionRecoveryAttempts { get; set; } = [];
+    public long SessionRecoveredAt { get; set; }
     public Dictionary<int, string> Devices { get; set; } = [];
     public Dictionary<string, VkTurnCredentials> Turns { get; set; } = [];
     public Dictionary<string, long> CheckTimes { get; set; } = [];
@@ -37,12 +41,13 @@ public sealed class VkCreateAttempt
 }
 public sealed record VkCallSession(string Key, string Session, string Endpoint)
 { public override string ToString() => "VkCallSession [protected]"; }
-public sealed record VkTurnCredentials(bool Ok, string Username, string Password, string[] Addresses, long Until, bool Cached = false)
+public sealed record VkTurnCredentials(bool Ok, string Username, string Password, string[] Addresses, long Until, bool Cached = false,
+    [property: System.Text.Json.Serialization.JsonIgnore] bool SessionRecovered = false)
 { public override string ToString() => "VkTurnCredentials [protected]"; }
 public sealed record VkAccountChallenge(string Url, string Signature, long Uid, Dictionary<string, string> Parameters)
 { public override string ToString() => "VkAccountChallenge [protected]"; }
 public sealed record VkAccountView(long Uid, string Name, string Avatar, string Status, string AccessIssue,
-    long PauseUntil, string[] Hashes, bool CreationBlocked, bool RenewalPending)
+    long PauseUntil, string[] Hashes, bool CreationBlocked, bool RenewalPending, int RecoveryWaiting = 0, long SessionRecoveredAt = 0)
 { public override string ToString() => "VkAccountView [protected]"; }
 
 public sealed class VkAccountStorage : IDisposable
@@ -94,7 +99,11 @@ public sealed class VkAccountStorage : IDisposable
             if (plain.Length > 250000) throw new InvalidDataException();
             var value = JsonSerializer.Deserialize<VkAccountState>(plain) ?? throw new InvalidDataException();
             if (value.Format != 1 || value.Uid < 0 || value.ApiToken.Length > 8192 || value.Name.Length > 256 || value.Avatar.Length > 32768 ||
-                value.Sessions.Count > 64 || value.PendingSessions.Count > 64 || value.Turns.Count > 64 || value.Attempts.Count > 256)
+                value.Sessions.Count > 64 || value.PendingSessions.Count > 64 || value.Turns.Count > 64 || value.Attempts.Count > 256 ||
+                value.ExpiredSessions.Count > 64 || value.PendingSessionTimes.Count > 64 || value.SessionRecoveryAttempts.Count > 64 ||
+                value.ExpiredSessions.Any(x => x is < 0 or > 4096) || value.SessionRecoveredAt < 0 ||
+                value.PendingSessionTimes.Any(x => x.Key is < 0 or > 4096 || x.Value < 0) ||
+                value.SessionRecoveryAttempts.Any(x => x.Key is < 0 or > 4096 || x.Value.Count > 3 || x.Value.Any(t => t < 0)))
                 throw new InvalidDataException();
             if (value.Status.Length > 64 || value.Status.Any(c => !char.IsAsciiLetterUpper(c) && !char.IsAsciiDigit(c) && c != '_') ||
                 value.Name.Any(char.IsControl) || value.ApiToken.Any(char.IsControl) || value.Failures is < 0 or > 7 ||

@@ -27,11 +27,11 @@ public sealed class VkAccountNetwork : IVkAccountNetwork
             request.Headers.CacheControl = new() { NoStore = true };
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!response.IsSuccessStatusCode) throw new VkAccountException(response.StatusCode == HttpStatusCode.TooManyRequests ? "LIMITED" :
-                response.StatusCode == HttpStatusCode.Unauthorized ? uri.Host == "api.vk.ru" ? "API_REFRESH_REQUIRED" : "SESSION_EXPIRED" : "NETWORK");
+                response.StatusCode == HttpStatusCode.Unauthorized ? uri.Host == "api.vk.ru" ? "API_REFRESH_REQUIRED" : "SDK_401" : "NETWORK");
             byte[] body = await ReadAsync(response, 131072, ct);
             try { using var json = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 20 }); return json.RootElement.Clone(); }
             finally { CryptographicOperations.ZeroMemory(body); }
-        }, token);
+        }, token, preserveCompletedSession: fields.GetValueOrDefault("method") == "auth.anonymLogin");
     }
     public async Task<string> AvatarAsync(string url, CancellationToken token)
     {
@@ -47,17 +47,23 @@ public sealed class VkAccountNetwork : IVkAccountNetwork
             return VkAvatarImage.Valid(bytes) ? Convert.ToBase64String(bytes) : "";
         }, limit.Token);
     }
-    private static async Task<T> Request<T>(Func<HttpClient, CancellationToken, Task<T>> action, CancellationToken token)
+    private static async Task<T> Request<T>(Func<HttpClient, CancellationToken, Task<T>> action, CancellationToken token, bool preserveCompletedSession = false)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(token); limit.CancelAfter(TimeSpan.FromSeconds(25));
         try
         {
-            Underlay network = Select();
+            Underlay network;
+            try { network = Select(); }
+            catch (VkAccountException e) when (e.Code == "NETWORK_REQUIRED")
+            { throw new VkAccountException("NETWORK_REQUIRED", localGate: true); }
             using var handler = new SocketsHttpHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false,
                 ConnectCallback = async (context, ct) => await ConnectAsync(network, context.DnsEndPoint.Host, context.DnsEndPoint.Port, ct) };
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
             var result = await action(client, limit.Token);
-            if (!Same(network, Select())) throw new VkAccountException("NETWORK_CHANGED");
+            // The complete SDK reply arrived over the already bound physical
+            // socket and authenticated TLS. Save it before the next request
+            // selects a new underlay; dropping it would strand a pending login.
+            if (!preserveCompletedSession && !Same(network, Select())) throw new VkAccountException("NETWORK_CHANGED");
             return result;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new VkAccountException("TIMEOUT"); }
@@ -90,11 +96,17 @@ public sealed class VkAccountNetwork : IVkAccountNetwork
         }
         throw new VkAccountException("NETWORK");
     }
-    private static Socket BoundSocket(Underlay network, SocketType type, ProtocolType protocol)
+    private static Socket BoundSocket(Underlay network, SocketType type, ProtocolType protocol, AddressFamily family = AddressFamily.InterNetwork)
     {
         if (network.IPv4Index == 0) throw new VkAccountException("NETWORK_REQUIRED");
-        var socket = new Socket(AddressFamily.InterNetwork, type, protocol);
-        try { socket.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)31, IPAddress.HostToNetworkOrder(checked((int)network.IPv4Index))); return socket; }
+        if (family == AddressFamily.InterNetworkV6 && network.IPv6Index == 0) throw new VkAccountException("NETWORK_REQUIRED");
+        var socket = new Socket(family, type, protocol);
+        try
+        {
+            socket.SetSocketOption(family == AddressFamily.InterNetworkV6 ? SocketOptionLevel.IPv6 : SocketOptionLevel.IP, (SocketOptionName)31,
+                family == AddressFamily.InterNetworkV6 ? checked((int)network.IPv6Index) : IPAddress.HostToNetworkOrder(checked((int)network.IPv4Index)));
+            return socket;
+        }
         catch { socket.Dispose(); throw; }
     }
     private static async Task<IPAddress[]> ResolveAsync(Underlay network, string host, CancellationToken token)
@@ -104,8 +116,9 @@ public sealed class VkAccountNetwork : IVkAccountNetwork
         if (host.Length > 253 || labels.Any(x => x.Length is < 1 or > 63 || x.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-')))
             throw new VkAccountException("NETWORK_DNS");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        using var socket = BoundSocket(network, SocketType.Dgram, ProtocolType.Udp);
-        await socket.ConnectAsync(new IPEndPoint(IPAddress.Parse(network.Dns), 53), timeout.Token);
+        var resolver = IPAddress.Parse(network.Dns);
+        using var socket = BoundSocket(network, SocketType.Dgram, ProtocolType.Udp, resolver.AddressFamily);
+        await socket.ConnectAsync(new IPEndPoint(resolver, 53), timeout.Token);
         byte[] query = new byte[host.Length + 18]; RandomNumberGenerator.Fill(query.AsSpan(0, 2));
         query[2] = 1; query[5] = 1; int offset = 12;
         foreach (string label in labels) { query[offset++] = (byte)label.Length; offset += Encoding.ASCII.GetBytes(label, query.AsSpan(offset)); }

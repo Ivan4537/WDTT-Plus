@@ -190,7 +190,7 @@ public sealed class AdminProfileTests : IDisposable
         var primary = owner.PrepareLocal(store, 0, "example.org", 18, "main"); Assert.Empty(primary.Profiles[0].Connection.Hashes);
         Assert.True(primary.Profiles[0].VkTeams); Assert.Empty(AutomaticStartupProfile.Problem(primary));
         primary.Profiles[0].VkTeams = false; Assert.Equal("Мой профиль", primary.Profiles[0].Name);
-        Assert.Contains("добавьте VK-хеши", owner.DescribeLocal(primary, 0, "main")); Assert.Throws<ArgumentException>(() => RuntimeSettings.CreateStart(primary, 0));
+        Assert.Contains("В режиме «Без аккаунта» ВК-хеши не нужны.", owner.DescribeLocal(primary, 0, "main")); Assert.Throws<ArgumentException>(() => RuntimeSettings.CreateStart(primary, 0));
     }
     [Theory]
     [InlineData("unknown", "", "hash")][InlineData("custom", "127.0.0.1", "hash")][InlineData("custom", "::1", "hash")]

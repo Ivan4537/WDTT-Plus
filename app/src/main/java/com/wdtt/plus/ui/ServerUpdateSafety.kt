@@ -12,7 +12,7 @@ internal data class ServerUpdatePaths(
 )
 
 internal const val SERVER_UPDATE_PREPARE_TIMEOUT_MS = 180_000L
-internal const val SERVER_UPDATE_TARGET_VERSION = 22
+internal const val SERVER_UPDATE_TARGET_VERSION = 23
 
 /** Local forms are initialization input, never a source of truth after update/import. */
 internal fun shouldInitializeServerProfilesAfterDeploy(mode: DeployMode, hasImport: Boolean): Boolean =
@@ -94,6 +94,7 @@ internal fun serverUpdateShellContext(paths: ServerUpdatePaths = ServerUpdatePat
     wdtt_update_phase() {
       printf '%s\n' "${'$'}1" > "${'$'}BACKUP/state.next"
       mv -f -- "${'$'}BACKUP/state.next" "${'$'}BACKUP/state"
+      sync -f "${'$'}BACKUP"
     }
     wdtt_regular() { [ -f "${'$'}1" ] && [ ! -L "${'$'}1" ] && [ "${'$'}(stat -c %h "${'$'}1")" = 1 ]; }
     wdtt_rollback_new_input() {
@@ -144,12 +145,14 @@ internal fun serverUpdateShellContext(paths: ServerUpdatePaths = ServerUpdatePat
       local destination
       destination=${'$'}(mktemp -d "${'$'}{BACKUP}.incomplete.XXXXXX")
       mv -T -- "${'$'}BACKUP" "${'$'}destination/copy"
+      sync -f "${'$'}(dirname "${'$'}BACKUP")"
       printf 'WDTT_UPDATE_ARCHIVE=%s\n' "${'$'}destination"
     }
     wdtt_discard_backup() {
       local destination
       destination=${'$'}(mktemp -d "${'$'}{BACKUP}.completed.XXXXXX")
       mv -T -- "${'$'}BACKUP" "${'$'}destination/copy"
+      sync -f "${'$'}(dirname "${'$'}BACKUP")"
       # Retain the verified copy, including after a successful operation. Moving
       # it out of the active path unblocks deploy without destroying recovery.
     }
@@ -162,14 +165,12 @@ internal fun serverUpdateShellContext(paths: ServerUpdatePaths = ServerUpdatePat
       ! systemctl is-active --quiet wdtt
     }
     wdtt_mount_safety() {
-      python3 - "${'$'}CONFIG" "${'$'}BINARY" "${'$'}UNIT" <<'WDTT_UPDATE_MOUNTS'
-import os,re,sys
-paths=[os.path.abspath(p) for p in sys.argv[1:]]
-with open('/proc/self/mountinfo') as source:
-    for line in source:
-        mount=re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),line.split()[4])
-        if mount in paths or mount.startswith(paths[0]+'/'): raise ValueError('mounted WDTT path')
-WDTT_UPDATE_MOUNTS
+      (
+        while IFS=' ' read -r mount_id mount_parent mount_device mount_root mount_path mount_rest; do
+          printf -v mount_path '%b' "${'$'}mount_path"
+          case "${'$'}mount_path" in "${'$'}CONFIG"|"${'$'}CONFIG"/*|"${'$'}BINARY"|"${'$'}UNIT") exit 2 ;; esac
+        done < /proc/self/mountinfo
+      )
     }
     wdtt_cleanup_network() {
       [ -e "${'$'}CONFIG/.network-state.json" ] || [ -L "${'$'}CONFIG/.network-state.json" ] || return 0
@@ -200,7 +201,7 @@ internal fun prepareServerUpdateRollbackScript(
     ${if (allowFresh) "wdtt_empty_install" else if (allowIncomplete) "wdtt_incomplete_app_install" else "wdtt_app_install"}
     [ ! -e "${'$'}BACKUP" ] && [ ! -L "${'$'}BACKUP" ] || { echo WDTT_UPDATE_BACKUP=stale; exit 3; }
     stage=preflight
-    for tool in cp cmp diff sha256sum find sort xargs stat mktemp du df awk; do
+    for tool in cp cmp diff sha256sum find sort xargs stat mktemp du df awk sync; do
       command -v "${'$'}tool" >/dev/null || { printf 'error: для безопасного обновления требуется %s\n' "${'$'}tool"; exit 4; }
     done
     [ ! -e "${'$'}CONFIG" ] || wdtt_safe_tree "${'$'}CONFIG" || { echo 'error: небезопасная конфигурация'; exit 4; }
@@ -396,6 +397,7 @@ internal fun cleanupServerUpdateBackupScript(
     ! systemctl is-active --quiet wdtt || exit 3
     [ "${'$'}("${'$'}BINARY" --version)" = "$SERVER_UPDATE_TARGET_VERSION" ] || exit 3
     """.trimIndent() else "systemctl is-active --quiet wdtt || exit 3"}
+    for path in "${'$'}BINARY" "${'$'}UNIT" "${'$'}CONFIG"; do sync -f "${'$'}path"; done
     if [ -f "${'$'}BACKUP/format" ]; then wdtt_update_phase committed; fi
     # Move atomically out of the recovery path first. Interruption during deletion
     # cannot turn a successfully committed update into an incomplete active backup.
@@ -425,12 +427,18 @@ internal fun rollbackServerUpdateScript(
       systemctl disable wdtt >/dev/null 2>&1 || exit 3
     fi
     if [ -f "${'$'}BACKUP/had_binary" ]; then
-      install -m 755 "${'$'}BACKUP/wdtt-server" "${'$'}BINARY"
-      cmp -s "${'$'}BACKUP/wdtt-server" "${'$'}BINARY" || exit 3
+      replacement=${'$'}(mktemp "${'$'}{BINARY}.restore.XXXXXX")
+      install -m 755 "${'$'}BACKUP/wdtt-server" "${'$'}replacement"
+      cmp -s "${'$'}BACKUP/wdtt-server" "${'$'}replacement" || exit 3
+      sync -f "${'$'}replacement"
+      mv -f -- "${'$'}replacement" "${'$'}BINARY"
     else rm -f -- "${'$'}BINARY"; fi
     if [ -f "${'$'}BACKUP/had_service" ]; then
-      install -m 644 "${'$'}BACKUP/wdtt.service" "${'$'}UNIT"
-      cmp -s "${'$'}BACKUP/wdtt.service" "${'$'}UNIT" || exit 3
+      replacement=${'$'}(mktemp "${'$'}{UNIT}.restore.XXXXXX")
+      install -m 644 "${'$'}BACKUP/wdtt.service" "${'$'}replacement"
+      cmp -s "${'$'}BACKUP/wdtt.service" "${'$'}replacement" || exit 3
+      sync -f "${'$'}replacement"
+      mv -f -- "${'$'}replacement" "${'$'}UNIT"
     else rm -f -- "${'$'}UNIT"; fi
     # The complete validated backup remains untouched until restoration and
     # service verification succeed, including after an interrupted copy.
@@ -440,6 +448,9 @@ internal fun rollbackServerUpdateScript(
       diff -qr -- "${'$'}BACKUP/config" "${'$'}CONFIG" >/dev/null || exit 3
     fi
     systemctl daemon-reload
+    for path in "${'$'}BINARY" "${'$'}UNIT" "${'$'}CONFIG"; do
+      [ ! -e "${'$'}path" ] || sync -f "${'$'}path"
+    done
     if [ -f "${'$'}BACKUP/was_enabled" ]; then
       systemctl enable wdtt >/dev/null 2>&1
     elif [ -f "${'$'}BACKUP/had_service" ]; then

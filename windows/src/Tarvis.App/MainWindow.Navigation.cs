@@ -36,8 +36,7 @@ internal sealed partial class MainWindow
         DispatcherQueue.TryEnqueue(() =>
         {
             group.IsExpanded = expanded;
-            if (expanded && group.Tag is string section) NavigateTo(section);
-            else if (destinations.TryGetValue(currentSection, out var selected))
+            if (!expanded && destinations.TryGetValue(currentSection, out var selected))
             {
                 bool previous = navigating; navigating = true;
                 try { navigation.SelectedItem = selected; group.IsExpanded = false; }

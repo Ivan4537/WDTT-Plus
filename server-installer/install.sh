@@ -23,8 +23,8 @@ ensure_utf8_locale() {
 
 ensure_utf8_locale
 
-readonly INSTALLER_VERSION="0.22.0"
-readonly SUPPORTED_SERVER_VERSION="22"
+readonly INSTALLER_VERSION="0.23.3"
+readonly SUPPORTED_SERVER_VERSION="23"
 readonly DEPLOY_COMPATIBILITY_VERSION="1"
 readonly MANAGED_MARKER="Managed by WDTT Plus standalone server installer"
 readonly ANDROID_DEPLOY_MARKER="Managed by WDTT Plus Android deploy"
@@ -106,6 +106,10 @@ SOURCE_BINARY=""
 INITIAL_CONFIG=""
 OUTPUT_CONFIG=""
 PASSWORD_FILE=""
+BOT_CONFIG=""
+BOT_DISABLE=0
+BOT_SETTINGS_JSON=""
+BOT_QUESTION_ASKED=0
 EXPECTED_SHA256=""
 DTLS_PORT="$DEFAULT_DTLS_PORT"
 WG_PORT="$DEFAULT_WG_PORT"
@@ -240,6 +244,10 @@ usage() {
   --config ПУТЬ             Закрытый начальный passwords.json. Обязателен
                             только при первой установке.
   --output ПУТЬ             Новый файл для команды init-config.
+  --bot-config ПУТЬ         Закрытый JSON с admin_id и bot_token. Оба пустых
+                            значения сохраняют текущего бота, как и отсутствие параметра.
+  --disable-bot             Явно отключить бота: очистить его ID и токен после
+                            подтверждения плана. Не совмещается с --bot-config.
   --password-file ПУТЬ      Закрытый файл с паролем в первой строке для
                             неинтерактивного init-config.
   --sha256 HEX              Ожидаемый SHA-256 локального бинарника.
@@ -411,6 +419,17 @@ parse_args() {
                 PASSWORD_FILE="$2"
                 mark_option password_file
                 shift 2
+                ;;
+            --bot-config)
+                require_option_value "$1" "$#"
+                BOT_CONFIG="$2"
+                mark_option bot_config
+                shift 2
+                ;;
+            --disable-bot)
+                BOT_DISABLE=1
+                mark_option disable_bot
+                shift
                 ;;
             --sha256)
                 require_option_value "$1" "$#"
@@ -880,6 +899,7 @@ collect_install_questions() {
 
     log ""
     log "Интерактивная настройка. Пустой ответ принимает значение в скобках."
+    prompt_bot_settings "$kind"
     [[ -n "$SOURCE_BINARY" ]] ||
         prompt_required_path SOURCE_BINARY "Путь к локальному wdtt-server"
 
@@ -1056,9 +1076,23 @@ state_is_clean_claim() {
             ! -name '.standalone-state' \
             ! -name 'installer.lock' \
             ! -name 'backups' \
+            ! -name 'update-runtime' \
+            ! -name '.operation-input.*' \
             -print -quit 2>/dev/null || true
     )"
-    [[ -z "$unexpected" ]] && user_backup_tree_is_safe
+    [[ -z "$unexpected" ]] && operation_state_is_safe && user_backup_tree_is_safe
+}
+
+operation_state_is_safe() {
+    local path="$STATE_DIR/update-runtime" expected_owner
+    expected_owner="$(managed_owner_pair)"
+    if [[ -e "$path" || -L "$path" ]]; then
+        [[ -d "$path" && ! -L "$path" && "$(stat -c '%a' "$path")" == 700 &&
+            "$(stat -c '%u:%g' "$path")" == "$expected_owner" &&
+            -f "$path/marker" && ! -L "$path/marker" &&
+            "$(cat "$path/marker")" == 'TARVIS server operation supervisor, format 2' &&
+            -z "$(find "$path" -mindepth 1 \( -type l -o ! \( -type d -o -type f \) -o \( -type f -links +1 \) \) -print -quit)" ]] || return 1
+    fi
 }
 
 user_backup_tree_is_safe() {
@@ -1100,6 +1134,8 @@ android_backup_state_is_safe() {
                 ! -name '.standalone-state' \
                 ! -name 'firewall-state' \
                 ! -name '.test-service-active' \
+                ! -name 'update-runtime' \
+                ! -name '.operation-input.*' \
                 ! -name '.test-service-enabled' \
                 ! -name '.test-firewall-*' \
                 -print -quit 2>/dev/null || true
@@ -1111,10 +1147,19 @@ android_backup_state_is_safe() {
                 ! -name 'installer.lock' \
                 ! -name '.standalone-state' \
                 ! -name 'firewall-state' \
+                ! -name 'update-runtime' \
+                ! -name '.operation-input.*' \
                 -print -quit 2>/dev/null || true
         })"
     fi
     [[ -z "$unexpected" ]] || return 1
+    if [[ -e "$STATE_DIR/update-runtime" ]]; then
+        [[ -d "$STATE_DIR/update-runtime" && ! -L "$STATE_DIR/update-runtime" &&
+            "$(stat -c '%a' "$STATE_DIR/update-runtime")" == 700 &&
+            "$(stat -c '%u:%g' "$STATE_DIR/update-runtime")" == "$expected_owner" &&
+            -f "$STATE_DIR/update-runtime/marker" && ! -L "$STATE_DIR/update-runtime/marker" &&
+            "$(cat "$STATE_DIR/update-runtime/marker")" == 'TARVIS server operation supervisor, format 2' ]] || return 1
+    fi
     user_backup_tree_is_safe
 }
 
@@ -1370,7 +1415,7 @@ validate_host() {
     local utility
     for utility in \
         jq sha256sum stat awk find cp mv install flock df du cmp sed od tr \
-        wc grep head date readlink dirname mktemp base64 sort sync; do
+        wc grep head date readlink dirname mktemp base64 sort sync timeout; do
         command -v "$utility" >/dev/null 2>&1 || missing+=("$utility")
     done
     ((${#missing[@]} == 0)) ||
@@ -1513,8 +1558,11 @@ validate_initial_config() {
         (.main_password | type == "string" and length >= 8 and length <= 80) and
         (.main_password | contains("CHANGE_ME") | not) and
         (.main_password | test("[[:space:]|]") | not) and
-        (.admin_id == "") and
-        (.bot_token == "") and
+        (.admin_id | type == "string") and
+        (.bot_token | type == "string") and
+        (((.admin_id == "") and (.bot_token == "")) or
+            ((.admin_id | test("^-?[1-9][0-9]{0,17}$")) and
+             (.bot_token | length <= 256 and test("^[0-9]+:[A-Za-z0-9_-]+$")))) and
         (.dns == $expected_dns) and
         (.max_passwords == $expected_max_passwords) and
         (.default_ports == $expected_ports) and
@@ -2213,10 +2261,13 @@ print_plan() {
   unit:        $UNIT_PATH
   данные:      $CONFIG_DIR
   состояние:  $STATE_DIR
+  защита:     $STATE_DIR/update-runtime
+  автозапуск восстановления: wdtt-update-recovery.service (только собственные ссылки systemd)
   DTLS:        0.0.0.0:$DTLS_PORT/udp
   WG:          $WG_PORT/udp (внутренний транспорт)
   порт Android:$CLIENT_PORT/udp (на телефоне)
   DNS:         $DNS_VALUE
+  Telegram-бот:$(if [[ "$BOT_DISABLE" == 1 ]]; then printf ' отключить; ID администратора и токен будут удалены из настроек'; elif [[ -n "$BOT_SETTINGS_JSON" ]] && ! bot_settings_match "$DATABASE_PATH" 2>/dev/null; then printf ' применить заполненные поля'; else printf ' сохранить текущие настройки / начальную конфигурацию'; fi)
   WireGuard:   $(friendly_wg_backend "$WG_BACKEND")
   воркеры:     $MAX_WORKERS на доступ (0 = без лимита)
   handshakes:  $MAX_HANDSHAKES одновременно, rate $HANDSHAKE_RATE/с
@@ -2500,6 +2551,7 @@ previous_firewall_removed=$PREVIOUS_FIREWALL_REMOVED
 EOF
     chmod 0600 "$pending"
     mv -f "$pending" "$TRANSACTION_PATH"
+    sync -f "$STATE_DIR"
 }
 
 load_and_validate_journal() {
@@ -2720,6 +2772,7 @@ expected_managed_files_match() {
 
 database_settings_match() {
     local desired_ports="${DTLS_PORT},${WG_PORT},${CLIENT_PORT}"
+    bot_settings_match "$DATABASE_PATH" || return 1
     jq -e \
         --arg default_ports "$desired_ports" \
         --arg dns "$DNS_VALUE" \
@@ -2992,7 +3045,7 @@ stage_owned_database_settings() {
     current_max="$(jq -r '.max_passwords // 0' "$DATABASE_PATH")"
     if [[ "$current_ports" == "$desired_ports" &&
         "$current_dns" == "$DNS_VALUE" &&
-        "$current_max" == "$MAX_PASSWORDS" ]]; then
+        "$current_max" == "$MAX_PASSWORDS" ]] && bot_settings_match "$DATABASE_PATH"; then
         STAGED_DATABASE_UPDATE=0
         return 0
     fi
@@ -3024,6 +3077,7 @@ stage_owned_database_settings() {
             .
         end
     ' "$DATABASE_PATH" >"$STAGING_DIR/passwords.updated.json"
+    apply_bot_settings "$STAGING_DIR/passwords.updated.json"
     chmod 0600 "$STAGING_DIR/passwords.updated.json"
     validate_database_schema "$STAGING_DIR/passwords.updated.json"
     STAGED_DATABASE_UPDATE=1
@@ -3044,6 +3098,7 @@ stage_installation() {
             warn "Начальная конфигурация изменилась после проверки."
             return 1
         fi
+        apply_bot_settings "$STAGING_DIR/passwords.json"
     fi
     if [[ "$INSTALL_KIND" == "handoff" ]]; then
         write_android_handoff_unit "$STAGING_DIR/wdtt.service"
@@ -3164,6 +3219,13 @@ verify_installed_files() {
     local installed_server_version
     installed_server_version="$("$BINARY_PATH" --version 2>/dev/null | head -n 1 || true)"
     [[ "$installed_server_version" == "$SUPPORTED_SERVER_VERSION" ]] || return 1
+}
+
+sync_managed_payload() {
+    local path
+    for path in "$BINARY_PATH" "$UNIT_PATH" "$CONFIG_DIR" "$NETWORK_HELPER_PATH" "$OWNERSHIP_PATH"; do
+        [[ ! -e "$path" ]] || sync -f "$path" || return 1
+    done
 }
 
 start_and_verify_service() {
@@ -3588,6 +3650,7 @@ rollback_loaded_transaction() {
         case "$TRANSACTION_PHASE" in
             backup_complete|files_replacing|files_replaced|service_started|firewall_applying|firewall_applied)
                 restore_full_backup || return 1
+                sync_managed_payload || return 1
                 daemon_reload >/dev/null 2>&1 || true
                 ;;
         esac
@@ -3662,6 +3725,7 @@ rollback_loaded_transaction() {
     fi
     cleanup_staging
     rm -f "$TRANSACTION_PATH"
+    sync -f "$STATE_DIR" || return 1
     TRANSACTION_ACTIVE=0
     log "Откат завершён."
 }
@@ -3681,6 +3745,10 @@ recover_interrupted_transaction() {
 
 maybe_fail_at() {
     local point="$1"
+    if [[ "$TEST_MODE" == 1 && "${WDTT_INSTALLER_TEST_PAUSE_AT:-}" == "$point" ]]; then
+        touch "$TEST_ROOT/.operation-paused"
+        while [[ -e "$TEST_ROOT/.operation-paused" ]]; do sleep 0.05; done
+    fi
     if [[ "$TEST_MODE" == "1" && "${WDTT_INSTALLER_TEST_FAIL_AT:-}" == "$point" ]]; then
         warn "Тестовая ошибка в точке $point."
         return 1
@@ -3742,6 +3810,7 @@ apply_transaction() {
     write_journal
     replace_managed_files
     verify_installed_files
+    sync_managed_payload
     TRANSACTION_PHASE="files_replaced"
     write_journal
     maybe_fail_at files_replaced
@@ -3790,6 +3859,7 @@ finish_transaction() {
     cleanup_handoff_state
     cleanup_staging
     rm -f "$TRANSACTION_PATH"
+    sync -f "$STATE_DIR"
     TRANSACTION_ACTIVE=0
 }
 
@@ -3837,6 +3907,86 @@ handle_transaction_error() {
     fi
     warn "Исходный код ошибки транзакции: $status."
     die "Установка прервана; автоматический откат требует проверки через doctor."
+}
+
+
+# The caller gathers every answer before this point. Only this owned operation
+# runs detached; user input, SSH credentials and the caller environment are not
+# serialized. The existing installer functions remain the transaction authority.
+operation_snapshot() {
+    local destination="$1" name line origin debug_was_set=0
+    local -a functions=()
+    mapfile -t functions < <(compgen -A function)
+    shopt -q extdebug && debug_was_set=1
+    {
+        printf '#!/usr/bin/env bash\nset -Eeuo pipefail\nIFS=$\x27\\n\\t\x27\numask 077\n'
+        for name in IFS INSTALLER_VERSION SUPPORTED_SERVER_VERSION DEPLOY_COMPATIBILITY_VERSION MANAGED_MARKER ANDROID_DEPLOY_MARKER ANDROID_DEPLOY_COMPATIBILITY_MARKER ANDROID_PRESERVED_MARKER STATE_MARKER TRANSACTION_MARKER FIREWALL_STATE_MARKER BACKUP_MANIFEST_VERSION DEFAULT_DTLS_PORT DEFAULT_WG_PORT DEFAULT_CLIENT_PORT DEFAULT_DNS DEFAULT_MAX_PASSWORDS DEFAULT_MAX_WORKERS DEFAULT_MAX_HANDSHAKES DEFAULT_HANDSHAKE_RATE DEFAULT_MAX_CLIENT_MBPS DEFAULT_WG_BACKEND WDTT_SUBNET MIN_FREE_BYTES MAX_DATABASE_BYTES TEST_MODE TEST_ROOT BINARY_PATH UNIT_PATH CONFIG_DIR DATABASE_PATH ANDROID_PRESERVED_MARKER_PATH FIRST_INSTALL_MARKER STATE_DIR STATE_CLAIM_PATH OWNERSHIP_PATH BACKUP_ROOT USER_BACKUP_ROOT STAGING_ROOT LOCK_PATH SHARED_UPDATE_LOCK_PATH APP_UPDATE_BACKUP_PATH TRANSACTION_PATH NETWORK_HELPER_PATH FIREWALL_STATE_PATH NETWORK_RUNTIME_DIR COMMAND COMPATIBILITY_MACHINE SOURCE_BINARY INITIAL_CONFIG OUTPUT_CONFIG PASSWORD_FILE BOT_CONFIG BOT_DISABLE BOT_SETTINGS_JSON BOT_QUESTION_ASKED EXPECTED_SHA256 DTLS_PORT WG_PORT CLIENT_PORT DNS_VALUE MAX_PASSWORDS MAX_WORKERS MAX_HANDSHAKES HANDSHAKE_RATE MAX_CLIENT_MBPS WG_BACKEND FIREWALL_MODE ASSUME_YES DRY_RUN ADVANCED_REQUESTED MIGRATE_PORTS CURRENT_DTLS_PORT CURRENT_WG_PORT CURRENT_CLIENT_PORT CURRENT_DNS_VALUE CURRENT_MAX_PASSWORDS INSTALLED_INSTALLER_VERSION INSTALLED_SERVER_VERSION INSTALLED_SERVER_SHA256 INSTALL_KIND ACTIVE_BACKUP STAGING_DIR TRANSACTION_ID TRANSACTION_PHASE SERVICE_WAS_ACTIVE SERVICE_WAS_ENABLED TRANSACTION_ACTIVE LOCK_HELD SOURCE_BINARY_SHA256 SOURCE_BINARY_VERSION INITIAL_CONFIG_SHA256 JOURNAL_BINARY_SHA256 RECOVERY_RESULT_KIND FIREWALL_MANAGER FIREWALL_CHANGE FIREWALL_MARKER FIREWALL_BASELINE_RUNTIME FIREWALL_BASELINE_PERMANENT RUNTIME_HEALTH_ERROR FIREWALL_PORT STAGED_DATABASE_UPDATE PORTS_CHANGED EXISTING_WG_KEYS_SHA256 PREVIOUS_FIREWALL_OWNED PREVIOUS_FIREWALL_MANAGER PREVIOUS_FIREWALL_PORT PREVIOUS_FIREWALL_MARKER PREVIOUS_FIREWALL_REMOVED OPTION_SET; do
+            declare -p "$name" 2>/dev/null || true
+        done
+        # Do not capture exported functions from the operator's environment.
+        # Bash records which source defined each function; only ours belong in
+        # the detached operation, even when a caller exported extra helpers.
+        shopt -s extdebug
+        while IFS=' ' read -r name line origin; do
+            [[ "$origin" != "${BASH_SOURCE[0]}" ]] || declare -f "$name"
+        done < <(declare -F "${functions[@]}")
+        [[ "$debug_was_set" == 1 ]] || shopt -u extdebug
+        printf '\nLOCK_HELD=0\n'
+    } > "$destination"
+    chmod 0600 "$destination"
+}
+
+run_protected_install() {
+    local expected_kind="$1" runtime attempt workspace worker recovery
+    runtime="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/server-operation"
+    if [[ ! -f "$runtime" ]]; then
+        runtime="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../app/src/main/assets/server-operation"
+    fi
+    [[ -f "$runtime" && -x "$runtime" && ! -L "$runtime" ]] || die "Нет файла server-operation из проверенного комплекта. Сервер не остановлен."
+    assert_no_symlink_components "$runtime"
+    if [[ "$TEST_MODE" != 1 ]]; then
+        command -v systemd-run >/dev/null || die "Для безопасного обновления требуется systemd-run."
+    fi
+    read -r attempt < /proc/sys/kernel/random/uuid
+    workspace="$(mktemp -d "$STATE_DIR/.operation-input.XXXXXX")"
+    worker="$workspace/action.sh"; recovery="$workspace/recovery.sh"
+    operation_snapshot "$worker"
+    cp "$worker" "$recovery"
+    printf '\nprepare_state_and_lock\nrecover_interrupted_transaction\n' >> "$recovery"
+    {
+        printf '\nprepare_state_and_lock\n'
+        printf '[[ "$(detect_install_kind)" == %q ]] || die "Состояние сервера изменилось; установка остановлена."\n' "$expected_kind"
+        printf 'validate_target_state %q\n' "$expected_kind"
+        cat <<'OPERATION_ACTION'
+begin_transaction
+trap 'handle_signal INT' INT
+trap 'handle_signal TERM' TERM
+trap 'handle_signal HUP' HUP
+trap 'handle_transaction_error $?' ERR
+apply_transaction
+trap - ERR
+finish_transaction
+trap - INT TERM HUP
+printf 'WDTT_OPERATION_INSTALL=success\n'
+OPERATION_ACTION
+    } >> "$worker"
+    local -a options=()
+    [[ "$TEST_MODE" != 1 ]] || options=(--test-root "$TEST_ROOT")
+    "$runtime" "${options[@]}" arm "$attempt" "$recovery" || die "Защита восстановления не запущена; сервер не остановлен."
+    # The detached worker must acquire fresh locks itself. Never transfer an
+    # open lock descriptor or stop the service from the observing terminal.
+    flock -u 9; exec 9>&-
+    flock -u 8; exec 8>&-
+    LOCK_HELD=0
+    if "$runtime" "${options[@]}" step "$attempt" "$worker"; then
+        "$runtime" "${options[@]}" finish "$attempt" || die "Результат сохранён на сервере; проверьте status."
+        rm -f -- "$worker" "$recovery"
+        rmdir -- "$workspace"
+    else
+        # A local recovery request is safe even if the SSH observer disappeared.
+        "$runtime" "${options[@]}" recover "$attempt" || true
+        die "Обновление не завершено. Защита восстановления сохранила результат; проверьте status или doctor."
+    fi
 }
 
 perform_install() {
@@ -3925,6 +4075,15 @@ perform_install() {
         warn "После получения блокировки состояние изменилось; теперь требуется обновление."
         print_plan "$INSTALL_KIND"
         confirm_install
+    fi
+
+    # Failure-injection fixtures intentionally retain a journal for explicit
+    # recovery tests. Normal installs always use the independent supervisor.
+    if [[ "$TEST_MODE" != 1 || "${WDTT_INSTALLER_TEST_LEAVE_TRANSACTION:-0}" != 1 ]]; then
+        run_protected_install "$locked_target_kind"
+        log "Сервер TARVIS установлен и проверен."
+        print_firewall_guidance
+        return 0
     fi
 
     begin_transaction
@@ -4090,6 +4249,80 @@ read_password_file() {
         die "Пароль из защищённого файла не прошёл проверку."
 }
 
+load_bot_settings() {
+    if [[ "$BOT_DISABLE" == 1 ]]; then
+        [[ -z "$BOT_CONFIG" ]] || die "Выберите одно действие: --bot-config или --disable-bot."
+        BOT_SETTINGS_JSON='{"admin_id":"","bot_token":""}'
+        return 0
+    fi
+    [[ -n "$BOT_CONFIG" ]] || return 0
+    assert_no_symlink_components "$BOT_CONFIG"
+    [[ -f "$BOT_CONFIG" && ! -L "$BOT_CONFIG" && "$(stat -c '%h' "$BOT_CONFIG")" == 1 ]] ||
+        die "Настройки бота должны быть обычным закрытым файлом без ссылок."
+    validate_private_file_permissions "$BOT_CONFIG" "Настройки бота"
+    local size
+    size="$(stat -c '%s' "$BOT_CONFIG")"
+    (( size > 0 && size <= 4096 )) || die "Неверный размер файла настроек бота."
+    BOT_SETTINGS_JSON="$(jq -sce 'if length == 1 then .[0] else error("one object required") end' "$BOT_CONFIG" 2>/dev/null)" ||
+        die "Файл настроек бота должен содержать один JSON-объект."
+    validate_bot_settings
+}
+
+validate_bot_settings() {
+    printf '%s' "$BOT_SETTINGS_JSON" | jq -e '
+        type == "object" and (keys | sort) == ["admin_id", "bot_token"] and
+        (.admin_id | type == "string") and (.bot_token | type == "string") and
+        (((.admin_id == "") and (.bot_token == "")) or
+         ((.admin_id | test("^-?[1-9][0-9]{0,17}$")) and
+          (.bot_token | length <= 256 and test("^[0-9]+:[A-Za-z0-9_-]+$"))))
+    ' >/dev/null 2>&1 || die "Заполните корректные ID и токен бота либо оставьте оба значения пустыми."
+}
+
+prompt_bot_settings() {
+    [[ -z "$BOT_SETTINGS_JSON" && "$BOT_QUESTION_ASKED" == 0 ]] || return 0
+    BOT_QUESTION_ASKED=1
+    local kind="$1" admin token
+    if prompt_yes_no "Настроить Telegram-бота для управления" "no"; then
+        read -r -p "Telegram ID администратора: " admin
+        read -r -s -p "Токен бота (ввод скрыт): " token
+        printf '\n'
+        BOT_SETTINGS_JSON="$(printf '%s\n%s\n' "$admin" "$token" | jq -Rn '[inputs] | {admin_id: .[0], bot_token: .[1]}')"
+        token=""
+        validate_bot_settings
+    elif [[ "$kind" != new ]] && prompt_yes_no "Отключить Telegram-бота и удалить его ID и токен из настроек сервера" "no"; then
+        BOT_DISABLE=1
+        BOT_SETTINGS_JSON='{"admin_id":"","bot_token":""}'
+    fi
+}
+
+bot_settings_match() {
+    [[ -n "$BOT_SETTINGS_JSON" ]] || return 0
+    # Secret values go through stdin, never through jq command-line arguments.
+    printf '%s' "$BOT_SETTINGS_JSON" | jq -e --argjson disable "$BOT_DISABLE" --slurpfile db "$1" '
+        if $disable == 1 then
+            ($db[0].admin_id // "") == "" and ($db[0].bot_token // "") == ""
+        else
+            (.admin_id == "" or .admin_id == ($db[0].admin_id // "")) and
+            (.bot_token == "" or .bot_token == ($db[0].bot_token // ""))
+        end
+    ' >/dev/null
+}
+
+apply_bot_settings() {
+    [[ -n "$BOT_SETTINGS_JSON" ]] || return 0
+    local target="$1" pending="$1.bot-new"
+    printf '%s' "$BOT_SETTINGS_JSON" | jq --argjson disable "$BOT_DISABLE" --slurpfile db "$target" '
+        . as $bot | $db[0] |
+        if $disable == 1 then .admin_id = "" | .bot_token = ""
+        else
+            (if $bot.admin_id != "" then .admin_id = $bot.admin_id else . end) |
+            if $bot.bot_token != "" then .bot_token = $bot.bot_token else . end
+        end
+    ' >"$pending"
+    chmod 0600 "$pending"
+    mv -f -- "$pending" "$target"
+}
+
 perform_init_config() {
     if [[ -z "$OUTPUT_CONFIG" ]]; then
         [[ -t 0 ]] || die "Для неинтерактивного init-config укажите --output."
@@ -4135,6 +4368,7 @@ perform_init_config() {
         fi
     fi
     validate_options
+    if [[ -t 0 && "$ASSUME_YES" == 0 ]]; then prompt_bot_settings new; fi
 
     local pending="$OUTPUT_CONFIG.new.$$"
     if ! printf '%s' "$MAIN_PASSWORD_RESULT" |
@@ -4159,6 +4393,7 @@ perform_init_config() {
         die "Не удалось создать начальную конфигурацию."
     fi
     chmod 0600 "$pending"
+    apply_bot_settings "$pending"
     mv "$pending" "$OUTPUT_CONFIG"
     MAIN_PASSWORD_RESULT=""
     log "Закрытая начальная конфигурация создана: $OUTPUT_CONFIG"
@@ -4699,6 +4934,7 @@ ADMIN_RESPONSE=""
     option_is_set client_port && MENU_SCRIPT_ARGS+=(--client-port "$CLIENT_PORT")
     option_is_set dns && MENU_SCRIPT_ARGS+=(--dns "$DNS_VALUE")
     option_is_set max_passwords && MENU_SCRIPT_ARGS+=(--max-passwords "$MAX_PASSWORDS")
+    [[ -n "$BOT_CONFIG" ]] && MENU_SCRIPT_ARGS+=(--bot-config "$BOT_CONFIG")
     option_is_set max_workers && MENU_SCRIPT_ARGS+=(--max-workers "$MAX_WORKERS")
     option_is_set max_handshakes && MENU_SCRIPT_ARGS+=(--max-handshakes "$MAX_HANDSHAKES")
     option_is_set handshake_rate && MENU_SCRIPT_ARGS+=(--handshake-rate "$HANDSHAKE_RATE")
@@ -4996,8 +5232,15 @@ menu_client_list() {
                 elif . == "expired_retained" then "истёк, сохранён до очистки"
                 else "неизвестно" end) as $status
             | (.value.expires_at // 0) as $expires
+            | (.value.connection_state // "unknown") as $connection
+            | ([.value.device_last_seen // 0, .value.connection_last_seen // 0] | max) as $seen
             | "\(.key + 1). \($label) · статус: \($status)" +
-              (if $expires > 0 then " · срок unix: \($expires)" else " · бессрочно" end)
+              (if $expires > 0 then " · срок unix: \($expires)" else " · бессрочно" end) +
+              "\n   " + (if $connection == "online" then "● Онлайн"
+                elif $connection == "offline" then "○ Офлайн"
+                else "Статус связи недоступен" end) +
+              (if $seen > 0 then " · последняя связь: " + ($seen | strflocaltime("%d.%m.%Y %H:%M"))
+                else " · последняя связь: нет данных" end)
         end
     ' <<<"$ADMIN_RESPONSE"
 }
@@ -5173,6 +5416,7 @@ main() {
     parse_args "$@"
     validate_option_scope
     validate_host
+    load_bot_settings
 
     case "$COMMAND" in
         menu)

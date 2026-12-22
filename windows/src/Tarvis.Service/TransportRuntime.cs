@@ -38,6 +38,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
     private long startedAt, transportEpoch;
     private string trafficStatus = "";
     private string runtimeVersion = "", transportPath = "";
+    private LogEntry? routingWarning;
     private readonly HashCheckProgress hashProgress = new();
     private readonly RuntimeTelemetryTracker telemetry = new();
     private readonly SessionTraffic traffic = new();
@@ -70,13 +71,16 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
                 Event(null, HotspotPowerPresentation.Message(power), HotspotPowerPresentation.NeedsAttention(power) ? "warning" : "info", "hotspot_power_" + power);
             }
         }
-        lock (stateLock) return new(state, desired?.Slot ?? lastSlot, generation, desired?.Mode ?? "", underlay?.Type ?? "", journal.Snapshot(),
+        lock (stateLock)
+        {
+        return new(state, desired?.Slot ?? lastSlot, generation, desired?.Mode ?? "", underlay?.Type ?? "", journal.Snapshot(routingWarning),
             state == "proxy_ready" ? desired?.ProxyPort ?? 0 : 0, desired?.Options.ProxyAuthentication ?? false,
             transportPath, startedAt, runtimeVersion, hashProgress.Snapshot(), instanceId, transportEpoch, vpnInterfaceIndex, captchas.Count(DateTimeOffset.UtcNow.ToUnixTimeSeconds()), desired == null ? "all" : RoutingPresentation.Code(desired.Routing), trusted.Ticket,
             telemetry.Snapshot(state, DateTimeOffset.UtcNow.ToUnixTimeSeconds()),trafficStatus,
             traffic.Snapshot(state is "vpn_ready" or "proxy_ready", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
             desired?.Options.ProxyAccess ?? "device", state == "proxy_ready" ? proxyNetwork?.Address ?? "" : "", mobileSharing.Snapshot ?? sharing.Snapshot,
             vkTurns.Count(DateTimeOffset.UtcNow.ToUnixTimeSeconds()), desired?.VkAuthorized ?? lastVkAuthorized, hashCheckAvailableAt, desired?.VkTeams ?? lastVkTeams, teamsIssues.Values.ToArray());
+        }
     }
     public bool UsesMachineNetwork => desired != null || Volatile.Read(ref process) != null || sharing.Snapshot != null || mobileSharing.Snapshot != null;
     private void Event(string? nextState, string message, string level = "info", string code = "")
@@ -88,7 +92,6 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
             journal.Add(message, level, changed, desired?.Slot ?? lastSlot, code);
         }
     }
-    public Task ConnectAsync(StartRequest start, CancellationToken token) => StartAsync(start, false, token);
     public void CleanupProxyRules()
     {
         try { ProxyFirewall.RemoveStale(Path.Combine(AppContext.BaseDirectory, "tarvis-client.exe")); }
@@ -107,7 +110,6 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         }
         finally { gate.Release(); }
     }
-    public Task CheckHashesAsync(StartRequest start, CancellationToken token) => StartAsync(start, true, token);
     public async Task RetryProxyFirewallAsync(RuntimeExpectation expected, CancellationToken token)
     {
         await gate.WaitAsync(token);
@@ -130,14 +132,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         }
         finally { gate.Release(); }
     }
-    public Task ConnectIfIdleAsync(StartRequest start, RuntimeExpectation expected, CancellationToken token)
-    {
-        if (start.ConfirmRemoteDisconnect) throw new ArgumentException("Background start cannot confirm remote disconnect");
-        return StartAsync(start, false, token, expected);
-    }
-    public Task ConnectIfCurrentAsync(StartRequest start, RuntimeExpectation expected, CancellationToken token) =>
-        StartAsync(start, false, token, expected, replaceCurrent: true);
-    private async Task StartAsync(StartRequest start, bool checkHashes, CancellationToken token, RuntimeExpectation? expected = null, bool replaceCurrent = false)
+    private async Task StartAsync(StartRequest start, bool checkHashes, CancellationToken token, RuntimeExpectation? expected = null, bool replaceCurrent = false, bool retryPending = false)
     {
         if (!checkHashes) PrepareMobileRequest(start);
         StartValidation.Validate(start, checkHashes);
@@ -189,11 +184,11 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
             underlay = selectUnderlay();
             networkLifecycle.Update(sleeping, underlay != null);
             if (await HoldForTrustedAsync(underlay)) return;
-            if (sleeping || underlay == null) { Event(sleeping ? "suspended" : "waiting_network", sleeping ? "Подключение ожидает пробуждения" : "Ожидание физической сети"); return; }
+            if (sleeping || underlay == null) { Event(sleeping ? "suspended" : "waiting_network", sleeping ? "Подключение ожидает пробуждения" : UnderlaySelector.WaitingMessage(), code: sleeping ? "" : "network_access"); return; }
             // Сеть могла перестать быть доверенной, пока завершался прежний процесс.
             if (!checkHashes && start.Mode == "vpn" && !start.ConfirmRemoteDisconnect && remoteManagementActive())
             { CancelDesired(); Event("disconnected", "Запуск VPN остановлен: требуется подтверждение удалённого доступа"); throw new RemoteManagementException(); }
-            await LaunchAsync(start, underlay, token, retryPending: expected == null);
+            await LaunchAsync(start, underlay, token, retryPending: retryPending);
         }
         catch (ProxyNetworkUnavailableException) when (changingConnection && desired != null)
         { await StopChildAsync(); Event("waiting_network", "Выбранная сеть прокси недоступна. Ожидаем её восстановления."); }
@@ -278,7 +273,17 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
                 CancelProbe(); CancelDesired(); await StopChildAsync();
                 Event("vpn_conflict", VpnCoexistence.Message, "warning"); return;
             }
-            if (commands.Count == 0 && (process != null || !networkLifecycle.Available)) return;
+            if (commands.Count == 0 && (process != null || !networkLifecycle.Available))
+            {
+                if (!sleeping && state == "waiting_network" && current == null)
+                {
+                    string message = UnderlaySelector.WaitingMessage();
+                    lock (stateLock)
+                        if (journal.Snapshot().LastOrDefault(entry => entry.Code == "network_access" && entry.Slot == desired?.Slot)?.Message != message)
+                            Event("waiting_network", message, code: "network_access");
+                }
+                return;
+            }
             CancelProbe();
             lock (stateLock) { transportEpoch++; transportPath = ""; pathSamples.Reset(); }
             lock (stateLock) { captchas.Clear(); vkTurns.Clear(); }
@@ -300,7 +305,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
             {
                 if (desired != null && VpnSharingPolicy.Mobile(desired)) await StopChildAsync();
                 await sharing.PauseAsync("network-unavailable");
-                Event(sleeping ? "suspended" : "waiting_network", sleeping ? "Транспорт приостановлен до пробуждения" : "Физическая сеть недоступна; транспорт ожидает восстановления");
+                Event(sleeping ? "suspended" : "waiting_network", sleeping ? "Транспорт приостановлен до пробуждения" : UnderlaySelector.WaitingMessage(), code: sleeping ? "" : "network_access");
                 return;
             }
             if (current == null) throw new InvalidOperationException();
@@ -311,7 +316,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
             underlay = current;
             if (process != null)
             {
-                Event(readyState ?? "connecting", "Физическая сеть доступна; транспорт возобновлён");
+                Event(readyState ?? "connecting", "Подключение к провайдеру восстановлено; транспорт возобновлён");
                 if (readyState == "vpn_ready" && VpnSharingPolicy.Enabled(desired!) && sharing.Snapshot?.State == "paused") await sharing.ActivateAsync(vpnInterfaceIndex);
                 return;
             }
@@ -367,7 +372,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
                 if (state != next) Event(next, action switch {
                     TrustedNetworkAction.WaitTrusted => "Доверенная Wi-Fi сеть: VPN ожидает выхода из сети",
                     TrustedNetworkAction.WaitSleep => "VPN ожидает пробуждения после доверенной сети",
-                    TrustedNetworkAction.WaitNetwork => "VPN ожидает физической сети после доверенной Wi-Fi",
+                    TrustedNetworkAction.WaitNetwork => "VPN ожидает подключения к провайдеру после доверенной Wi-Fi",
                     _ => "Восстановление VPN ожидает свежей проверки профиля или подтверждения удалённого доступа" });
                 return true;
         }
@@ -495,7 +500,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         process = child;
         job.Assign(process); // before delivering any secret or enabling transport
         long thisGeneration;
-        lock (stateLock) { thisGeneration = ++generation; startedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); transportPath = ""; pathSamples.Reset(); }
+        lock (stateLock) { thisGeneration = ++generation; routingWarning = null; startedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(); transportPath = ""; pathSamples.Reset(); }
         Event(checkingHashes ? "checking_hashes" : "connecting", checkingHashes ? "Запущена проверка VK-хешей" : "Транспорт запущен; ожидается подтверждение сервера");
         var hello = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         readers = [ReadAsync(process.StandardOutput, thisGeneration, hello), ReadAsync(process.StandardError, thisGeneration, null)];
@@ -616,6 +621,12 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         if (desired == null || RuntimeEvents.Parse(line, desired, checkingHashes, proxyNetwork) is not { } item) return;
         switch (item.Kind)
         {
+            case "routing_begin": Event(null, item.Message, "info", "routing_start_" + generation); break;
+            case "routing_plan":
+                Event(null, item.Message, "info", item.Index > 0 ? $"routing_skipped_{generation}_{item.Index}" : "routing_plan");
+                routingWarning = item.Index > 0 ? journal.Snapshot().LastOrDefault(entry => entry.Code == $"routing_skipped_{generation}_{item.Index}") : null;
+                break;
+            case "routing_detail": Event(null, item.Message, item.Level, item.Value); break;
             case "teams_ready":
                 if (teamsIssues.Remove(item.Index)) Event(null, $"ВК Teams: гостевой доступ группы {item.Index + 1} восстановлен.", "info", "vk_teams_READY");
                 break;
@@ -648,7 +659,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
             case "vpn_ready": readyState = "vpn_ready"; vpnInterfaceIndex = (uint)item.Index; Event(networkLifecycle.Available ? readyState : null, item.Message); if (VpnSharingPolicy.Enabled(desired)) _ = ActivateSharingAsync(startedGeneration, vpnInterfaceIndex); break;
             case "interaction": hashProgress.Interrupt("captcha"); Event("user_interaction_required", item.Message, item.Level); interaction = true; break;
             case "error": hostActivation?.TrySetResult(false); mobileSharing.CancelPending(); Event("error", item.Value == "network" ? TransportFailure.Describe(item.Message, desired.Mode, OtherVpnObserved()) : item.Message, item.Level,
-                ServerAccessFailure.KnownCode(item.Value) ? item.Value : ""); interaction = true; break;
+                ServerAccessFailure.KnownCode(item.Value) || RoutingDiagnostics.KnownLogCode(item.Value) ? item.Value : ""); interaction = true; break;
             case "paths" or "path_ready" or "path_try" or "path_paused":
                 if (networkLifecycle.Available)
                 {
@@ -691,7 +702,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         hashDeadline?.Cancel(); hashDeadline?.Dispose(); hashDeadline = null;
         // Invalidate state events before awaiting the child, retaining only a
         // narrow numeric-counter drain until its stdout/stderr readers finish.
-        lock (stateLock) { drainingTrafficGeneration = process == null ? -1 : generation; generation++; transportEpoch++; transportPath = ""; pathSamples.Reset(); vpnInterfaceIndex = 0; readyState = null; pendingVkAccessIssue = ""; captchas.Clear(); vkTurns.Clear(); telemetry.Reset(); trafficStatus=""; }
+        lock (stateLock) { drainingTrafficGeneration = process == null ? -1 : generation; generation++; routingWarning = null; transportEpoch++; transportPath = ""; pathSamples.Reset(); vpnInterfaceIndex = 0; readyState = null; pendingVkAccessIssue = ""; captchas.Clear(); vkTurns.Clear(); telemetry.Reset(); trafficStatus=""; }
         var firewall = proxyFirewall; proxyFirewall = null;
         lock (stateLock) proxyNetwork = null;
         try { firewall?.Dispose(); }

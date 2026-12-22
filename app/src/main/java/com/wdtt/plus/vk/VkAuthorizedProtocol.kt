@@ -1,8 +1,13 @@
 package com.wdtt.plus.vk
 
 import com.wdtt.plus.VkJoinLink
+import com.wdtt.plus.DeviceCheckItem
+import com.wdtt.plus.DeviceCheckSeverity
 import java.net.URI
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -108,18 +113,7 @@ internal object VkAuthorizedProtocol {
     fun loginTimingSummary(timing: JSONObject): String? {
         if (!timing.has("session_saved")) {
             if (!timing.has("failed_at")) return null
-            val stages = listOf(
-                "network_ready" to "сеть подготовлена",
-                "navigation_started" to "страница открывается",
-                "return_started" to "возврат после входа",
-                "return_ready" to "страница возврата готова",
-                "script_injected" to "скрипт передан в WebView",
-                "capture_started" to "скрипт на странице запущен",
-                "site_ready" to "страница готова к получению сессии",
-                "session_reply" to "ответ страницы получен",
-                "identity_verified" to "профиль проверен",
-            )
-            val stage = stages.lastOrNull { timing.has(it.first) }
+            val stage = loginStages.lastOrNull { timing.has(it.first) }
             val waiting = (timing.optLong("failed_at") - (stage?.let { timing.optLong(it.first) } ?: 0L))
                 .coerceIn(0L, 600_000L)
             val code = loginFailureCode(timing.optString("failure"))
@@ -132,6 +126,72 @@ internal object VkAuthorizedProtocol {
             "страница: ${elapsed("site_ready", start)} мс; " +
             "токен: ${elapsed("session_reply", timing.optLong("site_ready"))} мс; " +
             "проверка профиля: ${elapsed("identity_verified", timing.optLong("session_reply"))} мс."
+    }
+
+    private val loginStages = listOf(
+        "network_ready" to "сеть подготовлена",
+        "navigation_started" to "страница открывается",
+        "return_started" to "возврат после входа",
+        "return_ready" to "страница возврата готова",
+        "script_injected" to "скрипт передан в WebView",
+        "capture_started" to "скрипт на странице запущен",
+        "site_ready" to "страница готова к получению сессии",
+        "session_reply" to "ответ страницы получен",
+        "identity_verified" to "профиль проверен",
+        "session_saved" to "сессия сохранена",
+    )
+
+    /** Read-only, profile-bound projection; account state never becomes report data. */
+    fun loginDiagnosticForOwner(state: JSONObject, owner: String): JSONObject {
+        if (!owner.matches(Regex("[a-f0-9]{64}")) || state.optString("owner") != owner) return JSONObject()
+        return cleanLoginTiming(state.optJSONObject("login_timing"))
+    }
+
+    private fun cleanLoginTiming(timing: JSONObject?): JSONObject {
+        if (timing == null) return JSONObject()
+        val started = (timing.opt("at") as? Number)?.toLong()?.takeIf { it > 0 } ?: return JSONObject()
+        return JSONObject().put("at", started).apply {
+            for (key in loginStages.map { it.first } + "failed_at") {
+                (timing.opt(key) as? Number)?.toLong()?.takeIf { it >= 0 }?.let {
+                    put(key, it.coerceAtMost(600_000L))
+                }
+            }
+            if (has("failed_at")) put("failure", loginFailureCode(timing.optString("failure")))
+        }
+    }
+
+    fun loginDiagnosticItem(raw: JSONObject?, profileIndex: Int): DeviceCheckItem {
+        require(profileIndex in 0..2)
+        val title = "Последняя попытка входа ВК"
+        if (raw == null) return DeviceCheckItem(title, "не удалось прочитать",
+            "Профиль: ${profileIndex + 1}. Сохранённая диагностика входа сейчас недоступна.",
+            severity = DeviceCheckSeverity.Info)
+        val timing = cleanLoginTiming(raw)
+        if (!timing.has("at")) return DeviceCheckItem(title, "нет записи",
+            "Профиль: ${profileIndex + 1}. Для этого профиля нет сохранённой попытки входа ВК.",
+            severity = DeviceCheckSeverity.Info)
+        val successful = timing.has("session_saved")
+        val failed = !successful && timing.has("failed_at")
+        val code = if (failed) timing.getString("failure") else "нет"
+        val status = when {
+            successful -> "успешно"
+            failed && code == "CANCELLED" -> "отменена"
+            failed -> "ошибка"
+            else -> "завершение не зафиксировано"
+        }
+        val stage = loginStages.lastOrNull { timing.has(it.first) }
+        val date = SimpleDateFormat("dd.MM.yyyy HH:mm:ss Z", Locale.ROOT).format(Date(timing.getLong("at")))
+        return DeviceCheckItem(title, status, buildString {
+            appendLine("Профиль: ${profileIndex + 1}; начало: $date.")
+            appendLine("Результат: $status.")
+            appendLine("Последний записанный этап: ${stage?.second ?: "подготовка входа"}.")
+            append("Код ошибки: $code.")
+            if (failed) {
+                val waiting = (timing.getLong("failed_at") - (stage?.let { timing.getLong(it.first) } ?: 0L))
+                    .coerceIn(0L, 600_000L)
+                append(" После этапа: $waiting мс.")
+            }
+        }, severity = DeviceCheckSeverity.Info)
     }
 
     fun recordLoginFailure(timing: JSONObject, code: String, elapsedMs: Long) {
@@ -148,7 +208,7 @@ internal object VkAuthorizedProtocol {
     } ?: "VK_RESPONSE"
     fun definitiveCreationRejection(code: String): Boolean = (code.matches(Regex("VK_[0-9]+")) &&
         code !in setOf("VK_1", "VK_10", "VK_13", "VK_36")) ||
-        code in setOf("SDK_10", "CAPTCHA_REQUIRED", "LIMITED", "SESSION_EXPIRED", "API_REFRESH_REQUIRED", "ACCOUNT_RESTRICTED", "CALL_UNAVAILABLE")
+        code in setOf("SDK_10", "CAPTCHA_REQUIRED", "LIMITED", "SESSION_EXPIRED", "API_REFRESH_REQUIRED", "WEB_LOGIN_REQUIRED", "ACCOUNT_RESTRICTED", "CALL_UNAVAILABLE")
 
     fun requireCreationOwner(state: JSONObject, owner: Long, foreground: Boolean) {
         if (state.optBoolean("logout_pending")) throw VkAuthorizedFailure("LOGOUT_PENDING")
@@ -161,15 +221,31 @@ internal object VkAuthorizedProtocol {
     }
 
     fun eraseSession(state: JSONObject) {
+        listOf("sdk_expired", "sdk_pending_at", "sdk_recovery", "sdk_recovered_at").forEach(state::remove)
         listOf("api_token", "api_expires", "api_invalid", "web_login_required", "connection_access_issue", "check_access_issue", "sdk", "sdk_pending", "creation_sdk", "creation_sdk_pending", "turn", "uid", "name", "avatar", "avatar_source", "captcha_url", "captcha", "login_timing", "last_creation").forEach(state::remove)
     }
+
+    val accountBlocks = setOf("CAPTCHA_REQUIRED", "CAPTCHA_UNAVAILABLE", "ACCOUNT_CHANGED", "ACCOUNT_RESTRICTED", "LOGOUT_PENDING")
+
+    fun accountRecoveryRequired(code: String): Boolean = code in setOf(
+        "ACCOUNT_RESTRICTED", "CAPTCHA_UNAVAILABLE", "VK_7", "VK_15", "VK_1051")
+
+    fun loginRetryIssue(state: JSONObject, now: Long): String? = when {
+        state.optBoolean("logout_pending") -> "LOGOUT_PENDING"
+        state.optLong("pause_until") > now && state.optString("status") in setOf("LIMITED", "ACCOUNT_RESTRICTED") -> state.optString("status")
+        else -> null
+    }
+
+    // A failed/cancelled verification cannot lift an existing provider challenge.
+    fun retainedLoginStatus(before: String, after: String): String =
+        if (before in accountBlocks && after !in accountBlocks) before else after
 
     /** Account/Calls sessions outlive the short-lived web API token. Never conflate them. */
     fun accountIssue(state: JSONObject, now: Long, includePause: Boolean = true): String? {
         if (state.optBoolean("logout_pending")) return "LOGOUT_PENDING"
         if (state.optLong("uid") <= 0) return "LOGIN_REQUIRED"
         val code = state.optString("status")
-        if (code in setOf("CAPTCHA_REQUIRED", "CAPTCHA_UNAVAILABLE", "ACCOUNT_CHANGED", "ACCOUNT_RESTRICTED", "VK_7", "VK_15", "VK_1051")) return code
+        if (code in accountBlocks) return code
         if (includePause && state.optLong("pause_until") > now && code !in accessCodes) return code.ifEmpty { "LIMITED" }
         return null
     }
@@ -208,7 +284,8 @@ internal object VkAuthorizedProtocol {
         val turn = state.optJSONObject("turn")?.optJSONObject("${hashKey(hash)}:$group")
         if ((turn?.optLong("until") ?: 0L) > now + 60_000) return null
         accountIssue(state, now)?.let { return if (it == "LIMITED") it else "CHECK_PAUSED" }
-        if (state.optJSONObject("sdk_pending")?.has(group.toString()) == true) return "SESSION_RENEW_REQUIRED"
+        if (state.optJSONObject("sdk_pending")?.has(group.toString()) == true &&
+            state.optJSONObject("sdk")?.optJSONObject(group.toString()) == null) return "SESSION_RENEW_REQUIRED"
         if (state.optJSONObject("sdk")?.optJSONObject(group.toString()) == null) return accessIssue(state, now)
         return null
     }
@@ -388,7 +465,9 @@ internal object VkAuthorizedProtocol {
         "ACCESS_UPDATED" -> "Доступ ВК обновлён через сохранённый вход. Новые звонки не создавались."
         "ACCOUNT_CONNECTED" -> "Аккаунт ВК подключён. Вход сохранён на телефоне."
         "CHECK_CANCELLED" -> "Контекст проверки изменился. Повторите проверку текущих хешей."
-        "SESSION_RENEW_REQUIRED" -> "Не удалось сохранить рабочую сессию звонков. Подтвердите её восстановление в настройках ВК. Новые звонки не создаются."
+        "SESSION_RENEW_REQUIRED" -> "Ответ на получение сессии звонков не сохранился. Откройте «Аккаунт и хеши» и разрешите повторное подключение. Вход и хеши сохранены."
+        "SESSION_RECOVERY_WAIT" -> "Сессия звонков ещё не восстановлена. Приложение выдержит паузу и повторит попытку автоматически. Вход и хеши сохранены."
+        "SESSION_RETRY_WAIT" -> "После обрыва запроса подождите до 30 секунд перед повторным подключением. Вход и хеши сохранены."
         "ACCOUNT_CHANGED" -> "ВК открыл другой аккаунт. Подтвердите показанный профиль перед продолжением."
         "ACCOUNT_RESTRICTED" -> "ВК ограничил аккаунт. Запросы остановлены; проверьте аккаунт на официальной странице ВК."
         "CAPTCHA_REQUIRED" -> "ВК запросил проверку. Откройте настройки ВК и пройдите её; повторные запросы приостановлены."
@@ -398,7 +477,8 @@ internal object VkAuthorizedProtocol {
         "CREATE_BUDGET" -> "За последний час уже отправлено 8 запросов создания. Сохранённые хеши доступны; получение новых временно приостановлено."
         "STORAGE_LOCKED" -> "Защищённое хранилище ВК недоступно. Новые звонки не создаются: журнал прошлых запросов нельзя безопасно прочитать."
         "CAPTCHA_UNAVAILABLE" -> "ВК не предоставил совместимую страницу проверки. Откройте официальный сайт ВК и проверьте аккаунт; запросы приостановлены."
-        "CALL_UNAVAILABLE" -> "Звонок закрыт или ссылка недоступна. Выберите другую сохранённую ссылку."
+        "CALL_UNAVAILABLE" -> "ВК не разрешил присоединиться к этому звонку. Попробуйте позже или выберите другую сохранённую ссылку. Вход и хеши сохранены."
+        "VK_7", "VK_15", "VK_1051" -> "ВК не разрешил это действие. Это не подтверждает блокировку всего аккаунта. Повторите позже или проверьте вход ВК; хеши сохранены."
         "WEBVIEW_REQUIRED" -> "Обновите Android System WebView: безопасный канал официального входа недоступен."
         "NETWORK_REQUIRED" -> "Прямая сеть телефона недоступна для ВК. Если включён другой VPN, добавьте TARVIS в его исключения или отключите его на время входа. Сохранённые данные не удалены."
         "NETWORK_BLOCKED" -> "Android не разрешил прямое соединение с ВК. Причиной может быть другой VPN: добавьте TARVIS в его исключения или отключите его на время входа. Сохранённые данные не удалены."
@@ -425,6 +505,7 @@ internal object VkAuthorizedProtocol {
         "VK_10" -> "ВК сообщил внутреннюю ошибку (код 10). Это не означает потерю входа. Полученные ВК-хеши сохранены."
         "SDK_10" -> "Сервис звонков не разрешил запрос (код 10). Сохранённый вход и ВК-хеши не удалены."
         "SDK_1107" -> "Сервис звонков ВК отклонил запрос (код 1107). Это не подтверждает потерю входа или неисправность хешей. Вход и хеши сохранены."
+        "SDK_104" -> "Сервис звонков отклонил подпись запроса (код 104). Это не подтверждает истечение сессии. Вход и хеши сохранены."
         "VK_104" -> "ВК не нашёл запрошенные данные. Это не подтверждает потерю входа или закрытие всех звонков."
         else -> "ВК не выполнил запрос ($code). Сессия и сохранённые ссылки не удалены."
     }
@@ -434,9 +515,10 @@ internal object VkAuthorizedProtocol {
         val text = error.optString("error_msg").lowercase()
         val code = when {
             n == 14 -> "CAPTCHA_REQUIRED"
-            n in setOf(17, 18, 37) || "frozen" in text || "account is blocked" in text || "user is blocked" in text -> "ACCOUNT_RESTRICTED"
-            n in setOf(6, 9, 29) || !sdk && n == 103 || "flood" in text || "rate limit" in text -> "LIMITED"
-            n == 5 || sdk && n in setOf(102, 103, 104) -> "SESSION_EXPIRED"
+            !sdk && n == 17 -> "WEB_LOGIN_REQUIRED"
+            !sdk && n in setOf(18, 37) || "frozen" in text || "account is blocked" in text || "user is blocked" in text -> "ACCOUNT_RESTRICTED"
+            !sdk && n in setOf(6, 9, 29, 103) || sdk && n in setOf(8, 9, 11) || "flood" in text || "rate limit" in text -> "LIMITED"
+            !sdk && n == 5 || sdk && n in setOf(102, 103) -> "SESSION_EXPIRED"
             n in setOf(951, 954, 9000, 9008) -> "CALL_UNAVAILABLE"
             else -> if (n in 0..1_000_000) (if (sdk) "SDK_$n" else "VK_$n") else "VK_RESPONSE"
         }

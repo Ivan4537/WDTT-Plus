@@ -5,4 +5,5 @@
     <PackageReference Include="SSH.NET" Version="2026.0.0" />
   </ItemGroup>
   <ItemGroup><EmbeddedResource Include="../../../app/src/main/assets/deploy.sh" LogicalName="Tarvis.Deploy.sh" /></ItemGroup>
+  <ItemGroup><EmbeddedResource Include="../../../app/src/main/assets/server-operation" LogicalName="Tarvis.ServerOperation" /></ItemGroup>
 </Project>

@@ -417,11 +417,24 @@ fun InfoTab(
             settingsStore.tunnelProfileSnapshot(diagnosticProfile)
         }.getOrNull()
         val diagnosticTunnelMode = normalizeTunnelMode(tunnelProfile?.proxyMode)
+        val diagnosticBinding = runCatching {
+            settingsStore.existingLocalContinuationProfile(diagnosticProfile)
+        }
         val diagnosticAccountMode = runCatching {
-            settingsStore.existingLocalContinuationProfile(diagnosticProfile)?.let {
+            diagnosticBinding.getOrThrow()?.let {
                 com.wdtt.plus.vk.VkAuthorizedGateway.enabled(context.applicationContext, it)
             } ?: false
         }.getOrNull()
+        val lastLoginDiagnostic = try {
+            val binding = diagnosticBinding.getOrThrow()
+            if (binding == null) org.json.JSONObject()
+            else com.wdtt.plus.vk.VkAuthorizedGateway.loginDiagnostic(context.applicationContext, binding)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        val lastLoginItem = com.wdtt.plus.vk.VkAuthorizedProtocol.loginDiagnosticItem(lastLoginDiagnostic, diagnosticProfile)
         val systemVpnMode = tunnelModeNeedsVpnPermission(diagnosticTunnelMode)
         val workers = tunnelProfile?.workersPerHash
             ?: runCatching { settingsStore.workersPerHash.first() }.getOrNull()
@@ -544,6 +557,7 @@ fun InfoTab(
                     it.title == DeviceCompatibility.APP_VERSION_ITEM_TITLE ||
                         it.title == "Сеть Android"
                 } + com.wdtt.plus.collectSupportRuntimeDiagnostics(context.applicationContext) + listOfNotNull(
+                    lastLoginItem,
                     tunnelProfile?.let {
                         com.wdtt.plus.connectionModeDiagnostic(it.rtNetwork)
                     },

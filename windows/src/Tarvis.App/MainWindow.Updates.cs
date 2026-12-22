@@ -12,6 +12,7 @@ internal sealed partial class MainWindow
     private readonly ComboBox updateInterval = new() { Header = "Период проверки", ItemsSource = new[] { "Каждые 30 минут", "Каждый час", "Каждые 6 часов", "Раз в сутки" }, MaxWidth = 320 };
     private readonly TextBlock updateCheckStatus = Paragraph("Проверка обновлений ещё не выполнялась.");
     private readonly InfoBar applicationUpdateNotice = new() { IsClosable = true, Margin = new Thickness(20, 8, 20, 0), Severity = InfoBarSeverity.Informational };
+    private readonly TextBlock applicationUpdateDescription = Paragraph("");
     private readonly ProgressBar updateProgress = new() { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed, MinWidth = 240, HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBlock updateProgressText = Paragraph("");
     private readonly DispatcherTimer applicationUpdateTimer = new() { Interval = TimeSpan.FromSeconds(30) };
@@ -77,14 +78,17 @@ internal sealed partial class MainWindow
     }
     private void BuildApplicationUpdateNotice()
     {
-        updateActionButton = Button("Скачать обновление", DownloadOrInstallAvailableUpdateAsync);
+        updateActionButton = Primary("Скачать обновление", DownloadOrInstallAvailableUpdateAsync);
         updateLaterButton = Button("Отложить на 24 часа", () => { PostponeApplicationUpdate(); return Task.CompletedTask; });
         updateCancelButton = new Button { Content = "Отменить загрузку", Visibility = Visibility.Collapsed };
         updateCancelButton.Click += (_, _) => updateCancellation?.Cancel();
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
         actions.Children.Add(updateActionButton); actions.Children.Add(updateLaterButton); actions.Children.Add(updateCancelButton);
-        var panel = new StackPanel { Spacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
-        panel.Children.Add(updateProgress); panel.Children.Add(updateProgressText); panel.Children.Add(actions);
+        var panel = new StackPanel { Spacing = 8, Margin = new Thickness(0, 4, 0, 12), HorizontalAlignment = HorizontalAlignment.Stretch };
+        panel.Children.Add(applicationUpdateDescription); panel.Children.Add(updateProgress); panel.Children.Add(updateProgressText); panel.Children.Add(actions);
+        updateProgressText.Visibility = Visibility.Collapsed;
+        updateProgressText.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) =>
+            updateProgressText.Visibility = string.IsNullOrWhiteSpace(updateProgressText.Text) ? Visibility.Collapsed : Visibility.Visible);
         panel.SizeChanged += (_, size) => actions.Orientation = size.NewSize.Width < 520 ? Orientation.Vertical : Orientation.Horizontal;
         applicationUpdateNotice.Content = panel;
         applicationUpdateNotice.CloseButtonClick += (_, _) => PostponeApplicationUpdate();
@@ -97,7 +101,7 @@ internal sealed partial class MainWindow
         if (update == null || updateActionButton == null || updateLaterButton == null || updateCancelButton == null) return;
         bool verifiable = UpdateInstaller().CanVerify(update) && ApplicationUpdateTransaction.CanDownload(update, InstalledUpdateVersion);
         applicationUpdateNotice.Title = updateRestartRequired ? "Обновление установлено" : $"Доступен TARVIS {update.DisplayVersion}";
-        applicationUpdateNotice.Message = updateRestartRequired ? "Закройте приложение через меню трея и откройте новую версию. Если установщик попросил перезагрузку, перезагрузите Windows." :
+        applicationUpdateDescription.Text = updateRestartRequired ? "Закройте приложение через меню трея и откройте новую версию. Если установщик попросил перезагрузку, перезагрузите Windows." :
             updateInstalling ? "Установщик работает. Дождитесь завершения операции Windows." :
             updatePackageReady ? "Установщик скачан. Перед запуском приложение повторно проверит его подлинность." :
             verifiable ? "Обновление с GitHub. Перед установкой проверяются подпись выпуска, версия и содержимое файла. Ваши профили сохранятся." :

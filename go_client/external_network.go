@@ -7,7 +7,7 @@ import (
 	"os"
 )
 
-var clientVersion = "22"
+var clientVersion = "23"
 var sourceRevision = "development"
 
 // This opt-in probe never opens a socket or reads startup secrets. The legacy

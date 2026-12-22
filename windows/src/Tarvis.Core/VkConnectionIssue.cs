@@ -9,7 +9,8 @@ public static class VkConnectionIssue
     public static bool Known(string code) => code == "ANON_BLOCKED" || VkAccountPolicy.AccessCodes.Contains(code) ||
         VkAccountPolicy.AccountBlocks.Contains(code) || code is "SESSION_RENEW_REQUIRED" or "STORAGE_LOCKED" or
         "LIMITED" or "NETWORK_REQUIRED" or "NETWORK_BLOCKED" or "NETWORK_CHANGED" or "NETWORK_DNS" or "NETWORK" or "TIMEOUT" or
-        "TLS" or "CALL_UNAVAILABLE" or "CALL_FULL" or "SDK_1107" or "SDK_10" or "VK_10";
+        "TLS" or "CALL_UNAVAILABLE" or "CALL_FULL" or "SDK_1107" or "SDK_104" or "SDK_10" or "VK_10" or "VK_7" or "VK_15" or "VK_1051" or
+        "SESSION_RECOVERY_WAIT" or "SESSION_RETRY_WAIT";
 
     public static string Message(string code) => code == "ANON_BLOCKED"
         ? "ВК отклонил анонимное подключение. В блоке «Режим ВК» выберите «Без аккаунта» или «С аккаунтом». Существующие ВК-хеши сохранены."

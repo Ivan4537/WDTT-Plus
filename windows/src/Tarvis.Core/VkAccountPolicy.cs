@@ -19,12 +19,17 @@ public static class VkAccountPolicy
     public const int SpacingMilliseconds = 1500, CheckCooldownSeconds = 30, MaximumCalls = 4;
     public const string RiskNotice = "Режим разработан с упором на безопасность аккаунта. Но ВК может изменить правила, заморозить или заблокировать аккаунт. Используйте с осторожностью.";
     public static readonly string[] AccessCodes = ["LOGIN_REQUIRED", "API_REFRESH_REQUIRED", "SESSION_EXPIRED", "WEB_LOGIN_REQUIRED"];
-    public static readonly string[] AccountBlocks = ["CAPTCHA_REQUIRED", "CAPTCHA_UNAVAILABLE", "ACCOUNT_RESTRICTED", "ACCOUNT_CHANGED", "VK_7", "VK_15", "VK_1051", "LOGOUT_PENDING"];
+    public static readonly string[] AccountBlocks = ["CAPTCHA_REQUIRED", "CAPTCHA_UNAVAILABLE", "ACCOUNT_RESTRICTED", "ACCOUNT_CHANGED", "LOGOUT_PENDING"];
+    public static bool AccountRecoveryRequired(string code) => code is "ACCOUNT_RESTRICTED" or "CAPTCHA_UNAVAILABLE" or "VK_7" or "VK_15" or "VK_1051";
+    public static string? LoginRetryIssue(string status, long pauseUntil, long now) =>
+        status == "LOGOUT_PENDING" ? status : pauseUntil > now && status is "LIMITED" or "ACCOUNT_RESTRICTED" ? status : null;
+    public static string RetainedLoginStatus(string before, string after) =>
+        AccountBlocks.Contains(before) && !AccountBlocks.Contains(after) ? before : after;
     // Internal execution failures do not establish that a mutating request had
     // no effect. In particular calls.start has no documented idempotency key.
     public static bool DefinitiveCreationRejection(string code) =>
         Regex.IsMatch(code, "\\AVK_[0-9]+\\z") && code is not ("VK_1" or "VK_10" or "VK_13" or "VK_36") ||
-        code is "CAPTCHA_REQUIRED" or "LIMITED" or "API_REFRESH_REQUIRED" or "SESSION_EXPIRED" or "ACCOUNT_RESTRICTED" or "CALL_UNAVAILABLE";
+        code is "CAPTCHA_REQUIRED" or "LIMITED" or "API_REFRESH_REQUIRED" or "SESSION_EXPIRED" or "WEB_LOGIN_REQUIRED" or "ACCOUNT_RESTRICTED" or "CALL_UNAVAILABLE";
     public static string Hash(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
     public static string Scope(ProfileStore store, int slot)
     {
@@ -74,9 +79,10 @@ public static class VkAccountPolicy
         int n = error.TryGetProperty("error_code", out var number) && number.TryGetInt32(out int parsed) ? parsed : -1;
         string text = error.TryGetProperty("error_msg", out var message) ? (message.GetString() ?? "").ToLowerInvariant() : "";
         if (n == 14) return "CAPTCHA_REQUIRED";
-        if (n is 17 or 18 or 37 || text.Contains("frozen") || text.Contains("account is blocked") || text.Contains("user is blocked")) return "ACCOUNT_RESTRICTED";
-        if (n is 6 or 9 or 29 || !sdk && n == 103 || text.Contains("flood") || text.Contains("rate limit")) return "LIMITED";
-        if (n == 5 || sdk && n is 102 or 103 or 104) return sdk ? "SESSION_EXPIRED" : "API_REFRESH_REQUIRED";
+        if (!sdk && n == 17) return "WEB_LOGIN_REQUIRED";
+        if (!sdk && n is 18 or 37 || text.Contains("frozen") || text.Contains("account is blocked") || text.Contains("user is blocked")) return "ACCOUNT_RESTRICTED";
+        if (!sdk && n is 6 or 9 or 29 or 103 || sdk && n is 8 or 9 or 11 || text.Contains("flood") || text.Contains("rate limit")) return "LIMITED";
+        if (!sdk && n == 5 || sdk && n is 102 or 103) return sdk ? "SESSION_EXPIRED" : "API_REFRESH_REQUIRED";
         if (n is 951 or 954 or 9000 or 9008) return "CALL_UNAVAILABLE";
         return n is >= 0 and <= 1000000 ? (sdk ? "SDK_" : "VK_") + n : "VK_RESPONSE";
     }
@@ -84,7 +90,9 @@ public static class VkAccountPolicy
     {
         "LOGIN_REQUIRED" or "WEB_LOGIN_REQUIRED" => "Подтвердите вход в ВК. Сохранённые ВК-хеши не удалены.",
         "API_REFRESH_REQUIRED" or "SESSION_EXPIRED" => "Для этого действия нужен свежий доступ ВК. Рабочие сессии звонков и ВК-хеши сохранены.",
-        "SESSION_RENEW_REQUIRED" => "ВК отклонил сессию звонков или её ответ был потерян. Разрешите восстановление в настройках аккаунта. Новые звонки не создаются.",
+        "SESSION_RENEW_REQUIRED" => "Ответ на получение сессии звонков не сохранился. Откройте настройки аккаунта ВК и разрешите повторное подключение. Вход и хеши сохранены.",
+        "SESSION_RECOVERY_WAIT" => "Сессия звонков ещё не восстановлена. Приложение выдержит паузу и повторит попытку автоматически. Вход и хеши сохранены.",
+        "SESSION_RETRY_WAIT" => "После обрыва запроса подождите до 30 секунд перед повторным подключением. Вход и хеши сохранены.",
         "ACCOUNT_CHANGED" => "Открыт другой аккаунт ВК. Подтвердите его использование отдельно.",
         "ACCOUNT_RESTRICTED" => "ВК ограничил аккаунт. Проверьте его на официальной странице ВК. Запросы приостановлены.",
         "CAPTCHA_REQUIRED" => "ВК запросил проверку. Пройдите её, затем повторите нужное действие.",
@@ -96,12 +104,14 @@ public static class VkAccountPolicy
         "CREATE_BUDGET" => "За последний час уже отправлено 8 запросов создания. Используйте сохранённые ВК-хеши или дождитесь освобождения лимита.",
         "VK_10" => "ВК сообщил внутреннюю ошибку (код 10). Это не означает потерю входа. Полученные ВК-хеши сохранены.",
         "SDK_1107" => "Сервис звонков ВК отклонил запрос (код 1107). Это не подтверждает потерю входа или неисправность хешей. Вход и хеши сохранены.",
+        "SDK_104" => "Сервис звонков отклонил подпись запроса (код 104). Это не подтверждает истечение сессии. Вход и хеши сохранены.",
         "SDK_10" => "Сервис звонков не разрешил запрос (код 10). Сохранённый вход и ВК-хеши не удалены.",
-        "CALL_UNAVAILABLE" => "Звонок закрыт или ВК-хеш недоступен. Выберите другой сохранённый ВК-хеш.",
+        "CALL_UNAVAILABLE" => "ВК не разрешил присоединиться к этому звонку. Попробуйте позже или выберите другой сохранённый ВК-хеш. Вход и хеши сохранены.",
+        "VK_7" or "VK_15" or "VK_1051" => "ВК не разрешил это действие. Это не подтверждает блокировку всего аккаунта. Повторите позже или проверьте вход ВК; хеши сохранены.",
         "CALL_FULL" => "В звонке ВК нет свободных мест. Используйте другой сохранённый ВК-хеш или попробуйте позже.",
         "STORAGE_LOCKED" => "Защищённое хранилище ВК недоступно. Запросы к аккаунту не выполняются.",
         "NETWORK_BLOCKED" => "Windows не разрешила прямое соединение с ВК. Причиной может быть другой VPN: проверьте его исключения или отключите на время входа.",
-        "NETWORK_REQUIRED" => "Прямая сеть компьютера недоступна для ВК. Проверьте подключение и настройки другого VPN.",
+        "NETWORK_REQUIRED" => "Не выбрано прямое подключение для ВК. Проверьте Wi-Fi, Ethernet, USB-раздачу, модем или PPPoE. Причины выбора интерфейса доступны в отчёте подключения.",
         "NETWORK_DNS" => "Не удалось определить адрес ВК в прямой сети. Проверьте соединение и DNS.",
         "NETWORK_CHANGED" => "Сеть изменилась во время запроса. Повторите нужное действие; вход и ВК-хеши сохранены.",
         "NETWORK" or "TIMEOUT" => "Не удалось дождаться ответа ВК. Проверьте сеть и повторите нужное действие.",

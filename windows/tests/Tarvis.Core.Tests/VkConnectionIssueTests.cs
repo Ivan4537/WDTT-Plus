@@ -12,10 +12,15 @@ public sealed class VkConnectionIssueTests
     [InlineData("API_REFRESH_REQUIRED", "свежий доступ")]
     [InlineData("ACCOUNT_RESTRICTED", "ограничил аккаунт")]
     [InlineData("CAPTCHA_REQUIRED", "проверку")]
-    [InlineData("SESSION_RENEW_REQUIRED", "восстановление")]
+    [InlineData("SESSION_RENEW_REQUIRED", "повторное подключение")]
+    [InlineData("SESSION_RECOVERY_WAIT", "автоматически")]
+    [InlineData("SDK_104", "подпись")]
     [InlineData("NETWORK_DNS", "DNS")]
     [InlineData("SDK_1107", "1107")]
-    [InlineData("CALL_UNAVAILABLE", "недоступен")]
+    [InlineData("CALL_UNAVAILABLE", "присоединиться")]
+    [InlineData("VK_7", "это действие")]
+    [InlineData("VK_15", "это действие")]
+    [InlineData("VK_1051", "это действие")]
     [InlineData("CALL_FULL", "нет свободных мест")]
     public void HeaderLogAndActionUseSameBoundedCause(string code, string expected)
     {

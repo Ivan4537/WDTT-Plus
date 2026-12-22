@@ -22,18 +22,27 @@ import (
 )
 
 type adminResponse struct {
-	OK              bool                  `json:"ok"`
-	Code            string                `json:"code,omitempty"`
-	Message         string                `json:"message,omitempty"`
-	RestartRequired bool                  `json:"restart_required,omitempty"`
-	Server          *adminServerInfo      `json:"server,omitempty"`
-	Password        *adminPasswordInfo    `json:"password,omitempty"`
-	Passwords       []adminPasswordInfo   `json:"passwords,omitempty"`
-	ClientState     *adminClientState     `json:"client_state,omitempty"`
-	BackupStatus    *serverBackupStatus   `json:"backup_status,omitempty"`
-	Backup          *serverBackupSummary  `json:"backup,omitempty"`
-	BackupDocument  *serverBackupDocument `json:"backup_document,omitempty"`
-	SafeOutput      string                `json:"safe_output,omitempty"`
+	OK              bool                   `json:"ok"`
+	Code            string                 `json:"code,omitempty"`
+	Message         string                 `json:"message,omitempty"`
+	RestartRequired bool                   `json:"restart_required,omitempty"`
+	Server          *adminServerInfo       `json:"server,omitempty"`
+	Password        *adminPasswordInfo     `json:"password,omitempty"`
+	Passwords       []adminPasswordInfo    `json:"passwords,omitempty"`
+	ClientState     *adminClientState      `json:"client_state,omitempty"`
+	BackupStatus    *serverBackupStatus    `json:"backup_status,omitempty"`
+	Backup          *serverBackupSummary   `json:"backup,omitempty"`
+	BackupDocument  *serverBackupDocument  `json:"backup_document,omitempty"`
+	SafeOutput      string                 `json:"safe_output,omitempty"`
+	Presence        *[]adminClientPresence `json:"presence,omitempty"`
+}
+
+type adminClientPresence struct {
+	Password  string `json:"password"`
+	DeviceID  string `json:"device_id,omitempty"`
+	State     string `json:"connection_state"`
+	CheckedAt int64  `json:"connection_checked_at"`
+	LastSeen  int64  `json:"connection_last_seen"`
 }
 
 type adminClientState struct {
@@ -87,6 +96,7 @@ type adminLiveSnapshot struct {
 }
 
 type adminServerInfo struct {
+	ClientPresenceVersion  int                `json:"client_presence_version"`
 	ClientLimitsVersion    int                `json:"client_limits_version"`
 	WDTTPlusVersion        string             `json:"wdtt_plus_version"`
 	BinarySHA256           string             `json:"binary_sha256,omitempty"`
@@ -186,25 +196,28 @@ type adminDeviceInfo struct {
 }
 
 type adminPasswordInfo struct {
-	Limits          ClientLimits       `json:"limits"`
-	Revision        string             `json:"revision,omitempty"`
-	Password        string             `json:"password"`
-	Label           string             `json:"label,omitempty"`
-	VkHash          string             `json:"vk_hash,omitempty"`
-	Ports           string             `json:"ports"`
-	Status          string             `json:"status"`
-	ExpiresAt       int64              `json:"expires_at,omitempty"`
-	PurgeAfter      int64              `json:"purge_after,omitempty"`
-	DownBytes       int64              `json:"down_bytes,omitempty"`
-	UpBytes         int64              `json:"up_bytes,omitempty"`
-	DeviceID        string             `json:"device_id,omitempty"`
-	DeviceName      string             `json:"device_name,omitempty"`
-	DeviceIP        string             `json:"device_ip,omitempty"`
-	DeviceLastSeen  int64              `json:"device_last_seen,omitempty"`
-	BindEventsCount int                `json:"bind_events_count,omitempty"`
-	Traffic         adminTrafficPeriod `json:"traffic"`
-	Device          *adminDeviceInfo   `json:"device,omitempty"`
-	BindHistory     []BindHistoryEntry `json:"bind_history,omitempty"`
+	Limits              ClientLimits       `json:"limits"`
+	Revision            string             `json:"revision,omitempty"`
+	Password            string             `json:"password"`
+	Label               string             `json:"label,omitempty"`
+	VkHash              string             `json:"vk_hash,omitempty"`
+	Ports               string             `json:"ports"`
+	Status              string             `json:"status"`
+	ExpiresAt           int64              `json:"expires_at,omitempty"`
+	PurgeAfter          int64              `json:"purge_after,omitempty"`
+	DownBytes           int64              `json:"down_bytes,omitempty"`
+	UpBytes             int64              `json:"up_bytes,omitempty"`
+	DeviceID            string             `json:"device_id,omitempty"`
+	DeviceName          string             `json:"device_name,omitempty"`
+	DeviceIP            string             `json:"device_ip,omitempty"`
+	DeviceLastSeen      int64              `json:"device_last_seen,omitempty"`
+	ConnectionState     string             `json:"connection_state,omitempty"`
+	ConnectionCheckedAt int64              `json:"connection_checked_at,omitempty"`
+	ConnectionLastSeen  int64              `json:"connection_last_seen,omitempty"`
+	BindEventsCount     int                `json:"bind_events_count,omitempty"`
+	Traffic             adminTrafficPeriod `json:"traffic"`
+	Device              *adminDeviceInfo   `json:"device,omitempty"`
+	BindHistory         []BindHistoryEntry `json:"bind_history,omitempty"`
 }
 
 func runAdminCLI(args []string) int {
@@ -363,6 +376,27 @@ func executeAdminCommandGuarded(configDir string, loaded *Database, rest []strin
 		cleanupExpiredPasswordsLocked(wgDev)
 	}
 	switch rest[0] {
+	case "presence":
+		if !live || len(rest) != 1 {
+			return adminResponse{}, errors.New("статус подключения доступен только на работающем сервере")
+		}
+		presence := make([]adminClientPresence, 0, len(loaded.Passwords))
+		response = adminResponse{OK: true, Presence: &presence}
+		now := time.Now()
+		for password, entry := range loaded.Passwords {
+			if entry == nil {
+				continue
+			}
+			state, seen := accessRuntimes.clientConnectionSnapshot(password, entry.DeviceID, now)
+			if entry.IsDeactivated || isPasswordExpiredAt(entry, now.Unix()) {
+				state = "offline"
+			}
+			if dev := loaded.Devices[entry.DeviceID]; dev != nil && dev.LastSeenAt > seen {
+				seen = dev.LastSeenAt
+			}
+			presence = append(presence, adminClientPresence{Password: password, DeviceID: entry.DeviceID,
+				State: state, CheckedAt: now.Unix(), LastSeen: seen})
+		}
 	case "list":
 		response = adminResponse{
 			OK:        true,
@@ -454,6 +488,23 @@ func executeAdminCommandGuarded(configDir string, loaded *Database, rest []strin
 	}
 	if rest[0] != "restart" {
 		response.RestartRequired = false
+	}
+	// Only the live process knows its workers. Offline CLI output and older
+	// servers intentionally omit these optional, backward-compatible fields.
+	now := time.Now()
+	annotate := func(info *adminPasswordInfo) {
+		state, seen := accessRuntimes.clientConnectionSnapshot(info.Password, info.DeviceID, now)
+		if info.Status != "active" {
+			state = "offline"
+		}
+		info.ConnectionState, info.ConnectionLastSeen = state, seen
+		info.ConnectionCheckedAt = now.Unix()
+	}
+	for i := range response.Passwords {
+		annotate(&response.Passwords[i])
+	}
+	if response.Password != nil {
+		annotate(response.Password)
 	}
 	return response, nil
 }
@@ -958,6 +1009,7 @@ func saveAdminDB(configDir string, loaded *Database) error {
 	return persistDatabaseFile(path, loaded)
 }
 
+// Backup metadata includes successful binding history, including former devices.
 func clientDeviceIDSet(loaded *Database) map[string]struct{} {
 	result := make(map[string]struct{})
 	if loaded == nil {
@@ -990,7 +1042,6 @@ func buildAdminServerInfo(configDir string, loaded *Database) *adminServerInfo {
 	occupied := 0
 	nowUnix := time.Now().Unix()
 	usedDevices := make(map[string]struct{})
-	clientDevices := clientDeviceIDSet(loaded)
 	for _, entry := range loaded.Passwords {
 		if entry == nil {
 			continue
@@ -1006,10 +1057,11 @@ func buildAdminServerInfo(configDir string, loaded *Database) *adminServerInfo {
 		} else if !entry.IsDeactivated {
 			active++
 		}
-		if entry.DeviceID != "" {
-			usedDevices[entry.DeviceID] = struct{}{}
+		if deviceID := strings.TrimSpace(entry.DeviceID); deviceID != "" {
+			usedDevices[deviceID] = struct{}{}
 		}
 	}
+	clientDeviceCount := len(usedDevices)
 	ownerDevices := adminDeviceIDSet(loaded)
 	for deviceID := range ownerDevices {
 		usedDevices[deviceID] = struct{}{}
@@ -1038,6 +1090,7 @@ func buildAdminServerInfo(configDir string, loaded *Database) *adminServerInfo {
 	maxWorkersPerAccess, maxClientMbps := configuredAccessRuntimeLimits()
 	udpWriteStats := currentOpportunisticUDPWriteStats()
 	return &adminServerInfo{
+		ClientPresenceVersion:  1,
 		ClientLimitsVersion:    2,
 		WDTTPlusVersion:        wdttServerVersion,
 		BinarySHA256:           runningBinarySHA256(),
@@ -1055,7 +1108,7 @@ func buildAdminServerInfo(configDir string, loaded *Database) *adminServerInfo {
 		ActivePasswordCount:    active,
 		RetainedExpiredCount:   retainedExpired,
 		AvailablePasswordCount: available,
-		DeviceCount:            len(clientDevices),
+		DeviceCount:            clientDeviceCount,
 		OwnerDeviceCount:       len(ownerDevices),
 		ExpiredCount:           expired,
 		OrphanDeviceCount:      orphans,

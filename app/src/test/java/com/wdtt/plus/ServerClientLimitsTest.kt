@@ -4,6 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ServerClientLimitsTest {
+    @Test fun `removed restrictions hide the summary without discarding usage or inactive policy`() {
+        val limits = ServerClientLimits(
+            downloadQuotaBytes = 5000, uploadQuotaBytes = 6000,
+            usedBytes = 3000, downloadUsedBytes = 2000, uploadUsedBytes = 1000,
+        )
+        assertFalse(limits.hasActiveRestrictions)
+        assertFalse(ServerClientLimits(quotaMode = "split", quotaBytes = 7000).hasActiveRestrictions)
+        val payload = ClientTransferPayload("ABCDEFGHJKLMNPQR", "Test", "", 0, false, limits = limits)
+        assertEquals(limits, ClientTransferCodec.decode(ClientTransferCodec.encode(payload)).limits)
+        assertTrue(limits.copy(quotaBytes = 1).hasActiveRestrictions)
+        assertTrue(limits.copy(quotaMode = "split").hasActiveRestrictions)
+        assertTrue(limits.copy(downloadKbps = 1).hasActiveRestrictions)
+        assertTrue(limits.copy(uploadKbps = 1).hasActiveRestrictions)
+    }
+
     @Test fun `mode switching validates visible inputs and preserves stored inactive limits`() {
         val previous = ServerClientLimits(quotaBytes = 5_000_000_000, downloadQuotaBytes = 3_000_000_000, uploadQuotaBytes = 2_000_000_000)
         val split = com.wdtt.plus.ui.limitsFromInputs("bad", "0", "0", true, "4", "1,5", previous)!!

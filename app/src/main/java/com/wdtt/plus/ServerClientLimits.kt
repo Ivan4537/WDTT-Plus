@@ -24,6 +24,9 @@ data class ServerClientLimits(
     val unattributed: Long get() = usedBytes - downloadUsedBytes - uploadUsedBytes
     val exhausted: Boolean get() = if (split) (downloadQuotaBytes > 0 && downloadUsedBytes + unattributed >= downloadQuotaBytes) || (uploadQuotaBytes > 0 && uploadUsedBytes + unattributed >= uploadQuotaBytes) else quotaBytes > 0 && usedBytes >= quotaBytes
     val restricted: Boolean get() = directionalState || quotaBytes > 0 || downloadKbps > 0 || uploadKbps > 0
+    val hasActiveRestrictions: Boolean
+        get() = (if (split) downloadQuotaBytes > 0 || uploadQuotaBytes > 0 else quotaBytes > 0) ||
+            downloadKbps > 0 || uploadKbps > 0
     fun args(): List<String> = listOf(
         "--quota-bytes", quotaBytes.toString(),
         "--download-kbps", downloadKbps.toString(),

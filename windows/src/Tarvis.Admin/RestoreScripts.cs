@@ -22,6 +22,10 @@ internal static class RestoreScripts
             case "$pending" in none|applying|committed) ;; *) exit 2 ;; esac
             case "$(systemctl show -p ActiveState --value wdtt.service)" in inactive|failed) ;; *) exit 2 ;; esac
             [ "$active" = 0 ] || exit 2
+            if [ -x "$OPERATION_TOOL" ]; then
+            "$OPERATION_TOOL" util stopped-read "$CONFIG" "$BINARY" <<'WDTT_NATIVE_STOPPED'
+            """ + $"\n{encoded}\nWDTT_NATIVE_STOPPED\n" + """
+            else
             python3 - "$CONFIG" "$BINARY" <<'WDTT_STOPPED_READ'
             import base64,hmac,json,os,stat,subprocess,sys
             """ + $"\nrequest=json.loads(base64.b64decode('{encoded}',validate=True))\n" + """
@@ -41,18 +45,17 @@ internal static class RestoreScripts
             except Exception:
                 sys.exit(2)
             WDTT_STOPPED_READ
+            fi
             """ + "\n";
     }
     private static void Hash(string value) { if (!Regex.IsMatch(value, @"\A[0-9a-f]{64}\z")) throw new ArgumentException(); }
     internal const string MountSafety = """
-        python3 - "$CONFIG" "$BINARY" "$UNIT" <<'WDTT_RESTORE_MOUNTS'
-        import os,re,sys
-        targets=[os.path.abspath(p) for p in sys.argv[1:]]
-        with open('/proc/self/mountinfo') as file:
-            for line in file:
-                mount=re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),line.split()[4])
-                if mount in targets or mount.startswith(targets[0]+'/'): raise ValueError('mounted configuration cannot be rolled back safely')
-        WDTT_RESTORE_MOUNTS
+        (
+          while IFS=' ' read -r mount_id mount_parent mount_device mount_root mount_path mount_rest; do
+            printf -v mount_path '%b' "$mount_path"
+            case "$mount_path" in "$CONFIG"|"$CONFIG"/*|"$BINARY"|"$UNIT") exit 2 ;; esac
+          done < /proc/self/mountinfo
+        )
         """;
     private const string Fingerprint = """
         python3 - "$CONFIG" <<'WDTT_RESTORE_FINGERPRINT'

@@ -89,7 +89,8 @@ public static class ConnectionPresentation
                 : $"Прокси готов на 127.0.0.1:{value.ProxyPort}. Укажите его в нужной программе; VPN TARVIS выключен.",
             "waiting_network" => value.Mode != "vpn" && ProxyNetworking.IncludesLan(value.ProxyAccess)
                 ? "Ожидание сети. Проверьте интернет-подключение и выбранную сеть прокси; запуск продолжится автоматически."
-                : "Нет доступной физической сети. Подключите Wi-Fi или Ethernet; попытка продолжится автоматически.",
+                : value.Logs.LastOrDefault(entry => entry.Code == "network_access" && entry.Slot == value.Slot)?.Message ??
+                    "Нет подходящего подключения к провайдеру. Проверьте Wi-Fi, Ethernet, USB-раздачу, модем или PPPoE. Попытка продолжится автоматически; причины выбора сети доступны в отчёте подключения.",
             "suspended" => "Подключение приостановлено до пробуждения компьютера.",
             "trusted_network" => "В этой Wi-Fi сети VPN приостановлен согласно вашим настройкам.",
             "trusted_resume_required" => "Нужно повторно проверить доступ профиля для возобновления VPN.",

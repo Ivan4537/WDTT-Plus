@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.UUID
 
@@ -86,7 +87,7 @@ object VkAuthorizedGateway {
         onProgress: (JSONObject) -> Unit = {},
     ): JSONObject = withContext(Dispatchers.Main.immediate) {
         require(profile.index in 0..2 && profile.identity.matches(Regex("[a-f0-9]{64}")))
-        require(operation in setOf("state", "preview", "check_batch", "credentials", "logout"))
+        require(operation in setOf("state", "login_diagnostic", "preview", "check_batch", "credentials", "logout"))
         if (operation in setOf("preview", "check_batch") && (!enabled(context, profile) ||
                 SettingsStore(context).localContinuationProfile(profile.index).identity != profile.identity)) {
             return@withContext JSONObject().put("code", "DISABLED")
@@ -130,6 +131,9 @@ object VkAuthorizedGateway {
             (reply.remove("sdk_diagnostic") as? JSONObject)?.let(VkAuthorizedProtocol::sdkDiagnosticSummary)?.let {
                 TunnelManager.noteSystemLifecycleEvent("vk_sdk_error_${profile.index}", it)
             }
+            if (reply.optBoolean("session_recovered") && !reply.optBoolean("cached"))
+                TunnelManager.noteSystemLifecycleEvent("vk_session_recovered_${profile.index}",
+                    "[ВК] Сессия звонков восстановлена автоматически. Вход и ВК-хеши сохранены.")
         } }
         finally {
             result.cancel()
@@ -140,6 +144,11 @@ object VkAuthorizedGateway {
             runCatching { context.unbindService(connection) }
         }
     }
+
+    /** Never applies profile values, observes connection checks or contacts VK. */
+    internal suspend fun loginDiagnostic(context: Context, profile: LocalContinuationProfile): JSONObject? =
+        withTimeoutOrNull(5_000L) { request(context, profile, "login_diagnostic") }
+            ?.takeUnless { it.has("code") }
 
     internal suspend fun state(context: Context, profile: LocalContinuationProfile): JSONObject = profileStateLocks[profile.index].withLock {
         val result = request(context, profile, "state")
@@ -227,10 +236,19 @@ object VkAuthorizedGateway {
         catch (e: Exception) { JSONObject().put("code", (e as? VkAuthorizedFailure)?.code ?: "IPC") }
         if (!isCurrent()) return null
         result.optString("code").takeIf(String::isNotEmpty)?.let {
-            TunnelManager.noteAuthorizedVkEvent(it)
+            if (it == "SESSION_RECOVERY_WAIT") TunnelManager.noteSystemLifecycleEvent(
+                "vk_session_recovery_wait_$profileIndex", "[ВК] ${VkAuthorizedProtocol.message(it)}")
+            else TunnelManager.noteAuthorizedVkEvent(it)
             attention(context, profileIndex, it)
         }
-        if (result.optBoolean("ok")) synchronized(lastNotifications) { lastNotifications.remove(profileIndex) }
+        if (result.optBoolean("ok") && !result.optBoolean("cached") && !result.optBoolean("session_retry_pending")) {
+            val resolved = synchronized(lastNotifications) {
+                if (lastNotifications[profileIndex]?.first == "SESSION_RENEW_REQUIRED") {
+                    lastNotifications.remove(profileIndex); true
+                } else false
+            }
+            if (resolved) context.getSystemService(NotificationManager::class.java).cancel(8300 + profileIndex)
+        }
         val encoded = android.util.Base64.encodeToString(result.toString().toByteArray(),
             android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
         return "VK_AUTH_RESULT|$requestId|$encoded"

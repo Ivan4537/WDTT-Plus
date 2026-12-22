@@ -38,11 +38,13 @@ type wrappedSession struct {
 
 var wrappedSessions sync.Map
 
-func registerWrappedSession(addr net.Addr, identity accessIdentity) (string, *wrappedSession) {
-	if addr == nil || !identity.valid() {
+func registerWrappedSession(addr, local net.Addr, identity accessIdentity) (string, *wrappedSession) {
+	if addr == nil || local == nil || !identity.valid() {
 		return "", nil
 	}
-	key := addr.String()
+	// One TURN endpoint can contact different local VPS addresses. Keep its
+	// authenticated identity separate for each accepted UDP connection.
+	key := local.String() + "\x00" + addr.String()
 	session := &wrappedSession{identity: identity}
 	wrappedSessions.Store(key, session)
 	return key, session
@@ -55,11 +57,11 @@ func unregisterWrappedSession(key string, session *wrappedSession) {
 	wrappedSessions.CompareAndDelete(key, session)
 }
 
-func wrappedIdentity(addr net.Addr) (accessIdentity, bool) {
-	if addr == nil {
+func wrappedIdentity(addr, local net.Addr) (accessIdentity, bool) {
+	if addr == nil || local == nil {
 		return accessIdentity{}, false
 	}
-	value, ok := wrappedSessions.Load(addr.String())
+	value, ok := wrappedSessions.Load(local.String() + "\x00" + addr.String())
 	if !ok {
 		return accessIdentity{}, false
 	}
@@ -172,9 +174,8 @@ type accessRuntime struct {
 	activeWorkers      int
 	everConnected      bool
 	disconnectedAt     time.Time
-	currentDevice      string
-	currentSession     string
-	workerAttempts     map[uint32]uint64
+	clientSession      accessTransportSession
+	ownerSessions      map[string]*accessTransportSession
 	workers            map[*accessWorkerLease]struct{}
 	upload             *tokenBucket
 	download           *tokenBucket
@@ -182,11 +183,18 @@ type accessRuntime struct {
 	pendingUp          atomic.Int64
 }
 
+type accessTransportSession struct {
+	deviceID       string
+	session        string
+	workerAttempts map[uint32]uint64
+}
+
 type accessWorkerLease struct {
 	worker     pathprobe.Worker
 	retired    atomic.Bool
 	runtime    *accessRuntime
 	connection net.Conn
+	deviceID   string
 	session    string
 }
 
@@ -206,6 +214,26 @@ func newAccessRuntimeRegistry() *accessRuntimeRegistry {
 }
 
 var accessRuntimes = newAccessRuntimeRegistry()
+
+// A GETCONF timestamp alone does not establish an active transport. Inspect
+// authenticated, non-retired workers; never derive presence from access rights.
+func (r *accessRuntimeRegistry) clientConnectionSnapshot(password, deviceID string, now time.Time) (string, int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	item := r.items["pass:"+wrapKeyID(password)]
+	if item == nil || item.identity.isMain || item.identity.password != password {
+		return "offline", 0
+	}
+	for worker := range item.workers {
+		if !worker.retired.Load() && (worker.deviceID == "" || worker.deviceID == deviceID) {
+			return "online", now.Unix()
+		}
+	}
+	if !item.disconnectedAt.IsZero() && (item.clientSession.deviceID == "" || item.clientSession.deviceID == deviceID) {
+		return "offline", item.disconnectedAt.Unix()
+	}
+	return "offline", 0
+}
 
 func configureAccessRuntime(maxWorkers int, clientMbps float64) {
 	if maxWorkers < 0 {
@@ -268,10 +296,10 @@ func acquireAccessWorkerSession(
 	accessRuntimes.mu.Lock()
 	item := accessRuntimes.getOrCreateLocked(identity)
 	activeForCurrentSession := item.activeWorkers
-	if item.currentSession != "" {
+	if !identity.isMain && item.clientSession.session != "" {
 		activeForCurrentSession = 0
 		for worker := range item.workers {
-			if worker.session == item.currentSession && !worker.retired.Load() {
+			if worker.session == item.clientSession.session && !worker.retired.Load() {
 				activeForCurrentSession++
 			}
 		}
@@ -284,7 +312,8 @@ func acquireAccessWorkerSession(
 	lease := &accessWorkerLease{
 		runtime:    item,
 		connection: connection,
-		session:    item.currentSession,
+		deviceID:   item.clientSession.deviceID,
+		session:    item.clientSession.session,
 	}
 	item.workers[lease] = struct{}{}
 	if item.activeWorkers == 0 && item.everConnected && !item.disconnectedAt.IsZero() {
@@ -312,6 +341,59 @@ func acquireAccessWorkerSession(
 	return item, lease, release, true
 }
 
+// selectSessionLocked keeps transport generations and worker slots independent
+// for each owner device. Traffic counters and rate limits still belong to the
+// shared accessRuntime. Generated accesses retain one authorized device/session,
+// including retirement of the previous device after an explicit server rebind.
+// The registry lock must be held; the caller closes returned connections outside it.
+func (item *accessRuntime) selectSessionLocked(deviceID, session string, lease *accessWorkerLease) (*accessTransportSession, []net.Conn, bool) {
+	state := &item.clientSession
+	if item.identity.isMain {
+		if item.ownerSessions == nil {
+			item.ownerSessions = make(map[string]*accessTransportSession)
+		}
+		state = item.ownerSessions[deviceID]
+		if state == nil {
+			state = &accessTransportSession{}
+			item.ownerSessions[deviceID] = state
+		}
+	}
+	if state.session == session && state.deviceID != "" && state.deviceID != deviceID {
+		return nil, nil, false
+	}
+	var staleConnections []net.Conn
+	if state.session != session {
+		initial := state.session == ""
+		state.workerAttempts = make(map[uint32]uint64)
+		for worker := range item.workers {
+			// GETCONF-less legacy owner workers cannot be attributed to a device.
+			// Never adopt or retire them on behalf of another owner's connection.
+			if item.identity.isMain && worker.deviceID != deviceID {
+				continue
+			}
+			if initial {
+				worker.deviceID = deviceID
+				worker.session = session
+				continue
+			}
+			if worker == lease || worker.session == session {
+				continue
+			}
+			worker.retired.Store(true)
+			if worker.connection != nil {
+				staleConnections = append(staleConnections, worker.connection)
+			}
+		}
+	}
+	state.deviceID = deviceID
+	state.session = session
+	if lease != nil {
+		lease.deviceID = deviceID
+		lease.session = session
+	}
+	return state, staleConnections, true
+}
+
 // acquireAccessWorkerForSession admits an already authenticated GETCONF connection
 // directly into its transport generation. A genuinely new generation replaces stale
 // leases atomically before the worker limit is checked, so old UDP sessions cannot
@@ -328,7 +410,6 @@ func acquireAccessWorkerForSession(
 		return nil, nil, func() {}, false
 	}
 
-	staleConnections := make([]net.Conn, 0)
 	var ref pathprobe.Worker
 	if len(workerRef) > 0 {
 		ref = workerRef[0]
@@ -338,37 +419,12 @@ func acquireAccessWorkerForSession(
 	}
 	accessRuntimes.mu.Lock()
 	item := accessRuntimes.getOrCreateLocked(identity)
-	switch {
-	case item.currentSession == "":
-		item.workerAttempts = make(map[uint32]uint64)
-		item.currentDevice = deviceID
-		item.currentSession = session
-		for worker := range item.workers {
-			worker.session = session
-		}
-	case item.currentSession == session:
-		if item.currentDevice != "" && item.currentDevice != deviceID {
-			accessRuntimes.mu.Unlock()
-			return nil, nil, func() {}, false
-		}
-		item.currentDevice = deviceID
-	default:
-		// The caller invokes this only after the persistent password/device binding
-		// has authorized deviceID.
-		item.currentDevice = deviceID
-		item.currentSession = session
-		item.workerAttempts = make(map[uint32]uint64)
-		for worker := range item.workers {
-			if worker.session == session {
-				continue
-			}
-			worker.retired.Store(true)
-			if worker.connection != nil {
-				staleConnections = append(staleConnections, worker.connection)
-			}
-		}
+	state, staleConnections, ok := item.selectSessionLocked(deviceID, session, nil)
+	if !ok {
+		accessRuntimes.mu.Unlock()
+		return nil, nil, func() {}, false
 	}
-	if ref.Valid() && item.workerAttempts[ref.Slot] >= ref.Attempt {
+	if ref.Valid() && state.workerAttempts[ref.Slot] >= ref.Attempt {
 		accessRuntimes.mu.Unlock()
 		return nil, nil, func() {}, false
 	}
@@ -376,6 +432,9 @@ func acquireAccessWorkerForSession(
 	activeForSession := 0
 	var replaced *accessWorkerLease
 	for worker := range item.workers {
+		if identity.isMain && worker.deviceID != deviceID {
+			continue
+		}
 		if worker.session == session && !worker.retired.Load() {
 			if ref.Valid() && worker.worker.Slot == ref.Slot {
 				replaced = worker
@@ -396,16 +455,17 @@ func acquireAccessWorkerForSession(
 		}
 	}
 	if ref.Valid() {
-		if item.workerAttempts == nil {
-			item.workerAttempts = make(map[uint32]uint64)
+		if state.workerAttempts == nil {
+			state.workerAttempts = make(map[uint32]uint64)
 		}
-		item.workerAttempts[ref.Slot] = ref.Attempt
+		state.workerAttempts[ref.Slot] = ref.Attempt
 	}
 
 	lease := &accessWorkerLease{
 		worker:     ref,
 		runtime:    item,
 		connection: connection,
+		deviceID:   deviceID,
 		session:    session,
 	}
 	item.workers[lease] = struct{}{}
@@ -450,48 +510,18 @@ func activateAccessSession(lease *accessWorkerLease, deviceID, session string) b
 	}
 
 	item := lease.runtime
-	staleConnections := make([]net.Conn, 0)
 	accessRuntimes.mu.Lock()
 	if _, exists := item.workers[lease]; !exists {
 		accessRuntimes.mu.Unlock()
 		return false
 	}
-	switch {
-	case item.currentSession == "":
-		item.currentDevice = deviceID
-		item.currentSession = session
-		for worker := range item.workers {
-			worker.session = session
-		}
-	case item.currentSession == session:
-		if item.currentDevice != "" && item.currentDevice != deviceID {
-			accessRuntimes.mu.Unlock()
-			return false
-		}
-		item.currentDevice = deviceID
-		lease.session = session
-	default:
-		// handleConn calls this only after the persistent access binding has
-		// authorized deviceID. A changed device therefore means an explicit
-		// server-side rebind; close any sessions left by the previous device too.
-		item.currentDevice = deviceID
-		item.currentSession = session
-		lease.session = session
-		for worker := range item.workers {
-			if worker == lease || worker.session == session {
-				continue
-			}
-			if worker.connection != nil {
-				staleConnections = append(staleConnections, worker.connection)
-			}
-		}
-	}
+	_, staleConnections, ok := item.selectSessionLocked(deviceID, session, lease)
 	accessRuntimes.mu.Unlock()
 
 	for _, connection := range staleConnections {
 		_ = connection.SetDeadline(time.Now())
 	}
-	return true
+	return ok
 }
 
 func validTransportSession(value string) bool {

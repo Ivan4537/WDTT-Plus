@@ -52,6 +52,16 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
             return instance?.also { check(it.profile == profile) }
                 ?: VkAuthorizedRuntime(context.applicationContext, profile).also { instance = it }
         }
+
+        fun readLoginDiagnostic(context: Context, profile: Int, owner: String): JSONObject {
+            require(profile in 0..2)
+            check(android.app.Application.getProcessName() == context.packageName + ":vk_authorized_p$profile")
+            // Do not construct a runtime: its initialization recovers the ledger
+            // and migrates account state. A report only reads retained timings.
+            val state = instance?.takeIf { it.profile == profile }?.data
+                ?: VkAuthorizedStore(context.applicationContext, profile).load(readOnly = true)
+            return VkAuthorizedProtocol.loginDiagnosticForOwner(state, owner)
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -113,6 +123,7 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
     private var avatarJob: kotlinx.coroutines.Job? = null
     private var avatarGeneration = 0L
     private val ledger = VkAuthorizedLedger(data) { save() }
+    private val sessionRecovery = VkAuthorizedSessionRecovery(data) { save() }
     private val checks = VkAuthorizedChecks()
     private val checkBatchMutex = Mutex()
 
@@ -152,7 +163,12 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
         .put("profile_links", if (data.optLong("published_owner") == data.optLong("uid"))
             data.optJSONArray("published_links") ?: JSONArray() else JSONArray())
         .put("blocked_creation", ledger.blocked(data.optLong("uid"))).put("owner", data.optString("owner"))
-        .put("renew_pending", (data.optJSONObject("sdk_pending")?.length() ?: 0) > 0)
+        .put("renew_pending", data.optJSONObject("sdk_pending")?.keys()?.asSequence()
+            ?.any { it.toIntOrNull()?.let(sessionRecovery::uncertain) == true } == true)
+        .put("session_recovery", JSONObject()
+            .put("waiting", data.optJSONObject("sdk_expired")?.keys()?.asSequence()
+                ?.count { it.toIntOrNull()?.let { group -> !sessionRecovery.uncertain(group) } == true } ?: 0)
+            .put("last_success", data.optLong("sdk_recovered_at")))
         .put("pending_name", pendingAccount?.optString("name").orEmpty())
         .put("login_timing", data.optJSONObject("login_timing") ?: JSONObject())
         .put("last_creation", data.optJSONObject("last_creation") ?: JSONObject())
@@ -663,7 +679,9 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
         nonce = UUID.randomUUID().toString(); scriptSent = false
         // A normal login can reuse the token prepared by the official page.
         // Only an explicit access refresh / rejected token bypasses that cache.
-        forceTokenRefresh = !login || data.optBoolean("api_invalid")
+        forceTokenRefresh = !login || data.optBoolean("api_invalid") || data.optBoolean("web_login_required") ||
+            data.optString("status") in VkAuthorizedProtocol.accountBlocks ||
+            VkAuthorizedProtocol.accountRecoveryRequired(data.optString("status"))
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             // Start waiting as soon as the canonical document exists, rather than
             // after its images, analytics and render/commit callbacks have finished.
@@ -711,6 +729,7 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
             checks.clear()
             data.remove("check_groups")
             data.remove("sdk"); data.remove("sdk_pending"); data.remove("creation_sdk"); data.remove("creation_sdk_pending")
+            listOf("sdk_expired", "sdk_pending_at", "sdk_recovery", "sdk_recovered_at").forEach(data::remove)
             data.remove("turn"); data.remove("captcha"); captchaProof = ""
         }
         data.put("uid", uid).put("name", account.name).put("api_token", token)
@@ -720,6 +739,7 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
         data.remove("connection_access_issue")
         data.remove("check_access_issue")
         data.remove("check_times")
+        data.remove("captcha"); data.remove("captcha_url"); captchaProof = ""
         val avatarUrl = VkAuthorizedAvatar.photoUrl(verified)
         if (avatarUrl == null) { data.remove("avatar"); data.remove("avatar_source") }
         traceLogin("session_saved")
@@ -767,14 +787,15 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
 
     suspend fun login() = mutex.withLock {
         if (!foreground) throw VkAuthorizedFailure("FOREGROUND_REQUIRED")
-        data.put("status", ""); save()
+        VkAuthorizedProtocol.loginRetryIssue(data, System.currentTimeMillis())?.let { throw VkAuthorizedFailure(it, localGate = true) }
         runLoginOperation { acceptSession(bootstrapSession(true)) }
     }
 
     suspend fun refreshAccess() = mutex.withLock {
         if (!foreground || data.optLong("uid") <= 0) throw VkAuthorizedFailure("FOREGROUND_REQUIRED")
+        VkAuthorizedProtocol.loginRetryIssue(data, System.currentTimeMillis())?.let { throw VkAuthorizedFailure(it, localGate = true) }
         if (data.optBoolean("logout_pending")) throw VkAuthorizedFailure("LOGOUT_PENDING")
-        data.optString("status").takeIf { it in setOf("ACCOUNT_RESTRICTED", "ACCOUNT_CHANGED", "CAPTCHA_REQUIRED", "CAPTCHA_UNAVAILABLE", "VK_7", "VK_15", "VK_1051") }
+        data.optString("status").takeIf { it in VkAuthorizedProtocol.accountBlocks }
             ?.let { throw VkAuthorizedFailure(it) }
         // Only this explicit button can obtain another web token using existing
         // official cookies. No scheduled refresh, relogin or call creation.
@@ -793,20 +814,25 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
         runLoginOperation { acceptSession(pending, true) }
     }
 
-    private suspend fun <T> runLoginOperation(block: suspend () -> T): T = try {
-        runOperation(block = block)
-    } catch (error: Exception) {
-        // Diagnostic failure must never alter login, cancellation or retry policy.
-        runCatching {
-            data.optJSONObject("login_timing")?.let { timing ->
-                val code = if (error is kotlinx.coroutines.CancellationException) "CANCELLED"
-                    else (error as? VkAuthorizedFailure)?.code ?: "VK_RESPONSE"
-                VkAuthorizedProtocol.recordLoginFailure(timing, code,
-                    android.os.SystemClock.elapsedRealtime() - loginTraceStartedAt)
-                save(); publish()
+    private suspend fun <T> runLoginOperation(block: suspend () -> T): T {
+        val priorStatus = data.optString("status")
+        return try {
+            runOperation(block = block)
+        } catch (error: Exception) {
+            val retained = VkAuthorizedProtocol.retainedLoginStatus(priorStatus, data.optString("status"))
+            if (!data.optBoolean("logout_pending") && retained != data.optString("status")) setStatus(retained)
+            // Diagnostic failure must never alter login, cancellation or retry policy.
+            runCatching {
+                data.optJSONObject("login_timing")?.let { timing ->
+                    val code = if (error is kotlinx.coroutines.CancellationException) "CANCELLED"
+                        else (error as? VkAuthorizedFailure)?.code ?: "VK_RESPONSE"
+                    VkAuthorizedProtocol.recordLoginFailure(timing, code,
+                        android.os.SystemClock.elapsedRealtime() - loginTraceStartedAt)
+                    save(); publish()
+                }
             }
+            throw error
         }
-        throw error
     }
 
     private suspend fun ensureSession() {
@@ -859,10 +885,10 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
         if (data.optBoolean("logout_pending")) throw VkAuthorizedFailure("LOGOUT_PENDING")
         require(fields["method"] in VkAuthorizedProtocol.sdkMethods)
         require(VkAuthorizedProtocol.sdkEndpoint(endpoint) == endpoint)
-        val client = http ?: throw VkAuthorizedFailure("NETWORK_REQUIRED")
+        val client = http ?: throw VkAuthorizedFailure("NETWORK_REQUIRED", localGate = true)
         val started = android.os.SystemClock.elapsedRealtime()
         val result = try { withContext(Dispatchers.IO) { VkHttp.request(client, endpoint, fields) } }
-        catch (e: VkHttpFailure) { if (e.status == 401) throw VkAuthorizedFailure("SESSION_EXPIRED") else throw e }
+        catch (e: VkHttpFailure) { if (e.status == 401) throw VkAuthorizedFailure("SDK_401") else throw e }
         android.util.Log.i("VkAuthorizedWeb", "sdk method=${fields["method"]} elapsed_ms=${android.os.SystemClock.elapsedRealtime() - started} error=${result.optJSONObject("error")?.optInt("error_code") ?: result.optInt("error_code")}")
         if (data.optBoolean("logout_pending")) throw VkAuthorizedFailure("LOGOUT_PENDING")
         if (result.has("error") || result.has("error_code")) {
@@ -1060,13 +1086,18 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
         val pendingSessions = data.optJSONObject("sdk_pending") ?: JSONObject().also { data.put("sdk_pending", it) }
         var sdk = sessions.optJSONObject(group.toString())
         val reusedSession = sdk != null
-        if (pendingSessions.has(group.toString())) throw VkAuthorizedFailure("SESSION_RENEW_REQUIRED")
+        var renewed = false
+        // Legacy pending entries with a retained session can be tested without
+        // issuing a new session. An unanswered login has no usable saved session.
+        if (sessionRecovery.uncertain(group)) throw VkAuthorizedFailure("SESSION_RENEW_REQUIRED", localGate = true)
         if (sdk == null) ensureSession() else {
             // An existing SDK session can still work after the web API token expires.
             // Reuse it instead of asking the user to log in needlessly.
             selectNetwork()
         }
-        if (sdk == null) {
+        suspend fun obtainSession(): JSONObject {
+            sessionRecovery.check(group, System.currentTimeMillis())
+            ensureSession()
             if (sessions.length() >= 64) throw VkAuthorizedFailure("LIMITED")
             val settings = api("calls.getSettings").getJSONObject("response").getJSONObject("settings")
             val publicKey = settings.getString("public_key"); require(publicKey.matches(Regex("[A-Z0-9]{8,64}")))
@@ -1075,33 +1106,56 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
             val endpoint = VkAuthorizedProtocol.sdkEndpoint(tokenResponse.optString("api_base_url"))
             val devices = data.optJSONObject("sdk_devices") ?: JSONObject().also { data.put("sdk_devices", it) }
             val device = devices.optString(group.toString()).ifBlank { UUID.randomUUID().toString().also { devices.put(group.toString(), it); save() } }
-            pendingSessions.put(group.toString(), true); save()
+            sessionRecovery.begin(group, System.currentTimeMillis())
             val session = try { post(endpoint, mapOf("method" to "auth.anonymLogin", "format" to "JSON",
                 "application_key" to publicKey, "session_data" to JSONObject().put("version", 3)
                     .put("device_id", device).put("client_type", "SDK_JS")
                     .put("client_version", 1.1).put("auth_token", token).toString())) }
             catch (e: VkAuthorizedFailure) {
-                if (e.code == "SESSION_EXPIRED") throw VkAuthorizedFailure("SESSION_RENEW_REQUIRED")
+                if (e.localGate && e.code == "NETWORK_REQUIRED") sessionRecovery.notDispatched(group)
+                if (e.code in setOf("SESSION_EXPIRED", "CAPTCHA_REQUIRED", "CAPTCHA_UNAVAILABLE", "LIMITED", "ACCOUNT_RESTRICTED", "SDK_104", "SDK_401")) {
+                    pendingSessions.remove(group.toString())
+                    data.optJSONObject("sdk_pending_at")?.remove(group.toString())
+                    save()
+                }
+                if (e.code == "SESSION_EXPIRED") {
+                    // This is a rejected LOGIN, not expiry of a previously
+                    // accepted session. Refresh account access instead of looping.
+                    throw VkAuthorizedFailure("API_REFRESH_REQUIRED")
+                }
                 throw e
             }
             val sessionKey = session.getString("session_key"); require(sessionKey.length in 1..8192)
             // SDK uid belongs to its own namespace; users.get above verifies the VK account.
-            sdk = JSONObject().put("key", publicKey).put("session", sessionKey).put("endpoint", endpoint)
-            sessions.put(group.toString(), sdk); pendingSessions.remove(group.toString()); save()
+            val created = JSONObject().put("key", publicKey).put("session", sessionKey).put("endpoint", endpoint)
+            sessions.put(group.toString(), created); sessionRecovery.accepted(group)
+            return created
         }
-        val joined = try {
-            post(VkAuthorizedProtocol.sdkEndpoint(sdk.optString("endpoint")), VkAuthorizedProtocol.webJoinFields(hash) +
-                mapOf("application_key" to sdk.getString("key"), "session_key" to sdk.getString("session")))
-        } catch (e: VkAuthorizedFailure) {
+        if (sdk == null) {
+            renewed = data.optJSONObject("sdk_expired")?.has(group.toString()) == true
+            sdk = obtainSession()
+        }
+        suspend fun join(session: JSONObject): JSONObject = post(
+            VkAuthorizedProtocol.sdkEndpoint(session.optString("endpoint")), VkAuthorizedProtocol.webJoinFields(hash) +
+                mapOf("application_key" to session.getString("key"), "session_key" to session.getString("session")))
+        val joined = try { join(sdk!!) } catch (e: VkAuthorizedFailure) {
             e.sdkDiagnostic?.put("session_state", if (reusedSession) "saved" else "new")
-            if (e.code == "SESSION_EXPIRED") {
-                // Keep the old credential for durable recovery diagnostics, but
-                // never reuse a rejected session before explicit renewal consent.
-                pendingSessions.put(group.toString(), true); save()
-                throw VkAuthorizedFailure("SESSION_RENEW_REQUIRED")
+            if (e.code != "SESSION_EXPIRED") throw e
+            sessionRecovery.expired(group)
+            // At most one replacement and one repeat of the rejected join in
+            // this operation. The durable per-group budget also spans restarts.
+            sdk = obtainSession()
+            renewed = true
+            try { join(sdk!!) } catch (second: VkAuthorizedFailure) {
+                second.sdkDiagnostic?.put("session_state", "new")
+                if (second.code == "SESSION_EXPIRED") {
+                    sessionRecovery.expired(group)
+                    throw VkAuthorizedFailure("SESSION_RECOVERY_WAIT", localGate = true)
+                }
+                throw second
             }
-            throw e
         }
+        sessionRecovery.accepted(group)
         val turn = joined.getJSONObject("turn_server")
         val username = turn.getString("username"); val password = turn.getString("credential")
         require(username.length in 1..4096 && password.length in 1..8192)
@@ -1114,7 +1168,11 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
         val until = username.substringBefore(':').toLongOrNull()?.times(1000)
             ?.takeIf { it > System.currentTimeMillis() && it <= System.currentTimeMillis() + 86_400_000 }
             ?: (System.currentTimeMillis() + 8 * 60_000)
+        if (renewed) data.put("sdk_recovered_at", System.currentTimeMillis())
         val result = JSONObject().put("username", username).put("password", password).put("addresses", addresses)
+            .put("session_recovered", renewed)
+            .put("session_retry_pending", data.optJSONObject("sdk_pending")?.keys()?.asSequence()
+                ?.any { it.toIntOrNull()?.let(sessionRecovery::uncertain) == true } == true)
             .put("until", until).put("ok", true)
         val turns = cache ?: JSONObject().also { data.put("turn", it) }
         while (turns.length() >= 64) turns.remove(turns.keys().next())
@@ -1194,13 +1252,18 @@ internal class VkAuthorizedRuntime private constructor(private val context: Cont
 
     suspend fun allowSessionRenewal() = mutex.withLock {
         if (!foreground) throw VkAuthorizedFailure("FOREGROUND_REQUIRED")
+        VkAuthorizedProtocol.requireAccount(data, System.currentTimeMillis(), includePause = false)
         val status = data.optString("status")
         if (status in setOf("CAPTCHA_REQUIRED", "CAPTCHA_UNAVAILABLE", "ACCOUNT_CHANGED", "ACCOUNT_RESTRICTED", "LOGIN_REQUIRED")) throw VkAuthorizedFailure(status)
+        if (status == "LIMITED" && data.optLong("pause_until") > System.currentTimeMillis())
+            throw VkAuthorizedFailure("LIMITED", localGate = true)
+        sessionRecovery.requireRetryPause(System.currentTimeMillis())
         // The confirmation authorizes only the failed technical Calls sessions.
         // Working sessions, account login and all call links remain untouched.
-        val sessions = data.optJSONObject("sdk")
-        data.optJSONObject("sdk_pending")?.keys()?.asSequence()?.toList()?.forEach { sessions?.remove(it) }
+        // A legacy pending entry may still have a usable saved session. Only
+        // acknowledge the lost reply; probe/reuse any retained session normally.
         data.remove("sdk_pending")
+        data.remove("sdk_pending_at")
         if (data.optBoolean("creation_sdk_pending")) {
             data.remove("creation_sdk"); data.remove("creation_sdk_pending")
         }

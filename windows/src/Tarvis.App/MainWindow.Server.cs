@@ -168,6 +168,7 @@ internal sealed partial class MainWindow
                 finally { serverCancellation = null; progress.Hide(); await progressShown; }
                 bool sameServer = saved != null && string.Equals(saved.Host, access.Host, StringComparison.OrdinalIgnoreCase) && saved.Port == access.Port;
                 bool changed = sameServer && saved!.HostKey != actual;
+                if (sameServer && !changed) { access.BotAdminId = saved!.BotAdminId; access.BotToken = saved.BotToken; }
                 if (!sameServer || changed)
                 {
                     var trust = new StackPanel { Spacing = 12 };
@@ -249,7 +250,7 @@ internal sealed partial class MainWindow
         bool Match(AdminClientInfo c) => (query.Length == 0 || (clean.Clean(c.Title) + " " + c.StatusLabel).Contains(query, StringComparison.OrdinalIgnoreCase)) &&
             (serverClientFilter.SelectedIndex switch { 1 => c.Status == "active", 2 => c.Status == "deactivated", 3 => c.Status is "expired" or "expired_retained", 4 => !c.Bound, _ => true });
         visibleClientIndices = Enumerable.Range(0, serverReply.Clients.Count).Where(i => Match(serverReply.Clients[i])).ToArray();
-        serverClients.ItemsSource = visibleClientIndices.Select(i => { var c = serverReply.Clients[i]; return new ServerClientRow {
+        serverClients.ItemsSource = visibleClientIndices.Select(i => { var c = serverReply.Clients[i]; return new ServerClientRow(c) {
             Title = clean.Clean(c.Title), Status = c.StatusLabel, Access = c.ExpiryLabel,
             Device = c.Bound ? "Устройство привязано" : "Без устройства",
             Download = "↓ " + DataSize.Format(c.DownBytes), Upload = "↑ " + DataSize.Format(c.UpBytes), Ports = c.Ports.Replace(",", " / "),

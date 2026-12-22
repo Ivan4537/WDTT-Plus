@@ -32,6 +32,13 @@ try {
     if ($SourceManifest) {
         Run python @('-X','utf8','scripts/source-manifest.py','--root',$Repo,'--manifest',$SourceManifest)
     }
+    $OperationAsset = Join-Path $Repo 'app/src/main/assets/server-operation'
+    $PreviousOs = $env:GOOS; $PreviousArch = $env:GOARCH; $PreviousCgo = $env:CGO_ENABLED
+    Push-Location $Repo
+    try {
+        $env:GOOS='linux'; $env:GOARCH='amd64'; $env:CGO_ENABLED='0'
+        Run go @('build','-mod=readonly','-buildvcs=false','-trimpath','-ldflags=-s -w','-o',$OperationAsset,'./server-update')
+    } finally { Pop-Location; $env:GOOS=$PreviousOs; $env:GOARCH=$PreviousArch; $env:CGO_ENABLED=$PreviousCgo }
     Run python @('-X','utf8','scripts/verify-contracts.py')
     Run python @('-X','utf8','-m','unittest','discover','-s','scripts','-p','test_*.py')
     Run dotnet @('restore','tests/Tarvis.Protocol.Tests/Tarvis.Protocol.Tests.csproj','--locked-mode')

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -63,11 +64,102 @@ func TestRoutingUnresolvedDomainIsNotSilentBypass(t *testing.T) {
 		t.Fatal("unresolved domain accepted")
 	}
 }
+
+func TestRoutingConfirmedNoIPv4DoesNotDiscardOtherRules(t *testing.T) {
+	for _, mode := range []string{"include", "exclude"} {
+		var events []routingDiagnostic
+		prefixes, err := systemRoutePrefixes(context.Background(), &systemRouting{Mode: mode, Rules: []string{"working.example.test", "empty.example.test"}}, nil,
+			func(_ context.Context, domain string) ([]netip.Addr, error) {
+				if domain == "empty.example.test" {
+					return nil, errRoutingNoIPv4
+				}
+				return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, nil
+			}, func(event routingDiagnostic) { events = append(events, event) })
+		if err != nil || len(prefixes) == 0 {
+			t.Fatal(mode, prefixes, err)
+		}
+		if hostPrefixesContain(prefixes, "192.0.2.10") != (mode == "include") {
+			t.Fatal("working rule changed")
+		}
+		if events[1].Code != "no_ipv4" || events[len(events)-1].Skipped != 1 || events[len(events)-1].Routes != len(prefixes) {
+			t.Fatal(events)
+		}
+	}
+}
+
+func TestRoutingNoWorkingRulesNeverBecomesFullVPNOrDNSOnly(t *testing.T) {
+	for _, mode := range []string{"include", "exclude"} {
+		prefixes, err := systemRoutePrefixes(context.Background(), &systemRouting{Mode: mode, Rules: []string{"empty.example.test"}}, []netip.Addr{netip.MustParseAddr("9.9.9.9")},
+			func(context.Context, string) ([]netip.Addr, error) { return nil, errRoutingNoIPv4 })
+		var failure *routingFailure
+		if prefixes != nil || !errors.As(err, &failure) || failure.Code != "empty_rules" {
+			t.Fatal(mode, prefixes, err)
+		}
+	}
+}
+
+func TestRoutingDNSFailuresRemainAtomicAndIdentifyTheRule(t *testing.T) {
+	for _, kind := range []string{"timeout", "not_found", "dns_error", "empty", "address_limit"} {
+		t.Run(kind, func(t *testing.T) {
+			prefixes, err := systemRoutePrefixes(context.Background(), &systemRouting{Mode: "include", Rules: []string{"working.example.test", "broken.example.test"}}, nil,
+				func(_ context.Context, domain string) ([]netip.Addr, error) {
+					if domain == "working.example.test" {
+						return []netip.Addr{netip.MustParseAddr("192.0.2.10")}, nil
+					}
+					if kind == "empty" {
+						return nil, nil
+					}
+					if kind == "address_limit" {
+						return make([]netip.Addr, 65), nil
+					}
+					return nil, &routingFailure{Code: kind}
+				})
+			var failure *routingFailure
+			if prefixes != nil || !errors.As(err, &failure) || failure.Domain != "broken.example.test" {
+				t.Fatal(prefixes, err)
+			}
+			want := kind
+			if kind == "empty" {
+				want = "dns_error"
+			}
+			if failure.Code != want {
+				t.Fatal(failure)
+			}
+		})
+	}
+}
 func TestRoutingEmptyListMatchesAndroidFullIPv4(t *testing.T) {
 	for _, mode := range []string{"all", "include", "exclude"} {
 		prefixes, err := systemRoutePrefixes(context.Background(), &systemRouting{Mode: mode}, nil, nil)
 		if err != nil || len(prefixes) != 1 || prefixes[0].String() != "0.0.0.0/0" {
 			t.Fatal(prefixes, err)
 		}
+	}
+}
+
+func TestRoutingAggregateRouteLimitIsAtomicAndReported(t *testing.T) {
+	rules := make([]string, 128)
+	answers := make(map[string][]netip.Addr)
+	for i := range rules {
+		rules[i] = fmt.Sprintf("d%d.example.test", i)
+		for j := 0; j < 64; j++ {
+			answers[rules[i]] = append(answers[rules[i]], netip.AddrFrom4([4]byte{198, 18, byte(i), byte(2*j + 1)}))
+		}
+	}
+	var plan routingDiagnostic
+	prefixes, err := systemRoutePrefixes(context.Background(), &systemRouting{Mode: "include", Rules: rules},
+		[]netip.Addr{netip.MustParseAddr("9.9.9.9")},
+		func(_ context.Context, domain string) ([]netip.Addr, error) { return answers[domain], nil },
+		func(report routingDiagnostic) {
+			if report.Code == "plan" {
+				plan = report
+			}
+		})
+	var failure *routingFailure
+	if prefixes != nil || !errors.As(err, &failure) || failure.Code != "route_limit" || failure.Count != 8193 {
+		t.Fatalf("prefixes=%d error=%v", len(prefixes), err)
+	}
+	if plan.Addresses != 8192 || plan.Routes != failure.Count || plan.Skipped != 0 {
+		t.Fatal(plan)
 	}
 }

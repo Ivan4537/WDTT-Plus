@@ -14,19 +14,13 @@ public static class OtherVpnDetector
     private static readonly Guid TarvisAdapter = new("7a93b42e-ae22-42ea-b23c-b46e09c15176");
     public static bool HasActiveFullTunnel(uint ownIndex = 0)
     {
-        var adapters = new List<VpnAdapter>();
-        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+        var networks = NetworkAccessNative.Adapters();
+        var stack = NetworkAccessNative.Stack();
+        var adapters = networks.Select(value => new VpnAdapter(value.Index, value.Up, value.Hardware, value.Description, value.Owned)
         {
-            if (nic.OperationalStatus != OperationalStatus.Up || !nic.Supports(NetworkInterfaceComponent.IPv4)) continue;
-            uint index;
-            try { index = (uint)(nic.GetIPProperties().GetIPv4Properties()?.Index ?? 0); }
-            catch (NetworkInformationException) { continue; } // adapter changed during enumeration
-            if (index == 0) continue;
-            var info = new MibIfRow2 { InterfaceIndex = index };
-            if (GetIfEntry2(ref info) != 0) continue;
-            adapters.Add(new(index, true, (info.Flags & 1) != 0, nic.Name + " " + nic.Description,
-                Guid.TryParse(nic.Id, out var id) && id == TarvisAdapter));
-        }
+            AccessConnection = NetworkAccessPolicy.IsAccess(value, networks, stack),
+            KnownVpn = value.Ras == RasAccessKind.Vpn || value.TunnelType != 0
+        }).ToArray();
         return VpnCoexistence.HasOtherFullTunnel(adapters, ReadRoutes().Select(row => row.Route).ToArray(), ownIndex);
     }
 
@@ -86,7 +80,10 @@ public static class OtherVpnDetector
                 {
                     nint row = table + 4 + i * 56;
                     if (Marshal.ReadInt32(row, 20) is not (3 or 4)) continue;
-                    routes.Add((new(unchecked((uint)Marshal.ReadInt32(row, 16)), unchecked((uint)Marshal.ReadInt32(row)), unchecked((uint)Marshal.ReadInt32(row, 4))), unchecked((uint)Marshal.ReadInt32(row, 36))));
+                    // This legacy table already includes the interface metric;
+                    // adding it again would change the actual route preference.
+                    uint metric = unchecked((uint)Marshal.ReadInt32(row, 36));
+                    routes.Add((new(unchecked((uint)Marshal.ReadInt32(row, 16)), unchecked((uint)Marshal.ReadInt32(row)), unchecked((uint)Marshal.ReadInt32(row, 4)), metric), metric));
                 }
                 return routes;
             }

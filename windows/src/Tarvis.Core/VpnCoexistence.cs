@@ -6,8 +6,13 @@ namespace Tarvis.Core;
 
 public sealed class OtherVpnActiveException() : InvalidOperationException("Another system VPN is active");
 
-public sealed record VpnRoute(uint InterfaceIndex, uint Destination, uint Mask);
-public sealed record VpnAdapter(uint Index, bool Up, bool Hardware, string Description, bool Owned = false);
+// Metric is the combined route/interface metric returned by GetIpForwardTable.
+public sealed record VpnRoute(uint InterfaceIndex, uint Destination, uint Mask, uint Metric = 0);
+public sealed record VpnAdapter(uint Index, bool Up, bool Hardware, string Description, bool Owned = false)
+{
+    public bool AccessConnection { get; init; }
+    public bool KnownVpn { get; init; }
+}
 
 public static class VpnCoexistence
 {
@@ -42,26 +47,26 @@ public static class VpnCoexistence
         return false;
     }
 
-    // A running process or an installed/down adapter does not mean that a VPN
-    // owns traffic. Require an up tunnel AND broad routes on that same adapter.
+    // Compare the broad routes that can actually win on active interfaces.
+    // Ignore our routes even after startup, so our preferred default cannot
+    // hide another VPN. Equal metrics remain a possible conflict.
     public static bool HasOtherFullTunnel(IEnumerable<VpnAdapter> adapters, IReadOnlyList<VpnRoute> routes, uint ownIndex = 0)
-        => adapters.Any(adapter => adapter.Up && !adapter.Hardware && !adapter.Owned && adapter.Index != ownIndex &&
-            LooksLikeVpn(adapter.Description) && CapturesInternet(routes.Where(route => route.InterfaceIndex == adapter.Index)));
+    {
+        var active = adapters.Where(adapter => adapter.Up && !adapter.Owned && adapter.Index != ownIndex).ToArray();
+        var indexes = active.Select(adapter => adapter.Index).ToHashSet();
+        var broad = routes.Where(route => indexes.Contains(route.InterfaceIndex) &&
+            (route.Destination == 0 && route.Mask == 0 || route.Mask == 128 && route.Destination is 0 or 128)).ToArray();
+        return active.Any(adapter => !adapter.Hardware && !adapter.AccessConnection && (adapter.KnownVpn || NetworkAccessPolicy.LooksLikeVpn(adapter.Description)) &&
+            WinsHalf(adapter.Index, 0, broad) && WinsHalf(adapter.Index, 128, broad));
+    }
 
-    private static bool LooksLikeVpn(string text) => new[] { "vpn", "wintun", "wireguard", "amnezia", "openvpn", "tap-windows", "tailscale", "nordlynx", "mullvad", "outline", "sstp", "pptp", "l2tp", "ikev2" }
-        .Any(marker => text.Contains(marker, StringComparison.OrdinalIgnoreCase));
-
-    private static bool CapturesInternet(IEnumerable<VpnRoute> routes)
+    private static bool WinsHalf(uint index, uint half, IReadOnlyList<VpnRoute> routes)
     {
         // Addresses have the same network-order DWORD representation as IP Helper.
-        bool lower = false, upper = false;
-        foreach (var route in routes)
-        {
-            if (route.Destination == 0 && route.Mask == 0) return true;
-            if (route.Mask != 128) continue;
-            lower |= route.Destination == 0;
-            upper |= route.Destination == 128;
-        }
-        return lower && upper;
+        var candidates = routes.Where(route => route.Mask == 0 || route.Destination == half).ToArray();
+        if (candidates.Length == 0) return false;
+        uint mask = candidates.Any(route => route.Mask == 128) ? 128U : 0U;
+        uint metric = candidates.Where(route => route.Mask == mask).Min(route => route.Metric);
+        return candidates.Any(route => route.InterfaceIndex == index && route.Mask == mask && route.Metric == metric);
     }
 }

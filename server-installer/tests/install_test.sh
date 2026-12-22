@@ -2,6 +2,8 @@
 
 set -Eeuo pipefail
 IFS=$'\n\t'
+# Assertions use a decimal point; the caller's Russian numeric locale may use a comma.
+export LC_ALL=C.UTF-8
 
 readonly TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly INSTALLER="$(cd "$TEST_DIR/.." && pwd)/install.sh"
@@ -1281,6 +1283,112 @@ test_init_config_creates_protected_file() {
     pass "init-config безопасно создаёт закрытую конфигурацию"
 }
 
+test_bot_settings_install_update_preserve_and_rollback() {
+    local sandbox root binary config bot empty_bot output before count
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    root="$sandbox/root"
+    binary="$sandbox/wdtt-server"
+    config="$sandbox/initial.json"
+    bot="$sandbox/bot.json"
+    empty_bot="$sandbox/empty-bot.json"
+    output="$sandbox/output"
+    mkdir -p "$root"
+    make_fake_binary "$binary" "bot-settings-fixture"
+    make_config "$config" "SafeOwnerPassword42"
+    printf '%s\n' '{"admin_id":"123456789","bot_token":"123456789:first_fixture_token"}' >"$bot"
+    printf '%s\n' '{"admin_id":"","bot_token":""}' >"$empty_bot"
+    chmod 0600 "$bot" "$empty_bot"
+
+    run_installer "$root" install --binary "$binary" --config "$config" --bot-config "$bot" --yes >"$output"
+    jq -e '.admin_id == "123456789" and .bot_token == "123456789:first_fixture_token"' "$root/etc/wdtt/passwords.json" >/dev/null ||
+        fail "первая установка не записала бота"
+    if grep -Fq 'first_fixture_token' "$output" "$root/etc/systemd/system/wdtt.service"; then
+        fail "токен бота раскрыт в выводе или unit"
+    fi
+    # Keep a server extension and a separate WireGuard-key file across the bot-only update.
+    jq '.future_extension = {keep: true}' "$root/etc/wdtt/passwords.json" >"$sandbox/db.new"
+    install -m 0600 "$sandbox/db.new" "$root/etc/wdtt/passwords.json"
+    printf 'fixture-keys-do-not-change\n' >"$root/etc/wdtt/operator-state"
+    chmod 0600 "$root/etc/wdtt/operator-state"
+    before="$(sha256sum "$root/etc/wdtt/passwords.json" | awk '{print $1}')"
+    run_installer "$root" install --binary "$binary" --bot-config "$empty_bot" --yes >/dev/null
+    [[ "$(sha256sum "$root/etc/wdtt/passwords.json" | awk '{print $1}')" == "$before" ]] ||
+        fail "пустые настройки затёрли текущего бота"
+    pass "бот при первой установке настраивается, пустой ввод сохраняет серверные значения"
+
+    printf '%s\n' '{"admin_id":"987654321","bot_token":"987654321:second_fixture_token"}' >"$bot"
+    run_installer "$root" install --binary "$binary" --bot-config "$bot" --yes >"$output"
+    jq -e '.admin_id == "987654321" and .bot_token == "987654321:second_fixture_token" and .future_extension.keep == true' "$root/etc/wdtt/passwords.json" >/dev/null ||
+        fail "обновление бота потеряло настройки"
+    grep -Fxq 'fixture-keys-do-not-change' "$root/etc/wdtt/operator-state" || fail "изменён посторонний файл"
+    count="$(find "$root/var/lib/wdtt-server-installer/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+    run_installer "$root" install --binary "$binary" --bot-config "$bot" --yes >"$output"
+    [[ "$(find "$root/var/lib/wdtt-server-installer/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)" == "$count" ]] || fail "повтор одинаковых настроек создал лишнюю копию"
+    pass "обновление одного бота сохраняет базу, повтор не перезапускает актуальную установку"
+
+    before="$(sha256sum "$root/etc/wdtt/passwords.json" | awk '{print $1}')"
+    run_installer "$root" check --binary "$binary" --disable-bot >"$output"
+    grep -Fq 'отключить; ID администратора и токен будут удалены' "$output" || fail "отключение бота не показано в плане"
+    [[ "$(sha256sum "$root/etc/wdtt/passwords.json" | awk '{print $1}')" == "$before" ]] || fail "проверка плана отключила бота"
+    expect_failure "$output" run_installer "$root" install --binary "$binary" --bot-config "$bot" --disable-bot --yes
+    [[ "$(sha256sum "$root/etc/wdtt/passwords.json" | awk '{print $1}')" == "$before" ]] || fail "конфликт выбора изменил бота"
+    expect_failure "$output" env WDTT_INSTALLER_TEST_MODE=1 WDTT_INSTALLER_TEST_ROOT="$root" \
+        WDTT_INSTALLER_TEST_FAIL_AT=database_replaced \
+        "$INSTALLER" install --binary "$binary" --disable-bot --yes
+    [[ "$(sha256sum "$root/etc/wdtt/passwords.json" | awk '{print $1}')" == "$before" ]] || fail "сбой отключения не восстановил бота"
+    pass "отключение явно показано в плане; конфликт и сбой сохраняют прежнего бота"
+
+    jq 'del(.admin_id,.bot_token)' "$root/etc/wdtt/passwords.json" >"$sandbox/before-without-bot.json"
+    run_installer "$root" install --binary "$binary" --disable-bot --yes >"$output"
+    jq -e '.admin_id == "" and .bot_token == ""' "$root/etc/wdtt/passwords.json" >/dev/null || fail "явное отключение не очистило бота"
+    jq 'del(.admin_id,.bot_token)' "$root/etc/wdtt/passwords.json" >"$sandbox/after-without-bot.json"
+    cmp -s "$sandbox/before-without-bot.json" "$sandbox/after-without-bot.json" || fail "отключение изменило остальную базу"
+    grep -Fxq 'fixture-keys-do-not-change' "$root/etc/wdtt/operator-state" || fail "отключение затронуло посторонний файл"
+    count="$(find "$root/var/lib/wdtt-server-installer/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+    run_installer "$root" install --binary "$binary" --disable-bot --yes >/dev/null
+    [[ "$(find "$root/var/lib/wdtt-server-installer/backups" -mindepth 1 -maxdepth 1 -type d | wc -l)" == "$count" ]] || fail "повтор отключения перезапустил службу"
+    run_installer "$root" install --binary "$binary" --bot-config "$bot" --yes >/dev/null
+    jq -e '.bot_token == "987654321:second_fixture_token"' "$root/etc/wdtt/passwords.json" >/dev/null || fail "повторная настройка не включила бота"
+    pass "явное отключение очищает только бота; повтор идемпотентен, повторная настройка включает бота"
+
+    before="$(sha256sum "$root/etc/wdtt/passwords.json" | awk '{print $1}')"
+    printf '%s\n' '{"admin_id":"111111111","bot_token":"111111111:rollback_fixture_token"}' >"$bot"
+    expect_failure "$output" env WDTT_INSTALLER_TEST_MODE=1 WDTT_INSTALLER_TEST_ROOT="$root" \
+        WDTT_INSTALLER_TEST_FAIL_AT=database_replaced \
+        "$INSTALLER" install --binary "$binary" --bot-config "$bot" --yes
+    [[ "$(sha256sum "$root/etc/wdtt/passwords.json" | awk '{print $1}')" == "$before" ]] || fail "откат не восстановил прежнего бота"
+    if grep -Fq 'rollback_fixture_token' "$output"; then fail "откат раскрыл токен"; fi
+    pass "сбой после записи новых настроек бота откатывает прежнюю базу"
+}
+
+test_init_config_with_bot_and_bot_config_validation() {
+    local sandbox root password_file output_config bot output binary
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    root="$sandbox/root"
+    password_file="$sandbox/password"
+    output_config="$sandbox/generated.json"
+    bot="$sandbox/bot.json"
+    binary="$sandbox/wdtt-server"
+    output="$sandbox/output"
+    mkdir -p "$root"
+    printf '%s\n' 'SafeOwnerPassword42' >"$password_file"
+    printf '%s\n' '{"admin_id":"123456789","bot_token":"123456789:init_fixture_token"}' >"$bot"
+    chmod 0600 "$password_file" "$bot"
+    run_installer "$root" init-config --output "$output_config" --password-file "$password_file" --bot-config "$bot" --yes >"$output"
+    make_fake_binary "$binary" "bot-initial-json"
+    run_installer "$root" install --binary "$binary" --config "$output_config" --yes >>"$output"
+    jq -e '.bot_token == "123456789:init_fixture_token"' "$root/etc/wdtt/passwords.json" >/dev/null || fail "бот из начального JSON не принят"
+    if grep -Fq 'init_fixture_token' "$output"; then fail "init-config раскрыл токен"; fi
+    chmod 0644 "$bot"
+    expect_failure "$output" run_installer "$root" check --binary "$binary" --bot-config "$bot"
+    chmod 0600 "$bot"
+    printf '%s\n' '{"admin_id":"123456789","bot_token":""}' >"$bot"
+    expect_failure "$output" run_installer "$root" check --binary "$binary" --bot-config "$bot"
+    pass "init-config принимает бота, открытый или неполный файл настроек отклоняется"
+}
+
 test_init_config_never_overwrites() {
     local sandbox root password_file output_config output before
     new_sandbox
@@ -1303,6 +1411,62 @@ test_init_config_never_overwrites() {
     [[ "$(sha256sum "$output_config" | awk '{print $1}')" == "$before" ]] ||
         fail "init-config перезаписал существующий файл"
     pass "init-config не перезаписывает существующий файл"
+}
+
+test_interactive_initial_bot_prompt_hides_token() {
+    local sandbox root password_file output_config
+    new_sandbox
+    sandbox="$NEW_SANDBOX"
+    root="$sandbox/root"
+    password_file="$sandbox/password"
+    output_config="$sandbox/interactive.json"
+    mkdir -p "$root"
+    printf '%s\n' 'SafeOwnerPassword42' >"$password_file"
+    chmod 0600 "$password_file"
+    python3 - "$INSTALLER" "$root" "$password_file" "$output_config" <<'PY'
+import errno, json, os, pty, select, subprocess, sys, termios, time
+installer,root,password_file,output=sys.argv[1:]
+master,slave=pty.openpty()
+env=dict(os.environ, WDTT_INSTALLER_TEST_MODE='1', WDTT_INSTALLER_TEST_ROOT=root)
+process=subprocess.Popen([installer,'init-config','--output',output,'--password-file',password_file,
+    '--dtls-port','56000','--wg-port','56001','--client-port','9000','--dns','1.1.1.1','--max-passwords','50'],
+    stdin=slave,stdout=slave,stderr=slave,env=env)
+transcript=bytearray()
+token='123456789:interactive_fixture_token'
+def wait_for(text):
+    wanted=text.encode()
+    deadline=time.monotonic()+10
+    while wanted not in transcript:
+        if time.monotonic()>deadline: raise AssertionError('Expected installer prompt missing')
+        if select.select([master],[],[],0.1)[0]:
+            try: chunk=os.read(master,65536)
+            except OSError as e:
+                if e.errno==errno.EIO: break
+                raise
+            if not chunk: break
+            transcript.extend(chunk)
+    if wanted not in transcript: raise AssertionError('Installer ended before expected prompt')
+try:
+    wait_for('Настроить Telegram-бота для управления')
+    os.write(master,b'yes\n')
+    wait_for('Telegram ID администратора: ')
+    os.write(master,b'123456789\n')
+    wait_for('Токен бота (ввод скрыт): ')
+    deadline=time.monotonic()+2
+    while termios.tcgetattr(slave)[3] & termios.ECHO:
+        if time.monotonic()>deadline: raise AssertionError('Token input still has terminal echo enabled')
+        time.sleep(0.01)
+    os.write(master,(token+'\n').encode())
+    wait_for('Закрытая начальная конфигурация создана')
+    if process.wait(timeout=10)!=0: raise AssertionError('Interactive init-config failed')
+    with open(output) as file: data=json.load(file)
+    if data['bot_token']!=token or data['admin_id']!='123456789': raise AssertionError('Bot settings missing from initial config')
+    if token.encode() in transcript: raise AssertionError('Token was echoed to terminal')
+finally:
+    if process.poll() is None: process.kill(); process.wait()
+    os.close(master); os.close(slave)
+PY
+    pass "интерактивная установка предлагает бота и не показывает вводимый токен"
 }
 
 test_monitor_reports_safe_aggregates() {
@@ -2353,7 +2517,114 @@ test_legacy_unmarked_data_only_is_adopted_without_loss() {
     pass "строго распознанные старые данные без маркера восстанавливаются без потерь"
 }
 
-printf '1..72\n'
+
+wait_fixture_file() {
+    local path="$1" deadline=$((SECONDS + 20))
+    until [[ -e "$path" ]]; do
+        [[ "$SECONDS" -lt "$deadline" ]] || fail "операция не достигла контрольной точки"
+        sleep 0.05
+    done
+}
+
+test_detached_update_survives_terminal_loss() {
+    local sandbox root binary config pid deadline attempt state runtime
+    new_sandbox; sandbox="$NEW_SANDBOX"; root="$sandbox/root"
+    binary="$sandbox/server"; config="$sandbox/config.json"
+    mkdir -p "$root"
+    make_fake_binary "$binary" old; make_config "$config" SyntheticOwnerPassword42
+    run_installer "$root" install --binary "$binary" --config "$config" --yes >/dev/null
+    cp "$root/etc/wdtt/wg-keys.dat" "$sandbox/keys-before"
+    cp "$root/etc/wdtt/passwords.json" "$sandbox/database-before"
+    make_fake_binary "$binary" updated
+    setsid env WDTT_INSTALLER_TEST_MODE=1 WDTT_INSTALLER_TEST_ROOT="$root" \
+        WDTT_INSTALLER_TEST_PAUSE_AT=backup_complete \
+        "$INSTALLER" install --binary "$binary" --yes >"$sandbox/output" 2>&1 &
+    pid=$!
+    wait_fixture_file "$root/.operation-paused"
+    kill -KILL -- "-$pid"
+    wait "$pid" 2>/dev/null || true
+    rm -f "$root/.operation-paused"
+    deadline=$((SECONDS + 20))
+    until [[ "$("$root/usr/local/bin/wdtt-server" --build-id)" == updated &&
+        -f "$root/var/lib/wdtt-server-installer/.test-service-active" &&
+        ! -e "$root/var/lib/wdtt-server-installer/transaction" ]]; do
+        [[ "$SECONDS" -lt "$deadline" ]] || fail "самостоятельное обновление не завершилось после обрыва терминала"
+        sleep 0.05
+    done
+    cmp -s "$sandbox/keys-before" "$root/etc/wdtt/wg-keys.dat" || fail "обрыв изменил ключи"
+    cmp -s "$sandbox/database-before" "$root/etc/wdtt/passwords.json" || fail "обрыв изменил базу"
+    runtime="$REPOSITORY_ROOT/app/src/main/assets/server-operation"
+    attempt="$(cat "$root/var/lib/wdtt-server-installer/update-runtime/active")"
+    # A reboot after commit must retain the successful new installation.
+    "$runtime" --test-root "$root" boot
+    [[ "$("$root/usr/local/bin/wdtt-server" --build-id)" == updated ]] || fail "завершённое обновление ошибочно откатилось"
+    pass "сервер завершает обновление без терминала и сохраняет результат после перезагрузки"
+}
+
+test_killed_update_recovers_full_backup_at_boot() {
+    local sandbox root binary config pid state runtime deadline
+    new_sandbox; sandbox="$NEW_SANDBOX"; root="$sandbox/root"
+    binary="$sandbox/server"; config="$sandbox/config.json"
+    mkdir -p "$root"
+    make_fake_binary "$binary" old; make_config "$config" SyntheticOwnerPassword42
+    run_installer "$root" install --binary "$binary" --config "$config" --yes >/dev/null
+    cp -a "$root/etc/wdtt" "$sandbox/before"
+    make_fake_binary "$binary" interrupted
+    setsid env WDTT_INSTALLER_TEST_MODE=1 WDTT_INSTALLER_TEST_ROOT="$root" \
+        WDTT_INSTALLER_TEST_PAUSE_AT=files_replaced \
+        "$INSTALLER" install --binary "$binary" --yes >"$sandbox/output" 2>&1 &
+    pid=$!
+    wait_fixture_file "$root/.operation-paused"
+    state="$root/var/lib/wdtt-server-installer/update-runtime/$(cat "$root/var/lib/wdtt-server-installer/update-runtime/active")/state.json"
+    python3 - "$state" <<'KILL_FIXTURE_OPERATION'
+import json,os,signal,sys
+state=json.load(open(sys.argv[1]))
+for name in ['child','worker']:
+    pid=state[name+'_pid']
+    try:
+        fields=open('/proc/%d/stat'%pid).read().rsplit(')',1)[1].split()
+        if fields[19]==state[name+'_start']:os.killpg(pid,signal.SIGKILL)
+    except (FileNotFoundError,ProcessLookupError):pass
+KILL_FIXTURE_OPERATION
+    runtime="$REPOSITORY_ROOT/app/src/main/assets/server-operation"
+    "$runtime" --test-root "$root" boot
+    wait "$pid" 2>/dev/null || true
+    [[ "$("$root/usr/local/bin/wdtt-server" --build-id)" == old ]] || fail "аварийный процесс не вернул прежний бинарник"
+    diff -qr "$sandbox/before" "$root/etc/wdtt" >/dev/null || fail "аварийное восстановление изменило прежнюю конфигурацию"
+    [[ -f "$root/var/lib/wdtt-server-installer/.test-service-active" ]] || fail "прежняя служба не запустилась"
+    [[ ! -e "$root/var/lib/wdtt-server-installer/transaction" ]] || fail "проверенное восстановление не сняло блокировку"
+    pass "авария во время замены файлов восстанавливает бинарник, всю базу, ключи и службу без клиента"
+}
+
+test_install_update_and_restore_do_not_need_python() {
+    local sandbox root binary config tools name original
+    new_sandbox; sandbox="$NEW_SANDBOX"; root="$sandbox/root"
+    binary="$sandbox/server"; config="$sandbox/config.json"; tools="$sandbox/no-python"
+    mkdir -p "$root" "$tools"
+    make_fake_binary "$binary" old; make_config "$config" SyntheticOwnerPassword42
+    for name in awk bash base64 cat chmod chown cmp cp cut date dd df diff dirname du env find flock grep head id install jq kill ln ls mkdir mktemp mv od pgrep readlink rm rmdir sed sha256sum sleep sort stat sync tail tar timeout tr uname wc xargs; do
+        original="$(type -P "$name" || true)"
+        [[ -z "$original" ]] || ln -s "$original" "$tools/$name"
+    done
+    [[ ! -e "$tools/python3" && ! -e "$tools/go" ]] || fail "неверное окружение без Python"
+    PATH="$tools" run_installer "$root" install --binary "$binary" --config "$config" --yes >"$sandbox/output" 2>&1 || { cat "$sandbox/output"; fail "установка требует Python"; }
+    cp -a "$root/etc/wdtt" "$sandbox/before"
+    make_fake_binary "$binary" updated
+    PATH="$tools" run_installer "$root" install --binary "$binary" --yes >"$sandbox/output" 2>&1 || { cat "$sandbox/output"; fail "обновление требует Python"; }
+    [[ "$("$root/usr/local/bin/wdtt-server" --build-id)" == updated ]] || fail "новый сервер не установлен"
+    diff -qr "$sandbox/before" "$root/etc/wdtt" >/dev/null || fail "обновление без Python изменило данные"
+    make_fake_binary "$binary" failed
+    if PATH="$tools" WDTT_INSTALLER_TEST_FAIL_AT=files_replaced run_installer "$root" install --binary "$binary" --yes >"$sandbox/output" 2>&1; then fail "ошибка не остановила обновление"; fi
+    [[ "$("$root/usr/local/bin/wdtt-server" --build-id)" == updated ]] || { cat "$sandbox/output"; fail "откат требует Python"; }
+    diff -qr "$sandbox/before" "$root/etc/wdtt" >/dev/null || fail "откат без Python изменил данные"
+    [[ -f "$root/var/lib/wdtt-server-installer/.test-service-active" ]] || fail "служба не восстановлена"
+    pass "установка, обновление и полный откат работают без Python и Go на сервере"
+}
+
+printf '1..82\n'
+test_install_update_and_restore_do_not_need_python
+test_detached_update_survives_terminal_loss
+test_killed_update_recovers_full_backup_at_boot
 test_legacy_unmarked_data_only_is_adopted_without_loss
 test_shared_app_lock_blocks_manual_adoption
 test_pending_app_transaction_blocks_manual_adoption
@@ -2393,6 +2664,9 @@ test_failed_update_restores_previous_binary
 test_real_server_binary_passes_preflight
 test_rejects_symlinked_test_root
 test_init_config_creates_protected_file
+test_bot_settings_install_update_preserve_and_rollback
+test_init_config_with_bot_and_bot_config_validation
+test_interactive_initial_bot_prompt_hides_token
 test_init_config_never_overwrites
 test_monitor_reports_safe_aggregates
 test_update_preserves_custom_runtime_defaults

@@ -35,16 +35,24 @@ public sealed class ConnectionJournal
         message.StartsWith("Рабочий канал подтверждён", StringComparison.Ordinal);
     // Retain each profile independently, while keeping IPC within its existing
     // bounded envelope. Polling clients merge these windows by instance/sequence.
-    public LogEntry[] Snapshot()
+    public LogEntry[] Snapshot(LogEntry? pinned = null)
     {
         var groups = entries.GroupBy(x => x.Slot).ToArray();
         int count = groups.Length == 0 ? 50 : 50 / groups.Length;
         var windows = groups.Select(x => x.TakeLast(count).Reverse().ToArray()).ToArray();
         var result = new List<LogEntry>(); int bytes = 0;
+        // One current-operation summary may outlive ordinary journal churn.
+        // It shares the existing count/byte budget, not an extra IPC field.
+        if (pinned != null)
+        {
+            int size = JsonSerializer.SerializeToUtf8Bytes(pinned, PipeProtocol.Json).Length + 1;
+            if (size <= 40 * 1024) { result.Add(pinned); bytes = size; }
+        }
         for (int index = 0; index < count; index++)
             foreach (var window in windows)
                 if (index < window.Length)
                 {
+                    if (result.Count >= 50 || result.Any(entry => entry.Sequence == window[index].Sequence)) continue;
                     int size = JsonSerializer.SerializeToUtf8Bytes(window[index], PipeProtocol.Json).Length + 1;
                     if (bytes + size > 40 * 1024) continue;
                     bytes += size; result.Add(window[index]);
