@@ -13,7 +13,7 @@
     <Copyright>Copyright © Ivan4537</Copyright>
     <FileVersion>23.0.0.0</FileVersion>
     <InformationalVersion>23.0.0</InformationalVersion>
-    <ReleaseDate>22.12.2026</ReleaseDate>
+    <ReleaseDate>23.12.2026</ReleaseDate>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>

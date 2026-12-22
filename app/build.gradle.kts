@@ -107,7 +107,7 @@ android {
         targetSdk = 35
         versionCode = 23
         versionName = appVersionName
-        buildConfigField("String", "MOD_RELEASE_DATE", "\"22.12.2026\"")
+        buildConfigField("String", "MOD_RELEASE_DATE", "\"23.12.2026\"")
         buildConfigField("boolean", "TRANSPORT_DIAGNOSTICS", transportDiagnostics.toString())
         buildConfigField("String", "WDTT_PLUS_DOMAIN", buildConfigString(wdttPlusDomain))
         manifestPlaceholders["wdttPlusDomain"] = wdttPlusDomain
