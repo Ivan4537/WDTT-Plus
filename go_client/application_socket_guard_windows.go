@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/tailscale/wf"
 	"golang.org/x/sys/windows"
@@ -14,17 +15,21 @@ import (
 )
 
 // Re-injected packets can reach ALE as System instead of the transport process.
-// Only a live, exclusively bound relay socket gets a soft permit in our own
-// sublayer. Other applications, destinations, ports and firewalls stay protected.
+// Only a live, exclusively bound relay or transport socket gets a soft permit
+// in our sublayer. Other applications, destinations and ports stay protected.
 type hostRouteGuard struct {
 	*wf.Session
-	provider wf.ProviderID
-	sublayer wf.SublayerID
-	mu       sync.Mutex
-	closed   bool
-	failed   chan struct{}
-	failure  error
-	stranded []net.Conn
+	provider    wf.ProviderID
+	sublayer    wf.SublayerID
+	mu          sync.Mutex
+	closed      bool
+	failed      chan struct{}
+	failure     error
+	stranded    []net.Conn
+	pending     map[wf.RuleID]*wf.Rule
+	mobileEpoch *windowsUnderlay
+	mobileReady bool
+	mobileRules []wf.RuleID
 }
 
 func (g *hostRouteGuard) Close() error {
@@ -34,6 +39,10 @@ func (g *hostRouteGuard) Close() error {
 		return nil
 	}
 	g.closed = true
+	g.pending = nil
+	if g.Session == nil {
+		return nil
+	}
 	err := g.Session.Close()
 	if err == nil {
 		for _, c := range g.stranded {
@@ -44,6 +53,29 @@ func (g *hostRouteGuard) Close() error {
 	// If BFE cannot confirm deletion, retain exclusive sockets until this
 	// runtime exits and Windows tears down both its sockets and dynamic session.
 	return err
+}
+
+// Activate only after WireGuard has installed its service SID permits.
+// Serialize the pending-to-live transition with dials and closes, so no
+// stale port is permitted and no first TURN allocation is missed.
+func (g *hostRouteGuard) activate(session *wf.Session, provider wf.ProviderID, sublayer wf.SublayerID) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed || g.Session != nil {
+		return errors.New("invalid route guard activation")
+	}
+	for _, rule := range g.pending {
+		rule.Provider, rule.Sublayer = provider, sublayer
+		if err := session.AddRule(rule); err != nil {
+			// Block new dials while the caller rolls back the dynamic session.
+			g.failure = err
+			return err
+		}
+	}
+	g.pending = nil
+	g.Session, g.provider, g.sublayer = session, provider, sublayer
+	g.failed = make(chan struct{})
+	return nil
 }
 
 func (g *hostRouteGuard) permitRelay(index uint32, protocol uint8, port uint16, target netip.AddrPort) (wf.RuleID, error) {
@@ -64,7 +96,7 @@ func (g *hostRouteGuard) permitRelay(index uint32, protocol uint8, port uint16, 
 	match := func(field wf.FieldID, value any) *wf.Match {
 		return &wf.Match{Field: field, Op: wf.MatchTypeEqual, Value: value}
 	}
-	err = g.AddRule(&wf.Rule{
+	rule := &wf.Rule{
 		ID: id, Name: "TARVIS live relay socket", Provider: g.provider,
 		Sublayer: g.sublayer, Layer: wf.LayerALEAuthConnectV4,
 		Action: wf.ActionPermit, Weight: 2, // Below the DNS deny (4).
@@ -76,8 +108,13 @@ func (g *hostRouteGuard) permitRelay(index uint32, protocol uint8, port uint16, 
 			match(wf.FieldIPRemoteAddress, target.Addr()),
 			match(wf.FieldIPRemotePort, target.Port()),
 		},
-	})
-	if err != nil {
+	}
+	if g.Session == nil {
+		if g.pending == nil {
+			g.pending = make(map[wf.RuleID]*wf.Rule)
+		}
+		g.pending[id] = rule
+	} else if err = g.AddRule(rule); err != nil {
 		return wf.RuleID{}, err
 	}
 	return id, nil
@@ -85,7 +122,9 @@ func (g *hostRouteGuard) permitRelay(index uint32, protocol uint8, port uint16, 
 
 func (g *hostRouteGuard) releaseRelay(id wf.RuleID, c net.Conn) error {
 	g.mu.Lock()
-	if !g.closed {
+	if g.Session == nil {
+		delete(g.pending, id)
+	} else if !g.closed {
 		if err := g.DeleteRule(id); err != nil {
 			if c != nil {
 				g.stranded = append(g.stranded, c)
@@ -128,6 +167,22 @@ func (c *guardedRelayConn) CloseWrite() error {
 const soExclusiveAddrUse = ^windows.SO_REUSEADDR // Winsock SO_EXCLUSIVEADDRUSE.
 
 func (g *hostRouteGuard) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return g.dialSocket(ctx, net.Dialer{}, network, address)
+}
+
+func (g *hostRouteGuard) dialSocket(ctx context.Context, dialer net.Dialer, network, address string) (net.Conn, error) {
+	// Parallel workers can claim the same ephemeral port during the handoff
+	// from reservation to bind. Retry only that local collision, with a new
+	// reservation and rule, before any packets have been sent.
+	for attempt := 1; ; attempt++ {
+		c, err := g.dialReserved(ctx, dialer, network, address)
+		if attempt >= 3 || !platformAddressInUse(err) || ctx.Err() != nil {
+			return c, err
+		}
+	}
+}
+
+func (g *hostRouteGuard) dialReserved(ctx context.Context, dialer net.Dialer, network, address string) (net.Conn, error) {
 	target, err := netip.ParseAddrPort(address)
 	if err != nil || !target.Addr().Is4() || target.Addr().IsUnspecified() || target.Port() == 0 || target.Port() == 53 {
 		return nil, errors.New("invalid application relay destination")
@@ -140,7 +195,7 @@ func (g *hostRouteGuard) dialContext(ctx context.Context, network, address strin
 	}
 	// Go binds after Control, including for ConnectEx. Reserve an OS-selected
 	// ephemeral port first, then transfer it to an exclusive dial socket. A
-	// competing bind makes the dial fail; it never falls back to another port.
+	// competing bind fails this attempt without using an unregistered port.
 	reservation, err := windows.Socket(windows.AF_INET, kind, int(protocol))
 	if err != nil {
 		return nil, err
@@ -162,7 +217,7 @@ func (g *hostRouteGuard) dialContext(ctx context.Context, network, address strin
 		return nil, err
 	}
 	port := local.(*windows.SockaddrInet4).Port
-	dialer := net.Dialer{}
+
 	if protocol == 6 {
 		dialer.LocalAddr = &net.TCPAddr{Port: port}
 	} else {
@@ -170,7 +225,8 @@ func (g *hostRouteGuard) dialContext(ctx context.Context, network, address strin
 	}
 	var rule wf.RuleID
 	dialer.Control = func(network, address string, raw syscall.RawConn) error {
-		if err := externalControl(network, address, raw); err != nil {
+		binding := currentUnderlay()
+		if err := binding.control(network, address, raw); err != nil {
 			return err
 		}
 		var optionErr error
@@ -183,7 +239,7 @@ func (g *hostRouteGuard) dialContext(ctx context.Context, network, address strin
 			return optionErr
 		}
 		var err error
-		rule, err = g.permitRelay(uint32(*underlayV4), protocol, uint16(port), target)
+		rule, err = g.permitRelay(uint32(binding.v4), protocol, uint16(port), target)
 		if err != nil {
 			return err
 		}
@@ -199,3 +255,60 @@ func (g *hostRouteGuard) dialContext(ctx context.Context, network, address strin
 	}
 	return &guardedRelayConn{Conn: c, guard: g, rule: rule}, nil
 }
+
+// Restrict reinjection permits to the physical IPv4 sockets used for TURN
+// and its control requests. Keep the original resolver, IPv6 path, and one
+// timeout budget across resolution and all candidate addresses.
+func dialTransport(ctx context.Context, d net.Dialer, network, address string) (net.Conn, error) {
+	g, _ := ctx.Value(transportGuardKey{}).(*hostRouteGuard)
+	if g == nil {
+		return externalDialer(d).DialContext(ctx, network, address)
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if d.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d.Timeout)
+		defer cancel()
+	}
+	family := "ip"
+	if currentUnderlay().v6 == 0 {
+		family = "ip4"
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, family, host)
+	if err != nil {
+		return nil, err
+	}
+	var firstErr error
+	for i, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ip = ip.Unmap()
+		target := net.JoinHostPort(ip.String(), port)
+		attempt := d
+		if deadline, ok := ctx.Deadline(); ok {
+			attempt.Timeout = time.Until(deadline) / time.Duration(len(ips)-i)
+		}
+		var c net.Conn
+		if ip.Is4() && !ip.IsLoopback() && port != "53" {
+			c, err = g.dialSocket(ctx, attempt, network+"4", target)
+		} else {
+			c, err = externalDialer(attempt).DialContext(ctx, network, target)
+		}
+		if err == nil {
+			return c, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		firstErr = errors.New("transport address unavailable")
+	}
+	return nil, firstErr
+}
+
+func (c *guardedRelayConn) transportSocket() net.Conn { return c.Conn }

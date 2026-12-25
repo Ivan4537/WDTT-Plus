@@ -205,7 +205,12 @@ func (n *NullLogger) Error(_ string)                    {}
 func (n *NullLogger) Errorf(_ string, _ ...interface{}) {}
 
 // connectedUDPConn — обёртка для connected UDP socket → PacketConn
-type connectedUDPConn struct{ *net.UDPConn }
+type connectedUDPConn struct{ net.Conn }
+
+func (c *connectedUDPConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Read(p)
+	return n, c.RemoteAddr(), err
+}
 
 func (c *connectedUDPConn) WriteTo(p []byte, _ net.Addr) (int, error) { return c.Write(p) }
 
@@ -349,20 +354,23 @@ func openTURNAllocation(
 	var turnConn net.PacketConn
 	switch endpoint.Transport {
 	case turnTransportUDP:
-		dialer := externalDialer(net.Dialer{Timeout: 6 * time.Second})
-		raw, err := dialer.DialContext(ctx, "udp", turnAddr)
+		raw, err := dialTransport(ctx, net.Dialer{Timeout: 6 * time.Second}, "udp", turnAddr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("TURN UDP подключение %s: %w", turnAddr, err)
 		}
-		c := raw.(*net.UDPConn)
-		_ = c.SetReadBuffer(socketBufSize)
-		_ = c.SetWriteBuffer(socketBufSize)
-		turnConn = &connectedUDPConn{c}
+		socket := raw
+		if wrapped, ok := raw.(interface{ transportSocket() net.Conn }); ok {
+			socket = wrapped.transportSocket()
+		}
+		if udp, ok := socket.(*net.UDPConn); ok {
+			_ = udp.SetReadBuffer(socketBufSize)
+			_ = udp.SetWriteBuffer(socketBufSize)
+		}
+		turnConn = &connectedUDPConn{raw}
 	case turnTransportTCP:
 		dialCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
-		dialer := externalDialer(net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second})
-		rawConn, err := dialer.DialContext(dialCtx, "tcp", turnAddr)
+		rawConn, err := dialTransport(dialCtx, net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}, "tcp", turnAddr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("TURN TCP подключение %s: %w", turnAddr, err)
 		}
@@ -374,12 +382,17 @@ func openTURNAllocation(
 	case turnTransportTLS:
 		dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		dialer := &tls.Dialer{
-			NetDialer: externalDialer(net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
-			Config:    turnTLSConfig(endpoint, frontSNI),
-		}
-		conn, err := dialer.DialContext(dialCtx, "tcp", turnAddr)
+		raw, err := dialTransport(dialCtx, net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}, "tcp", turnAddr)
 		if err != nil {
+			return nil, nil, fmt.Errorf("TURN TLS подключение %s: %w", turnAddr, err)
+		}
+		config := turnTLSConfig(endpoint, frontSNI)
+		if config.ServerName == "" {
+			config.ServerName = endpoint.Host
+		}
+		conn := tls.Client(raw, config)
+		if err = conn.HandshakeContext(dialCtx); err != nil {
+			raw.Close()
 			return nil, nil, fmt.Errorf("TURN TLS подключение %s: %w", turnAddr, err)
 		}
 		turnConn = turn.NewSTUNConn(conn)
@@ -584,6 +597,12 @@ func RunSession(
 				failure = context.DeadlineExceeded
 			}
 			autoLease.finish(failure, outerCtx.Err() != nil)
+			// finish removes the lease under the policy lock, freezing replaced.
+			// Reuse the wake retry only for path failures or a normal
+			// shutdown. Admission limits and fatal replies still apply.
+			if autoLease.replaced && outerCtx.Err() == nil && connectionPathFailure(sessionErr) {
+				sessionErr = errWorkerWakeReauthentication
+			}
 		}()
 		var cancelCause context.CancelCauseFunc
 		ctx, cancelCause = context.WithCancelCause(ctx)
@@ -992,6 +1011,9 @@ func RunSession(
 		go slot.queue.run(sessCtx, "client_uplink", transportMode)
 	}
 	d.Register(slot)
+	if autoLease != nil {
+		autoLease.registered()
+	}
 	d.acknowledgeWorkerWake(slot, configResponseGeneration)
 	d.uplinkRecovery.registered(sessionID)
 	recoveryComplete()

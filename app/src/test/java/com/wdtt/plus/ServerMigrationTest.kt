@@ -243,6 +243,32 @@ class ServerMigrationTest {
     }
 
     @Test
+    fun upgradeFrom23RequestsServer24ForUnfinishedProfiles() {
+        val result = resolveServerMigrationInitialization(24, true, 23, 19, 19, 5)
+        val state = ServerMigrationState(result.pendingLevel, result.acknowledgedLevel, 19, 2)
+        assertEquals(24, latestServerMigrationLevel(24))
+        assertTrue(state.shouldShowNoticeForProfile(2))
+        assertFalse(state.shouldShowNoticeForProfile(1))
+        assertFalse(state.copy(completedLevel = 24).profileUpdateRequired)
+    }
+
+    @Test
+    fun freshInstall24DoesNotShowAnUpdateNotice() {
+        val result = resolveServerMigrationInitialization(24, false, null, 0, null, 0)
+        assertEquals(0, result.pendingLevel)
+        assertEquals(24, result.lastSeenAppVersionCode)
+    }
+
+    @Test
+    fun acknowledging24DoesNotCompleteUnfinishedServerUpdates() {
+        val result = resolveServerMigrationInitialization(24, true, 24, 24, 24, 5)
+        val state = ServerMigrationState(result.pendingLevel, result.acknowledgedLevel, 19, 2)
+        assertFalse(state.shouldShowNoticeForProfile(2))
+        assertTrue(state.profileUpdateRequired)
+        assertFalse(state.copy(completedLevel = 24).profileUpdateRequired)
+    }
+
+    @Test
     fun noticeOnlyBelongsToTheCurrentUnfinishedProfile() {
         val pending = ServerMigrationState(19, 17, 17, 2)
         assertTrue(pending.shouldShowNoticeForProfile(2))

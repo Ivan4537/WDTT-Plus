@@ -8,7 +8,7 @@ namespace Tarvis.Admin;
 
 public static class DeployContract
 {
-    public const int ServerVersion = 23;
+    public const int ServerVersion = 24;
     public static string ServerVersionText => ServerVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
 }
 

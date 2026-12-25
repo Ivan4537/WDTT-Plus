@@ -28,6 +28,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
     private bool sleeping, disposed;
     private NetworkLifecycle networkLifecycle = new();
     private string? readyState;
+    private VpnRebind rebind = new();
     private string pendingVkAccessIssue = "";
     private bool checkingHashes;
     private int? lastSlot;
@@ -293,31 +294,68 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
                 await StopChildAsync();
                 Event("error", "Сеть изменилась: повторите проверку хешей", "warning"); return;
             }
+            if (networkChanged && current != null && desired is { } active && VpnSharingPolicy.Enabled(active))
+            {
+                if (VpnSharingPolicy.Mobile(active))
+                {
+                    if (mobileSharing.HasSubnetConflict)
+                    {
+                        CancelDesired(); await StopChildAsync();
+                        Event("error", VpnSharingPolicy.Message("sharing_subnet_conflict"), "warning", "sharing_subnet_conflict");
+                        return;
+                    }
+                }
+                else
+                {
+                    await sharing.UpdateUnderlayAsync(current);
+                    if (sharing.Snapshot is { Code: "sharing_subnet_conflict" })
+                        Event(null, VpnSharingPolicy.Message("sharing_subnet_conflict"), "warning", "sharing_subnet_conflict");
+                }
+            }
+            string? rebindCommand = null;
+            lock (stateLock)
+            {
+                if (process != null && networkChanged && current != null && networkLifecycle.Available &&
+                    desired is { Mode: "vpn" } &&
+                    rebind.Supported && vpnInterfaceIndex != 0 && state is not ("error" or "user_interaction_required"))
+                {
+                    rebindCommand = rebind.Begin(current.IPv4Index, current.IPv6Index, current.Dns);
+                    readyState = null;
+                    Event("connecting", "Сеть изменилась. Переподключаем VPN.");
+                }
+            }
             if (process != null)
             {
                 stage = "notify";
                 using var notificationDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                 foreach (string command in commands)
-                    await process.StandardInput.WriteLineAsync(command.AsMemory(), notificationDeadline.Token);
+                {
+                    string frame = command == "CONNECTION_NETWORK" ? rebindCommand ?? command : command;
+                    await process.StandardInput.WriteLineAsync(frame.AsMemory(), notificationDeadline.Token);
+                }
                 await process.StandardInput.FlushAsync(notificationDeadline.Token);
             }
             if (!networkLifecycle.Available)
             {
-                if (desired != null && VpnSharingPolicy.Mobile(desired)) await StopChildAsync();
+                if (desired != null && VpnSharingPolicy.Mobile(desired) && !rebind.Supported) await StopChildAsync();
                 await sharing.PauseAsync("network-unavailable");
                 Event(sleeping ? "suspended" : "waiting_network", sleeping ? "Транспорт приостановлен до пробуждения" : UnderlaySelector.WaitingMessage(), code: sleeping ? "" : "network_access");
                 return;
             }
             if (current == null) throw new InvalidOperationException();
-            // Параметры интерфейса/DNS Go читает при запуске. При такой смене
-            // сначала полностью завершаем старый процесс и его сетевые ресурсы.
+            // The child keeps Wintun, routes and WFP filters until an explicit stop.
+            // Only a matching transport registration can restore readiness.
+            if (rebindCommand != null) { underlay = current; return; }
             if (process != null && underlay != null && !underlay.SameBinding(current))
-            { stage = "stop"; await StopChildAsync(); }
+            {
+                stage = "stop";
+                await StopChildAsync(networkRestart: true);
+            }
             underlay = current;
             if (process != null)
             {
                 Event(readyState ?? "connecting", "Подключение к провайдеру восстановлено; транспорт возобновлён");
-                if (readyState == "vpn_ready" && VpnSharingPolicy.Enabled(desired!) && sharing.Snapshot?.State == "paused") await sharing.ActivateAsync(vpnInterfaceIndex);
+                if (readyState == "vpn_ready" && VpnRebind.ResumeSharing(desired, sharing.Snapshot, mobileSharing.Snapshot)) await ActivateSharingLockedAsync(generation, vpnInterfaceIndex);
                 return;
             }
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -603,6 +641,18 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         if (generation != startedGeneration && drainingTrafficGeneration == startedGeneration && TrafficCounters.Parse(line) is { } finalTraffic)
         { traffic.Apply(finalTraffic, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); return; }
         if (generation != startedGeneration || state is "user_interaction_required" or "error") return;
+        if (line == "VPN_REBIND_V1") { rebind.Supported = true; return; }
+        if (line.StartsWith("VPN_REBOUND_V1|", StringComparison.Ordinal))
+        {
+            if (rebind.Confirm(line))
+            {
+                readyState = "vpn_ready";
+                Event(networkLifecycle.Available ? readyState : null, "VPN подключён через новую сеть.");
+                if (networkLifecycle.Available && VpnRebind.ResumeSharing(desired, sharing.Snapshot, mobileSharing.Snapshot))
+                    _ = ActivateSharingAsync(startedGeneration, vpnInterfaceIndex);
+            }
+            return;
+        }
         if (line.StartsWith("VK_AUTH_REQUEST|", StringComparison.Ordinal))
         {
             if (desired is { VkAuthorized: true, VkTeams: false } && networkLifecycle.Available)
@@ -692,7 +742,7 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidDataException)
         { return false; }
     }
-    private async Task StopChildAsync(bool preserveWindowsSharing = false)
+    private async Task StopChildAsync(bool preserveWindowsSharing = false, bool networkRestart = false)
     {
         // Pause before destroying the tunnel. Persistent filters also cover
         // abrupt child/service termination; this must never skip child cleanup.
@@ -702,7 +752,16 @@ internal sealed partial class TransportRuntime : IAsyncDisposable
         hashDeadline?.Cancel(); hashDeadline?.Dispose(); hashDeadline = null;
         // Invalidate state events before awaiting the child, retaining only a
         // narrow numeric-counter drain until its stdout/stderr readers finish.
-        lock (stateLock) { drainingTrafficGeneration = process == null ? -1 : generation; generation++; routingWarning = null; transportEpoch++; transportPath = ""; pathSamples.Reset(); vpnInterfaceIndex = 0; readyState = null; pendingVkAccessIssue = ""; captchas.Clear(); vkTurns.Clear(); telemetry.Reset(); trafficStatus=""; }
+        lock (stateLock)
+        {
+            drainingTrafficGeneration = process == null ? -1 : generation;
+            generation++; routingWarning = null; transportEpoch++; transportPath = ""; pathSamples.Reset();
+            vpnInterfaceIndex = 0; readyState = null; rebind = new(); pendingVkAccessIssue = "";
+            captchas.Clear(); vkTurns.Clear(); telemetry.Reset(); trafficStatus = "";
+            // Withdraw readiness together with the old interface, before STOP releases its filters.
+            if (networkRestart)
+                Event("connecting", "Сеть изменилась. Устанавливаем подключение заново.");
+        }
         var firewall = proxyFirewall; proxyFirewall = null;
         lock (stateLock) proxyNetwork = null;
         try { firewall?.Dispose(); }

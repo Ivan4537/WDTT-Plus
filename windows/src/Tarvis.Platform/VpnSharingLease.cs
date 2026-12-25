@@ -170,6 +170,24 @@ public sealed class VpnSharingLease
         Publish("preparing");
         await PauseAsync("prepare-connection"); Publish("preparing");
     }
+    private IEnumerable<string> UpstreamAddresses()
+    {
+        var upstream = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(value =>
+            value.Supports(System.Net.NetworkInformation.NetworkInterfaceComponent.IPv4) && value.GetIPProperties().GetIPv4Properties()?.Index == underlayIndex);
+        return upstream?.GetIPProperties().UnicastAddresses
+            .Where(value => value.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).Select(value => value.Address.ToString()).ToArray() ?? [];
+    }
+
+    public async Task UpdateUnderlayAsync(Underlay current)
+    {
+        underlayIndex = current.IPv4Index;
+        if (lease == null || snapshot?.State != "ready") return;
+        // The tunnel and ICS roles survive a rebind. A new uplink may now
+        // overlap the private subnet even though neither role changed.
+        if (SharingChange.Overlaps(lease.AppliedAddress, UpstreamAddresses()))
+            await PauseForChangeAsync("sharing_subnet_conflict");
+    }
+
     public async Task ActivateAsync(uint vpnIndex)
     {
         if (lease == null) return;
@@ -208,11 +226,8 @@ public sealed class VpnSharingLease
             if (!SharingAddress.Read(Tunnel).Same(vpnAddress)) throw new VpnSharingException("sharing_vpn_changed");
             var current = ReadDownstream(lease);
             var binding = ProxyNetworks.Find(lease.Network.ToString("D")) ?? throw new IOException("Sharing network unavailable");
-            var upstream = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(value =>
-                value.Supports(System.Net.NetworkInformation.NetworkInterfaceComponent.IPv4) && value.GetIPProperties().GetIPv4Properties()?.Index == underlayIndex);
-            var reserved = vpnAddress.Addresses.Select(value => value.Address).Concat(vpnAddress.Dns).Concat(upstream?.GetIPProperties().UnicastAddresses
-                .Where(value => value.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).Select(value => value.Address.ToString()) ?? []);
-            if (current.Addresses.Any(ip => reserved.Any(host => VpnSharingPolicy.Contains(ip.Address + "/" + ip.Prefix.ToString(System.Globalization.CultureInfo.InvariantCulture), host))))
+            var reserved = vpnAddress.Addresses.Select(value => value.Address).Concat(vpnAddress.Dns).Concat(UpstreamAddresses());
+            if (SharingChange.Overlaps(current, reserved))
                 throw new VpnSharingException("sharing_subnet_conflict");
             lease.Subnets = lease.Subnets.Concat(SharingObservation.PrivateSubnets(current)).Distinct().ToArray();
             if (lease.Subnets.Length > 8) throw new VpnSharingException("sharing_changed");

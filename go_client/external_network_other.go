@@ -24,3 +24,13 @@ func externalListenUDP(ctx context.Context) (*net.UDPConn, error) {
 }
 func externalHTTPProxy(req *http.Request) (*url.URL, error) { return http.ProxyFromEnvironment(req) }
 func platformAddressInUse(err error) bool                   { return errors.Is(err, syscall.EADDRINUSE) }
+
+func prepareTransportContext(ctx context.Context, vpn bool) context.Context {
+	return ctx
+}
+
+func dialTransport(ctx context.Context, d net.Dialer, network, address string) (net.Conn, error) {
+	return externalDialer(d).DialContext(ctx, network, address)
+}
+
+func rebindPlatformNetwork(*connectionPolicy, string) {}

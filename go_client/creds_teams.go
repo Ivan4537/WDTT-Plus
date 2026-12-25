@@ -122,8 +122,10 @@ func newTeamsProvider(path, encodedKey string, allowPendingRetry bool) (*teamsPr
 		return nil, &teamsFailure{"storage", "STORAGE"}
 	}
 	p := &teamsProvider{path: path, key: key, run: uuid.NewString(), allowPendingRetry: allowPendingRetry, now: time.Now}
-	dialer := externalDialer(net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second})
-	transport := &http.Transport{Proxy: nil, DialContext: dialer.DialContext, TLSHandshakeTimeout: 12 * time.Second, ResponseHeaderTimeout: 20 * time.Second}
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		return dialTransport(ctx, net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}, network, address)
+	}
+	transport := &http.Transport{Proxy: nil, DialContext: dial, TLSHandshakeTimeout: 12 * time.Second, ResponseHeaderTimeout: 20 * time.Second}
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	p.post = func(ctx context.Context, target, contentType string, body []byte, aim string) (map[string]json.RawMessage, time.Time, error) {
 		// Fixed HTTPS destinations only. Never follow API redirects with tokens.

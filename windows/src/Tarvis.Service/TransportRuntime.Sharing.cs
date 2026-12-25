@@ -101,6 +101,7 @@ internal sealed partial class TransportRuntime
         {
             if (disposed || generation != expectedGeneration || process is not { HasExited: false } || desired == null || !VpnSharingPolicy.Enabled(desired)) return;
             bool staged = VpnSharingPolicy.Mobile(desired) && desired.Options.MobileUseHostVpn;
+            if (!staged && !VpnRebind.ResumeSharing(desired, sharing.Snapshot, mobileSharing.Snapshot)) return;
             if (state != (staged ? "connecting" : "vpn_ready") || index != vpnInterfaceIndex) return;
             if (VpnSharingPolicy.Mobile(desired))
             {

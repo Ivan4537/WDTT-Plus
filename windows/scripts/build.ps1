@@ -71,7 +71,7 @@ try {
         $WireGuardModule = & go mod download -json golang.zx2c4.com/wireguard/windows@v1.1.1 | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось получить лицензию Windows-компонентов WireGuard.' }
         Copy-Item (Join-Path $WireGuardModule.Dir 'COPYING') "$Out/service/WireGuard-Windows-LICENSE.txt"
-        $NetipxModule = & go mod download -json go4.org/netipx@v0.0.0-20220725152314-7e7bdc8411bf | ConvertFrom-Json
+        $NetipxModule = & go mod download -json go4.org/netipx@v0.0.0-20260823151212-3075585bcbeb | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось получить лицензию библиотеки адресных диапазонов.' }
         Copy-Item (Join-Path $NetipxModule.Dir 'LICENSE') "$Out/service/Netipx-LICENSE.txt"
     } finally { Pop-Location }

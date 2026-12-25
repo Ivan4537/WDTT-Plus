@@ -135,3 +135,15 @@ func TestWindowsAccessDnsFamiliesStayBoundToTheUplink(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsUnderlayRebindCommand(t *testing.T) {
+	id, b, err := parseUnderlayCommand("VPN_REBIND_V1|2|34|34|fe80::1%34")
+	if err != nil || id != 2 || b != (windowsUnderlay{34, 34, "fe80::1%34"}) {
+		t.Fatalf("bad binding: %+v %v", b, err)
+	}
+	for _, value := range []string{"0|16|0|192.0.2.1", "1|0|0|192.0.2.1", "1|16777216|0|192.0.2.1", "1|16|0|::1", "1|16|0|fe80::1%16", "2|16|0|host", "1|16|0|192.0.2.1|extra", "1|16"} {
+		if _, _, err := parseUnderlayCommand("VPN_REBIND_V1|" + value); err == nil {
+			t.Errorf("accepted %q", value)
+		}
+	}
+}

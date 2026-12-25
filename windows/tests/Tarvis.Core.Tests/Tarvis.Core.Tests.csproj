@@ -10,6 +10,7 @@
   <ItemGroup><Compile Include="../../src/Tarvis.App/WindowLayout.cs" Link="WindowLayout.cs" /></ItemGroup>
   <ItemGroup><None Include="../../installer/webview2-artifact.json" Link="webview2-artifact.json" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup>
+    <Compile Include="../../src/Tarvis.Platform/RasConnection.cs" Link="Platform/RasConnection.cs" />
     <Compile Include="../../src/Tarvis.Platform/SharingAddress.cs" Link="Platform/SharingAddress.cs" />
     <Compile Include="../../src/Tarvis.Platform/SharingChange.cs" Link="Platform/SharingChange.cs" />
     <Compile Include="../../src/Tarvis.Platform/SharingTransition.cs" Link="Platform/SharingTransition.cs" />
@@ -17,6 +18,7 @@
     <Compile Include="../../src/Tarvis.Platform/IcsComTrace.cs" Link="Platform/IcsComTrace.cs" />
     <Compile Include="../../src/Tarvis.Platform/IcsErrorDetails.cs" Link="Platform/IcsErrorDetails.cs" />
     <Compile Include="../../src/Tarvis.Platform/IcsComLog.cs" Link="Platform/IcsComLog.cs" />
+    <Compile Include="../../src/Tarvis.Service/VpnRebind.cs" Link="Service/VpnRebind.cs" />
     <Compile Include="../../src/Tarvis.Service/TransportRuntime.Start.cs" Link="Service/TransportRuntime.Start.cs" />
     <ProjectReference Include="..\..\src\Tarvis.Admin\Tarvis.Admin.csproj" />
   </ItemGroup>

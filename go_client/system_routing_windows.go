@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"os"
+	"sync/atomic"
 
 	"github.com/tailscale/wf"
 	"golang.org/x/sys/windows"
@@ -27,17 +30,32 @@ func enableSplitGuard(luid uint64, prefixes []netip.Prefix) (_ *hostRouteGuard, 
 }
 
 func enableRouteGuard(luid uint64, prefixes []netip.Prefix, private uint64, mobileHost bool) (_ *hostRouteGuard, result error) {
-	return enableRouteGuardWithLocal(luid, prefixes, private, mobileHost, nil)
+	return enableRouteGuardWithLocal(&hostRouteGuard{}, luid, prefixes, private, mobileHost, nil)
 }
 
-func enableRouteGuardWithLocal(luid uint64, prefixes []netip.Prefix, private uint64, mobileHost bool, local []hostLocalRoute) (_ *hostRouteGuard, result error) {
+type transportGuardKey struct{}
+
+// The first TURN allocation predates Wintun. Keep its socket metadata
+// scoped to this VPN run, without installing any filters during bootstrap.
+func prepareTransportContext(ctx context.Context, vpn bool) context.Context {
+	if !vpn || (platformRouting != nil && platformRouting.MobileHotspot) {
+		return ctx
+	}
+	return context.WithValue(ctx, transportGuardKey{}, &hostRouteGuard{})
+}
+
+func enableRouteGuardWithLocal(guard *hostRouteGuard, luid uint64, prefixes []netip.Prefix, private uint64, mobileHost bool, local []hostLocalRoute) (_ *hostRouteGuard, result error) {
 	session, err := wf.New(&wf.Options{Name: "TARVIS split routing", Dynamic: true})
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		if result != nil {
-			session.Close()
+			if guard.Session == nil {
+				session.Close()
+			} else {
+				guard.Close()
+			}
 		}
 	}()
 	var provider wf.ProviderID
@@ -70,6 +88,9 @@ func enableRouteGuardWithLocal(luid uint64, prefixes []netip.Prefix, private uin
 			return nil, err
 		}
 	}
+	if err = guard.activate(session, provider, sublayer); err != nil {
+		return nil, err
+	}
 	add := func(layer wf.LayerID, action wf.Action, weight uint64, conditions ...*wf.Match) error {
 		id, err := windows.GenerateGUID()
 		if err != nil {
@@ -81,31 +102,8 @@ func enableRouteGuardWithLocal(luid uint64, prefixes []netip.Prefix, private uin
 		return &wf.Match{Field: field, Op: op, Value: value}
 	}
 	if mobileHost {
-		executable, err := os.Executable()
-		if err != nil {
+		if err := guard.ensureMobileTransport(currentUnderlay()); err != nil {
 			return nil, err
-		}
-		for _, family := range []struct {
-			index  uint
-			layers [2]wf.LayerID
-		}{
-			{*underlayV4, [2]wf.LayerID{wf.LayerALEAuthConnectV4, wf.LayerALEAuthRecvAcceptV4}},
-			{*underlayV6, [2]wf.LayerID{wf.LayerALEAuthConnectV6, wf.LayerALEAuthRecvAcceptV6}},
-		} {
-			if family.index == 0 {
-				continue
-			}
-			transport, err := mobileHostTransportMatch(executable, uint32(family.index))
-			if err != nil {
-				return nil, err
-			}
-			for _, layer := range family.layers {
-				for _, protocol := range []uint8{6, 17} {
-					if err := add(layer, wf.ActionPermit, 30, append(transport, match(wf.FieldIPProtocol, wf.MatchTypeEqual, protocol))...); err != nil {
-						return nil, err
-					}
-				}
-			}
 		}
 	}
 	outside := match(wf.FieldIPLocalInterface, wf.MatchTypeNotEqual, luid)
@@ -170,5 +168,66 @@ func enableRouteGuardWithLocal(luid uint64, prefixes []netip.Prefix, private uin
 			return nil, err
 		}
 	}
-	return &hostRouteGuard{Session: session, provider: provider, sublayer: sublayer, failed: make(chan struct{})}, nil
+	return guard, nil
+}
+
+// Only the hotspot with host VPN has transport permissions pinned to an
+// uplink. The host blocks and the hotspot forwarding rules stay in place.
+// A late dial from a cancelled connection cannot pin the old interface again.
+var mobileHostGuard atomic.Pointer[hostRouteGuard]
+
+func (g *hostRouteGuard) ensureMobileTransport(b windowsUnderlay) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	epoch := liveUnderlay.Load()
+	if g.closed || b != currentUnderlay() {
+		return errors.New("mobile transport network changed")
+	}
+	if g.mobileReady && g.mobileEpoch == epoch {
+		return nil
+	}
+	// Retire only our service permits. If WFP or the adapter isn't ready,
+	// fail this dial and retry cleanup on the next transport attempt.
+	g.mobileReady = false
+	for len(g.mobileRules) > 0 {
+		if err := g.DeleteRule(g.mobileRules[0]); err != nil {
+			return err
+		}
+		g.mobileRules = g.mobileRules[1:]
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	for _, family := range []struct {
+		index  uint
+		layers [2]wf.LayerID
+	}{
+		{b.v4, [2]wf.LayerID{wf.LayerALEAuthConnectV4, wf.LayerALEAuthRecvAcceptV4}},
+		{b.v6, [2]wf.LayerID{wf.LayerALEAuthConnectV6, wf.LayerALEAuthRecvAcceptV6}},
+	} {
+		if family.index == 0 {
+			continue
+		}
+		transport, err := mobileHostTransportMatch(executable, uint32(family.index))
+		if err != nil {
+			return err
+		}
+		for _, layer := range family.layers {
+			for _, protocol := range []uint8{6, 17} {
+				id, err := windows.GenerateGUID()
+				if err != nil {
+					return err
+				}
+				rule := &wf.Rule{ID: wf.RuleID(id), Name: "TARVIS hotspot transport", Provider: g.provider, Layer: layer, Sublayer: g.sublayer,
+					Weight: 30, Action: wf.ActionPermit, Conditions: append(transport, &wf.Match{Field: wf.FieldIPProtocol, Op: wf.MatchTypeEqual, Value: protocol})}
+				if err := g.AddRule(rule); err != nil {
+					return err
+				}
+				g.mobileRules = append(g.mobileRules, rule.ID)
+			}
+		}
+	}
+	g.mobileEpoch, g.mobileReady = epoch, true
+	return nil
 }

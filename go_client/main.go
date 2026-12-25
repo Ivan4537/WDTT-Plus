@@ -386,6 +386,10 @@ func main() {
 			deviceSleepCommand := line == "DEVICE_SLEEP" || line == "DEVICE_SLEEP_HOLD" ||
 				line == "DEVICE_SLEEP_STARTUP" || line == "DEVICE_WAKE"
 			if controller := connectionController.Load(); controller != nil && !deviceSleepCommand {
+				if runtime.GOOS == "windows" && strings.HasPrefix(line, "VPN_REBIND_V1|") {
+					rebindPlatformNetwork(controller, line)
+					continue
+				}
 				controller.command(line)
 			}
 			switch {
@@ -925,6 +929,7 @@ func main() {
 	} else {
 		wireguardBind = conn.NewDefaultBind()
 	}
+	transportCtx := prepareTransportContext(ctx, normalizedClientMode == "vpn")
 	disp := NewDispatcher(ctx, localPackets, stats, *experiment)
 	configurePlatformTelemetry(disp, *numW)
 	disp.setUnansweredUserTrafficHealthEnabled(normalizedClientMode == "vpn")
@@ -1009,7 +1014,7 @@ func main() {
 				}
 				return
 			}
-			if err := runPlatformVPN(ctx, finalConf, localConn.LocalAddr().String(), wireguardBind, stats); err != nil && ctx.Err() == nil {
+			if err := runPlatformVPN(transportCtx, finalConf, localConn.LocalAddr().String(), wireguardBind, stats); err != nil && ctx.Err() == nil {
 				log.Println("VPN_ERROR|runtime")
 				cancel()
 			}
@@ -1067,7 +1072,7 @@ func main() {
 			signalPrimary chan<- struct{},
 		) {
 			defer wg.Done()
-			WorkerGroup(ctx, cancel, groupID, startHashIndex, tp, peer, disp, localPort,
+			WorkerGroup(transportCtx, cancel, groupID, startHashIndex, tp, peer, disp, localPort,
 				isFirstGroup, configChan, workerIds, *numW, useHashFallback, &pauseFlag,
 				*deviceID, *connPassword, *deviceInfo, transportSession, stats, *turnStreamFirst,
 				configStartGate, workerStarts, credentialRequests, waitPrimary, signalPrimary)

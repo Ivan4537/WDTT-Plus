@@ -46,8 +46,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = "23"
-val appVersionCode = 23
+val appVersionName = "24"
+val appVersionCode = 24
 val releaseApkBaseName = "TARVIS"
 
 val localProperties = Properties()
@@ -105,9 +105,9 @@ android {
         applicationId = "com.wdtt.plus"
         minSdk = 28
         targetSdk = 35
-        versionCode = 23
+        versionCode = 24
         versionName = appVersionName
-        buildConfigField("String", "MOD_RELEASE_DATE", "\"23.12.2026\"")
+        buildConfigField("String", "MOD_RELEASE_DATE", "\"25.12.2026\"")
         buildConfigField("boolean", "TRANSPORT_DIAGNOSTICS", transportDiagnostics.toString())
         buildConfigField("String", "WDTT_PLUS_DOMAIN", buildConfigString(wdttPlusDomain))
         manifestPlaceholders["wdttPlusDomain"] = wdttPlusDomain

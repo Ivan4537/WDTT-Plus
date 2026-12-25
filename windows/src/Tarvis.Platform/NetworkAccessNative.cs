@@ -144,11 +144,7 @@ internal static class NetworkAccessNative
                     int size = projection.Size;
                     if (RasGetProjectionInfoW(connection.Handle, 0x8021, ref projection, ref size) != 0 || projection.Error != 0 ||
                         !IPAddress.TryParse(projection.Address, out var ip) || ip.AddressFamily != AddressFamily.InterNetwork) continue;
-                    var kind = connection.DeviceType.ToLowerInvariant() switch
-                    {
-                        "pppoe" => RasAccessKind.Broadband, "modem" or "isdn" or "serial" => RasAccessKind.Modem,
-                        "vpn" => RasAccessKind.Vpn, _ => RasAccessKind.Unknown
-                    };
+                    var kind = connection.Kind;
                     string key = ip.ToString();
                     // Ambiguous address ownership must never authorize a VPN as
                     // a modem connection. RAS names/phone numbers are not logged.
@@ -170,21 +166,6 @@ internal static class NetworkAccessNative
         [FieldOffset(1132)] public uint TunnelType;
         [FieldOffset(1140)] public uint PhysicalMedium;
         [FieldOffset(1152)] public byte Flags;
-    }
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct RasConnection
-    {
-        public int Size;
-        public nint Handle;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 257)] public string Entry;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 17)] public string DeviceType;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 129)] public string DeviceName;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Phonebook;
-        public uint SubEntry;
-        public Guid EntryGuid;
-        public uint Flags;
-        public long LogonLuid;
-        public Guid CorrelationGuid;
     }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct RasIPv4

@@ -7613,7 +7613,9 @@ private class SSHClient(private val session: Session, private val pass: String) 
             recovery.writeText(serverOperationRecoveryScript(attempt))
             upload(runtime, "$staging/server-operation", 0b111000000)
             upload(recovery, "$staging/recovery.sh", 0b110000000)
-            val result = exec(rootCommand("${shellQuote("$staging/server-operation")} arm ${shellQuote(attempt)} ${shellQuote("$staging/recovery.sh")}"), 60_000L)
+            val result = exec(rootCommand(serverOperationArmScript(
+                staging, attempt, sha256File(runtime), sha256File(recovery),
+            )), 60_000L)
             check(markerValue(result, "WDTT_OPERATION_ARMED") == attempt) { "Защита восстановления не запущена; сервер не остановлен." }
             protectedAttempt = attempt
         } finally { runtime.delete(); recovery.delete() }

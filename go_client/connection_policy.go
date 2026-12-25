@@ -54,13 +54,14 @@ type connectionPolicy struct {
 	startupUntil              time.Time
 	excluded                  map[string]time.Time
 	changed                   chan struct{}
-	probes                    map[*connectionLease]struct{}
+	onRegistered              func()
+	leases                    map[*connectionLease]struct{}
 	readyPaths                map[string]int
 	readyKinds                map[string]int
 }
 
 func newConnectionPolicy(preferred string, noUDP bool) *connectionPolicy {
-	return &connectionPolicy{preferred: preferred, noUDP: noUDP, excluded: make(map[string]time.Time), changed: make(chan struct{}), probes: make(map[*connectionLease]struct{}), readyPaths: make(map[string]int), readyKinds: make(map[string]int)}
+	return &connectionPolicy{preferred: preferred, noUDP: noUDP, excluded: make(map[string]time.Time), changed: make(chan struct{}), leases: make(map[*connectionLease]struct{}), readyPaths: make(map[string]int), readyKinds: make(map[string]int)}
 }
 
 func (a *connectionPolicy) configure(preferred string, noUDP bool) {
@@ -92,7 +93,7 @@ func (a *connectionPolicy) resumeAttemptsLocked(now time.Time) {
 	if !a.startupUntil.IsZero() && !now.Before(a.startupUntil) {
 		a.startupUntil = time.Time{}
 		a.sleeping = true
-		a.cancelProbesLocked()
+		a.cancelLeasesLocked(false)
 		a.notifyLocked()
 	}
 	if a.paused && !a.blocked && !a.sleeping && !a.pausedUntil.IsZero() && !now.Before(a.pausedUntil) {
@@ -100,8 +101,14 @@ func (a *connectionPolicy) resumeAttemptsLocked(now time.Time) {
 	}
 }
 
-func (a *connectionPolicy) cancelProbesLocked() {
-	for lease := range a.probes {
+func (a *connectionPolicy) cancelLeasesLocked(includeReady bool) {
+	for lease := range a.leases {
+		if lease.ready && !includeReady {
+			continue
+		}
+		if includeReady {
+			lease.replaced = true
+		}
 		lease.interrupted = true
 		if lease.cancel != nil {
 			lease.cancel()
@@ -158,18 +165,48 @@ func (a *connectionPolicy) waitAvailable(ctx context.Context) error {
 		}
 	}
 }
+
+func (a *connectionPolicy) resetNetworkLocked() {
+	a.epoch++
+	a.resetAttemptsLocked()
+	a.udpRetryAfter = time.Time{}
+	a.preferred = ""
+	a.excluded = make(map[string]time.Time)
+	a.readyPaths = make(map[string]int)
+	a.readyKinds = make(map[string]int)
+}
+
+// Change the binding and retire the old paths before workers can acquire a
+// lease in the new epoch. Keep the dispatcher and the host VPN alive.
+func (a *connectionPolicy) rebind(apply, registered func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	apply()
+	a.resetNetworkLocked()
+	a.cancelLeasesLocked(true)
+	a.onRegistered = registered
+	a.notifyLocked()
+}
+
+func (l *connectionLease) registered() {
+	a := l.a
+	a.mu.Lock()
+	var notify func()
+	if l.ready && !l.finished && !l.interrupted && l.epoch == a.epoch {
+		notify, a.onRegistered = a.onRegistered, nil
+	}
+	a.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+}
+
 func (a *connectionPolicy) command(command string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	switch command {
 	case "CONNECTION_NETWORK":
-		a.epoch++
-		a.resetAttemptsLocked()
-		a.udpRetryAfter = time.Time{}
-		a.preferred = ""
-		a.excluded = make(map[string]time.Time)
-		a.readyPaths = make(map[string]int)
-		a.readyKinds = make(map[string]int)
+		a.resetNetworkLocked()
 	case "CONNECTION_OFFLINE":
 		a.blocked = true
 	case "CONNECTION_ONLINE":
@@ -197,7 +234,7 @@ func (a *connectionPolicy) command(command string) {
 		return
 	}
 	if a.sleeping || a.blocked || command == "CONNECTION_NETWORK" {
-		a.cancelProbesLocked()
+		a.cancelLeasesLocked(false)
 	}
 	a.notifyLocked()
 }
@@ -264,6 +301,7 @@ type connectionLease struct {
 	ready       bool
 	cancel      context.CancelFunc
 	interrupted bool
+	replaced    bool
 	finished    bool
 	stage       string
 	started     time.Time
@@ -325,7 +363,7 @@ func (a *connectionPolicy) acquire(ctx context.Context, paths []connectionPath) 
 				a.pending++
 				a.next = now.Add(connectionStartSpacing)
 				lease := &connectionLease{a: a, path: paths[index], epoch: a.epoch, stage: "turn", started: now}
-				a.probes[lease] = struct{}{}
+				a.leases[lease] = struct{}{}
 				a.mu.Unlock()
 				log.Printf("[CONNECTION] TRY %s", lease.path.kind())
 				return lease, nil
@@ -388,7 +426,7 @@ func (l *connectionLease) accept() bool {
 	if l.interrupted || l.ready || l.finished || l.epoch != a.epoch {
 		return false
 	}
-	delete(a.probes, l)
+
 	l.ready = true
 	a.pending--
 	a.active++
@@ -449,7 +487,7 @@ func (l *connectionLease) finish(err error, cancelled bool) {
 		return
 	}
 	l.finished = true
-	delete(a.probes, l)
+	delete(a.leases, l)
 	if l.ready {
 		a.active--
 		if l.epoch == a.epoch {
@@ -488,7 +526,14 @@ func (l *connectionLease) finish(err error, cancelled bool) {
 				a.failures++
 			}
 			if a.readyPaths[l.path.key()] == 0 {
-				a.excluded[l.path.key()] = time.Now().Add(90 * time.Second)
+				// A freshly selected adapter may have a route before it can
+				// carry packets. Give the first failed discovery one early
+				// retry, then keep the usual cooldown and attempt budget.
+				cooldown := 90 * time.Second
+				if a.onRegistered != nil && !l.ready && a.failures == 1 {
+					cooldown = 3 * time.Second
+				}
+				a.excluded[l.path.key()] = time.Now().Add(cooldown)
 			}
 			if !l.ready && a.failures >= connectionAttemptBudget {
 				a.next = time.Now().Add(90 * time.Second)

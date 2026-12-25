@@ -195,7 +195,11 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 		if hostPlan != nil {
 			protected, local = hostPlan.Protected, hostPlan.Local
 		}
-		guard, err := enableRouteGuardWithLocal(uint64(luid), protected, private, false, local)
+		sockets, _ := ctx.Value(transportGuardKey{}).(*hostRouteGuard)
+		if sockets == nil {
+			sockets = &hostRouteGuard{}
+		}
+		guard, err := enableRouteGuardWithLocal(sockets, uint64(luid), protected, private, false, local)
 		if err != nil {
 			return errors.New("split routing firewall failed")
 		}
@@ -251,7 +255,8 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 		return errors.New("VPN address configuration failed")
 	}
 	stage = "route"
-	if hostMobile {
+	if hostMobile || sharing {
+		// A resolver can also be on the physical link. Pin it to Wintun.
 		// WinRT first receives the same DNS-only source used by devices-only sharing.
 		// Keep host policy on the original network until this tunnel has returned data.
 		seen := make(map[netip.Addr]bool)
@@ -299,6 +304,8 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 			return err
 		}
 		defer guard.Close()
+		mobileHostGuard.Store(guard)
+		defer mobileHostGuard.CompareAndSwap(guard, nil)
 		stage = "host_route"
 		// Keep the separate fallback used by WinRT/ICS. Apply host destinations
 		// as routes through Wintun only after Windows has bound the hotspot.
@@ -316,6 +323,11 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 			return err
 		}
 	} else {
+		// Keep the default for ICS. Prefer the tunnel over even a low-metric
+		// PPP default when Windows re-evaluates the host routes.
+		if sharing {
+			prefixes = append(prefixes, mobileHostRoutes(prefixes, config.dns)...)
+		}
 		for _, prefix := range prefixes {
 			if err = luid.AddRoute(prefix, netip.IPv4Unspecified(), 0); err != nil {
 				return errors.New("VPN route configuration failed")
@@ -326,6 +338,7 @@ func runPlatformVPN(ctx context.Context, raw, endpoint string, bind conn.Bind, c
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	fmt.Fprintln(os.Stdout, "VPN_REBIND_V1")
 	fmt.Fprintf(os.Stdout, "VPN_READY_V1|%d|ipv4|dns=1|firewall=1|ipv6=blocked\n", iface.InterfaceIndex)
 	var guardFailed <-chan struct{}
 	if hostGuard != nil {

@@ -1,4 +1,7 @@
+using System.Runtime.InteropServices;
+using System.Text;
 using Tarvis.Core;
+using Tarvis.Platform;
 using Tarvis.Protocol;
 
 namespace Tarvis.Core.Tests;
@@ -23,10 +26,57 @@ public sealed class NetworkAccessTests
     public void TetheringAndGuestNicNeedNotHaveTheHardwareFlag(string bus)
         => Assert.True(Decide(Adapter(hardware: false, bus: bus)).Eligible);
 
+    [Fact]
+    public void UsbTetheringCompetesWithWifiButNotWithVpnRoutes()
+    {
+        var wifi = Adapter(71, bus: "PCI");
+        var usb = Adapter(6, bus: "USB") with { Index = 17 };
+        var tunnel = Adapter(53, false) with { Index = 18 };
+        var own = tunnel with { Index = 20, Owned = true };
+        NetworkAccessRoute[] routes = [
+            new(wifi.Index, 50, "192.0.2.1"), new(usb.Index, 25, "192.0.2.2"),
+            new(tunnel.Index, 5, "0.0.0.0"), new(own.Index, 1, "0.0.0.0")
+        ];
+        // Windows can retain a default route after the link or address disappears.
+        uint? Select(params NetworkAccessAdapter[] links) =>
+            NetworkAccessPolicy.Select(NetworkAccessPolicy.Evaluate(links, routes, []))?.Adapter.Index;
+
+        Assert.Equal(wifi.Index, Select(tunnel, wifi));
+        Assert.Equal(usb.Index, Select(tunnel, wifi, usb));
+        Assert.Equal(usb.Index, Select(own, wifi with { Up = false }, usb));
+        Assert.Equal(wifi.Index, Select(usb with { Addresses = [] }, wifi, tunnel));
+        Assert.Equal(wifi.Index, Select(wifi, usb with { Up = false }));
+    }
+
     [Theory]
     [InlineData(243)] [InlineData(244)]
     public void CellularInterfacesNeedNotHaveTheEthernetOrHardwareFlags(int type)
         => Assert.True(Decide(Adapter((uint)type, hardware: false)).Eligible);
+
+    [Theory]
+    [InlineData("PPPoE", RasAccessKind.Broadband, true)]
+    [InlineData("modem", RasAccessKind.Modem, true)]
+    [InlineData("VPN", RasAccessKind.Vpn, false)]
+    [InlineData("unknown", RasAccessKind.Unknown, false)]
+    public void WindowsRasRecordIdentifiesPppAccess(string deviceType, RasAccessKind expected, bool eligible)
+    {
+        // Build a RASCONNW record from the Windows SDK offsets, independent of the managed layout.
+        int size = 1380 + IntPtr.Size;
+        Assert.Equal(size, Marshal.SizeOf<RasConnection>());
+        var record = new byte[size];
+        BitConverter.GetBytes(size).CopyTo(record, 0);
+        BitConverter.GetBytes(1234).CopyTo(record, 4);
+        Encoding.Unicode.GetBytes(deviceType).CopyTo(record, 4 + IntPtr.Size + 257 * 2);
+        var pin = GCHandle.Alloc(record, GCHandleType.Pinned);
+        try
+        {
+            var connection = Marshal.PtrToStructure<RasConnection>(pin.AddrOfPinnedObject());
+            Assert.Equal((nint)1234, connection.Handle);
+            Assert.Equal(expected, connection.Kind);
+            Assert.Equal(eligible, Decide(Adapter(23, false) with { Ras = connection.Kind }).Eligible);
+        }
+        finally { pin.Free(); }
+    }
 
     [Theory]
     [InlineData(RasAccessKind.Modem)] [InlineData(RasAccessKind.Broadband)]

@@ -246,11 +246,7 @@ public sealed class MobileVpnSharing
             wrongRoute = current != null && !routed;
             if (current != null && binding == null)
             {
-                bool conflict = NetworkInterface.GetAllNetworkInterfaces().Any(nic => nic.OperationalStatus == OperationalStatus.Up &&
-                    Guid.TryParse(nic.Id, out var other) && other != current.Network &&
-                    nic.GetIPProperties().UnicastAddresses.Any(ip => ip.Address.AddressFamily == AddressFamily.InterNetwork &&
-                        VpnSharingPolicy.Contains(current.Cidr, ip.Address.ToString())));
-                if (conflict) throw new VpnSharingException("sharing_subnet_conflict");
+                if (Conflicts(current)) throw new VpnSharingException("sharing_subnet_conflict");
                 VpnSharingLease.ProtectDirectory();
                 File.WriteAllText(Journal + ".tmp", JsonSerializer.Serialize(current));
                 File.Move(Journal + ".tmp", Journal, false);
@@ -329,6 +325,14 @@ public sealed class MobileVpnSharing
         string code = HotspotFailure.OperationCode(result.Status);
         throw new VpnSharingException(code.Length > 0 ? code : "sharing_hotspot_ics_restarted");
     }
+
+    private static bool Conflicts(Binding current) =>
+        NetworkInterface.GetAllNetworkInterfaces().Any(nic => nic.OperationalStatus == OperationalStatus.Up &&
+            Guid.TryParse(nic.Id, out var other) && other != current.Network &&
+            nic.GetIPProperties().UnicastAddresses.Any(ip => ip.Address.AddressFamily == AddressFamily.InterNetwork &&
+                VpnSharingPolicy.Contains(current.Cidr, ip.Address.ToString())));
+
+    public bool HasSubnetConflict => started && snapshot?.State == "ready" && binding != null && Conflicts(binding);
 
     public bool Healthy() => !started || snapshot?.State != "ready" ||
         manager?.TetheringOperationalState == TetheringOperationalState.On &&

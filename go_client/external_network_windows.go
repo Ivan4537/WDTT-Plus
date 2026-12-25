@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,18 +42,15 @@ func preparePlatformNetwork(checkOnly bool) error {
 		deviceSystemResolver = net.DefaultResolver
 		return nil
 	}
-	if *underlayV4 == 0 || *underlayV4 > 0xffffff || *underlayV6 > 0xffffff {
-		return errors.New("invalid Windows underlay interface")
-	}
-	ip, err := netip.ParseAddr(*underlayDNS)
-	if err != nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
-		ip.Is4() && ip.As4()[0] == 0 || ip.Is6() && (*underlayV6 == 0 || windowsPlaceholderDNS(ip)) {
-		return errors.New("access-interface DNS address required")
+	if err := currentUnderlay().validate(); err != nil {
+		return err
 	}
 	// PreferGo is mandatory: Windows DNS APIs are outside socket Control.
 	// This resolver keeps UDP -> TCP fallback within the selected interface.
 	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return externalDialer(net.Dialer{Timeout: 1800 * time.Millisecond}).DialContext(ctx, network, net.JoinHostPort(ip.String(), "53"))
+		binding := currentUnderlay()
+		dialer := net.Dialer{Timeout: 1800 * time.Millisecond, Control: binding.control}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(binding.dns, "53"))
 	}}
 	deviceSystemResolver = resolver
 	net.DefaultResolver = resolver
@@ -71,6 +72,62 @@ func externalControl(network, address string, raw syscall.RawConn) error {
 	if hashCheckSystemNetwork {
 		return nil
 	}
+	return currentUnderlay().control(network, address, raw)
+}
+
+type windowsUnderlay struct {
+	v4, v6 uint
+	dns    string
+}
+
+// Startup flags are immutable. Publish all three values together so a DNS
+// address or a relay permission cannot be paired with another network's index.
+var liveUnderlay atomic.Pointer[windowsUnderlay]
+
+func currentUnderlay() windowsUnderlay {
+	if b := liveUnderlay.Load(); b != nil {
+		return *b
+	}
+	return windowsUnderlay{*underlayV4, *underlayV6, *underlayDNS}
+}
+
+func (b windowsUnderlay) validate() error {
+	if b.v4 == 0 || b.v4 > 0xffffff || b.v6 > 0xffffff {
+		return errors.New("invalid Windows underlay interface")
+	}
+	ip, err := netip.ParseAddr(b.dns)
+	if err != nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.Is4() && ip.As4()[0] == 0 || ip.Is6() && (b.v6 == 0 || windowsPlaceholderDNS(ip)) {
+		return errors.New("access-interface DNS address required")
+	}
+	return nil
+}
+
+func parseUnderlayCommand(line string) (uint64, windowsUnderlay, error) {
+	var b windowsUnderlay
+	fields := strings.SplitN(line, "|", 6)
+	if len(fields) != 5 || fields[0] != "VPN_REBIND_V1" || len(line) > 128 {
+		return 0, b, errors.New("invalid rebind command")
+	}
+	id, e1 := strconv.ParseUint(fields[1], 10, 63)
+	v4, e2 := strconv.ParseUint(fields[2], 10, 24)
+	v6, e3 := strconv.ParseUint(fields[3], 10, 24)
+	if e1 != nil || id == 0 || e2 != nil || e3 != nil {
+		return 0, b, errors.New("invalid rebind parameters")
+	}
+	b = windowsUnderlay{uint(v4), uint(v6), fields[4]}
+	return id, b, b.validate()
+}
+
+func rebindPlatformNetwork(a *connectionPolicy, line string) {
+	id, b, err := parseUnderlayCommand(line)
+	if err != nil || hashCheckSystemNetwork {
+		return
+	}
+	a.rebind(func() { liveUnderlay.Store(&b) }, func() { fmt.Fprintf(os.Stdout, "VPN_REBOUND_V1|%d\n", id) })
+}
+
+func (b windowsUnderlay) control(network, address string, raw syscall.RawConn) error {
 	// Explicit local IPC/test endpoints never traverse a physical interface.
 	// External hostnames have already been resolved by net.Dialer at this point.
 	if host, _, err := net.SplitHostPort(address); err == nil {
@@ -78,21 +135,26 @@ func externalControl(network, address string, raw syscall.RawConn) error {
 			return nil
 		}
 	}
+	if guard := mobileHostGuard.Load(); guard != nil {
+		if err := guard.ensureMobileTransport(b); err != nil {
+			return err
+		}
+	}
 	var socketErr error
 	err := raw.Control(func(fd uintptr) {
 		switch {
 		case strings.HasSuffix(network, "4"):
 			var option uint32
-			option, socketErr = underlayIPv4Option(uint32(*underlayV4))
+			option, socketErr = underlayIPv4Option(uint32(b.v4))
 			if socketErr == nil {
 				socketErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, ipUnicastIF, int(option))
 			}
 		case strings.HasSuffix(network, "6"):
-			if *underlayV6 == 0 {
+			if b.v6 == 0 {
 				socketErr = errors.New("underlay IPv6 unavailable")
 				return
 			}
-			socketErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, ipv6UnicastIF, int(*underlayV6))
+			socketErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, ipv6UnicastIF, int(b.v6))
 		default:
 			socketErr = errors.New("unclassified external socket family")
 		}

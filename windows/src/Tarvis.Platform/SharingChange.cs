@@ -1,8 +1,14 @@
+using Tarvis.Core;
+
 namespace Tarvis.Platform;
 
 // Describe only observed differences, without guessing who changed Windows.
 public static class SharingChange
 {
+    public static bool Overlaps(SharingAddress downstream, IEnumerable<string> reserved) =>
+        downstream.Addresses.Any(ip => reserved.Any(host =>
+            VpnSharingPolicy.Contains(FormattableString.Invariant($"{ip.Address}/{ip.Prefix}"), host)));
+
     public static string? Reason(Guid tunnel, Guid network, SharingObservation expected, SharingObservation? current,
         bool networkPresent, bool networkUp, bool tunnelPresent, bool ready)
     {
